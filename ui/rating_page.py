@@ -47,10 +47,9 @@ from PySide6.QtWidgets import (
 from core.api import COL_KEYS, COLUMNS, BaiduRatingClient, RankRow
 from core.applog import get_logger
 from core.store import get_store
-from core.strategy_filter import run_chain
-from core.strategy_store import RATING_ADAPTER, get_strategy_store
+from core.strategy_store import RATING_ADAPTER
 from core.swmap import SwMap, get_map, reload_map
-from ui.strategy_panel import StrategyPanel
+from ui.strategy_mixin import StrategyPageMixin
 from ui.table_page import (
     HINT_LIMIT,
     PageSplitter,
@@ -60,11 +59,6 @@ from ui.table_page import (
 )
 
 log = get_logger("rating")
-
-
-def _repolish(widget) -> None:
-    widget.style().unpolish(widget)
-    widget.style().polish(widget)
 
 SCORE_COLS = {
     "avgScore", "techScore", "analystScore", "fundScore", "rvScore", "riskScore",
@@ -444,7 +438,7 @@ class StoreClearWorker(QObject):
 
 
 # ---------------------------------------------------------------- 页面
-class RatingPage(TablePage):
+class RatingPage(StrategyPageMixin, TablePage):
     PAGE_SIZES = ["50", "100", "200", "500", "全部"]
     HINT_LIMIT = HINT_LIMIT
     DEFAULT_SORT = "avgScore"
@@ -456,9 +450,7 @@ class RatingPage(TablePage):
     def __init__(self) -> None:
         super().__init__()
         self._init_page_state()
-        self._strategy = get_strategy_store("rating")
-        self._chain_result = None
-        self._rows_base: list[RankRow] = []
+        self._init_strategy("rating", RATING_ADAPTER)
         self._last_cost = 0.0
         self._snapshot_at = ""
         self._swmap: SwMap = get_map()   # 只读快照，刷新时整体换掉
@@ -674,9 +666,7 @@ class RatingPage(TablePage):
         self._rebuild_l2_combo()
         self.cb_scope_l2.currentIndexChanged.connect(self._on_filter_input_changed)
 
-        self.btn_strategy = QPushButton("策略筛选")
-        self.btn_strategy.setToolTip("打开策略筛选面板：用公共 CSV 文件库对输出列表做交集/排除后置筛选")
-        self.btn_strategy.clicked.connect(self.open_strategy_panel)
+        self.btn_strategy = self._make_strategy_button()
         self.btn_apply = QPushButton("条件筛选")
         self.btn_apply.setObjectName("primary")
         self.btn_apply.setToolTip("按上方条件在上次查询快照上重算（不发请求）")
@@ -725,9 +715,7 @@ class RatingPage(TablePage):
         self.lb_state_dirty = QLabel("· 条件已修改，点【条件筛选】生效")
         self.lb_state_dirty.setObjectName("dirtyHint")
 
-        self.lb_strategy_state = QLabel()
-        self.lb_strategy_state.setObjectName("hint")
-        self.lb_strategy_state.setVisible(False)
+        self.lb_strategy_state = self._make_strategy_state_label()
 
         for widget in (
             self.lb_state_caption, self.lb_state_idle, self.chip_state,
@@ -1369,19 +1357,16 @@ class RatingPage(TablePage):
         """
         self._criteria = None
         self._reset_condition_inputs()
-        chain = self._strategy.chain("rating")
-        has_steps = bool(chain.get("steps"))
-        was_enabled = bool(chain.get("enabled"))
-        self._strategy.set_chain_enabled("rating", False)
+        steps_n, was_enabled = self._disable_strategy_on_reset()
         self._recompute()
         if self._rows_all:
-            tail = " · 策略筛选已置为未生效（步骤保留）" if (has_steps and was_enabled) else ""
+            tail = " · 策略筛选已置为未生效（步骤保留）" if (steps_n and was_enabled) else ""
             self.lb_hint.setText(f"已清除筛选 · 显示快照全量 {len(self._rows_all)} 只{tail}")
         else:
             self.lb_hint.setText(NO_DATA_HINT)
         log.debug(
             "筛选已清除 · 回到全量 %s 只 · 策略筛选未生效（%s 步保留）",
-            len(self._rows_all), len(chain.get("steps") or []),
+            len(self._rows_all), steps_n,
         )
 
     def _on_score_op_changed(self, attr: str) -> None:
@@ -1414,8 +1399,7 @@ class RatingPage(TablePage):
         else:
             base = [row for row in self._rows_all if self._criteria.match(row)]
         self._rows_base = base
-        result = self._strategy.apply_chain("rating", base, RATING_ADAPTER)
-        self._chain_result = result
+        result = self._apply_strategy(base)
         self._rows_filtered = list(result.rows)
         self._rebuild_state_row()
         self._refresh_view(reset_page=True)
@@ -1437,86 +1421,6 @@ class RatingPage(TablePage):
         self.lb_state_hits.setVisible(has_criteria)
         self.lb_state_dirty.setVisible(self._is_dirty())
         self._update_strategy_ui()
-
-    def _update_strategy_ui(self) -> None:
-        """按钮与生效条件行的策略筛选状态（含失效/未生效，始终明示不静默）。"""
-        res = self._chain_result
-        if res is None:
-            chain = self._strategy.chain("rating")
-            res = run_chain([], chain, RATING_ADAPTER, self._strategy.resolve_step)
-        steps_n = len(res.steps)
-        if steps_n == 0:
-            self.btn_strategy.setText("策略筛选")
-            self.lb_strategy_state.setVisible(False)
-            self.btn_strategy.setToolTip(
-                "打开策略筛选面板：用公共 CSV 文件库对输出列表做交集/排除后置筛选"
-            )
-            return
-        obj = "hint"
-        if not res.master_enabled:
-            btn_text = "策略筛选·未生效"
-            label = f"策略筛选：未生效（{steps_n} 步已保存，不作用于列表）"
-        elif res.state == "all_invalid":
-            btn_text = f"策略筛选·{res.invalid}步失效"
-            label = f"策略筛选：{res.invalid} 步失效（已跳过，当前不筛选）"
-            obj = "errorHint"
-        elif res.state == "empty":
-            btn_text = "策略筛选·未生效"
-            label = f"策略筛选：无启用步骤（共 {steps_n} 步）"
-        elif res.state == "degraded":
-            btn_text = f"策略筛选·{res.executed}步生效"
-            label = f"策略筛选：生效 {res.executed} 步 · {res.invalid} 步失效已跳过"
-            obj = "warnHint"
-        else:
-            btn_text = f"策略筛选·{res.executed}步生效"
-            label = f"策略筛选：生效 {res.executed} 步"
-        self.btn_strategy.setText(btn_text)
-        self.lb_strategy_state.setText(label)
-        self.lb_strategy_state.setObjectName(obj)
-        _repolish(self.lb_strategy_state)
-        self.lb_strategy_state.setVisible(True)
-        tips = [
-            "打开策略筛选面板（公共 CSV 文件库 → 交集/排除后置筛选）",
-            f"状态：{res.state_label()}",
-        ]
-        for oc in res.steps:
-            if oc.status == "ok":
-                rule = "保留命中" if oc.op == "include" else "排除命中"
-                tips.append(f"{oc.index}. {rule} · {oc.before}→{oc.after} 只")
-            elif oc.status == "invalid":
-                tips.append(f"{oc.index}. 失效：{oc.reason}")
-            else:
-                tips.append(f"{oc.index}. 已停用")
-        self.btn_strategy.setToolTip("\n".join(tips))
-
-    # ---------------- 策略筛选面板（CSV 名单后置筛选） ----------------
-    def open_strategy_panel(self) -> None:
-        if self._busy:
-            return
-        dlg = StrategyPanel(
-            self, "rating", "诊股评分", RATING_ADAPTER, self._strategy,
-            base_rows=self._rows_base,
-        )
-        dlg.saved.connect(self._on_strategy_saved)
-        dlg.exec()
-
-    def _on_strategy_saved(self) -> None:
-        self._recompute()
-        res = self._chain_result
-        if res is None or not res.steps:
-            msg = "策略筛选已保存 · 当前无步骤"
-        else:
-            msg = (
-                f"策略筛选已保存 · {res.state_label()} · "
-                f"命中 {len(self._rows_filtered)}/{len(self._rows_all)} 只"
-            )
-        self.lb_hint.setText(msg)
-        self._say(f"策略筛选已保存 · 命中 {len(self._rows_filtered)}/{len(self._rows_all)} 只")
-        log.info(
-            "策略筛选已保存并重算 · 命中 %s/%s 只 · %s",
-            len(self._rows_filtered), len(self._rows_all),
-            res.state if res is not None else "none",
-        )
 
     # ---------------- 视图：排序 / 分页（基类实现，评分列一律「大的在前」） ----------------
     # `_on_sort_changed` / `_on_header_clicked` / `_page_size` / `_flip_page` /

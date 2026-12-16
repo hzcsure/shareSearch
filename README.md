@@ -72,7 +72,7 @@ python app.py
 
 ```bash
 python app.py --selftest          # 联网自检：跑一次全量查询后退出
-python scripts/selfcheck.py       # 离线自检：1399 项（筛选/AND-OR/列口径/分页/导出/快照库/读库清库/分隔收起/日期解析/每日指标/补数/历史日线复权与入库/实时行情三态与涨跌停口径/快照落库/全市场行情页/股票筛选页/策略筛选/列快照/日志）
+python scripts/selfcheck.py       # 离线自检：1429 项（筛选/AND-OR/列口径/分页/导出/快照库/读库清库/分隔收起/日期解析/每日指标/补数/历史日线复权与入库/实时行情三态与涨跌停口径/快照落库/全市场行情页/股票筛选页/策略筛选/列快照/每日指标策略/日志）
 python scripts/screen_crosscheck.py  # 筛选页口径交叉校验：48 条恒等式（引擎集合 == 独立暴力实现 + 行业统计四条求和恒等式，约 56s）
 python scripts/quote_crosscheck.py           # 实时快照口径交叉校验（联网，约 4s）
 python scripts/quote_crosscheck.py --offline # 同上，21 条构造用例，不联网
@@ -87,7 +87,7 @@ core/applog.py         日志：分级 + 控制台 + 按天轮转文件（保留
 core/swmap.py          申万映射表：本地快照加载 + 内存索引 + 联网刷新 + 在市股票池
 core/store.py          SQLite 库：评分快照 + 每日指标 + 历史日线 + 停复牌 + 股票主数据 + 除权事件（落库 / 读取 / 裁剪 / 清空）
 core/strategy_filter.py 策略筛选引擎（纯逻辑，不依赖 Qt）：CSV 解析/编码/分隔符/标题行 + 代码归一化 + 文本 NFKC + 列快照提取（extract_column_payload）+ 交集/排除链求值 + 失效跳过
-core/strategy_store.py 策略筛选存储：公共 CSV 文件库（data/strategy/library.json + csv/<id>.csv，跨页共享）+ 按页策略链（data/strategy/<target>/chains.json）+ 步骤专属列快照（<target>/steps/<step_id>.json，求值与公共库解耦）+ 导入即复制托管副本 + 解析/快照缓存
+core/strategy_store.py 策略筛选存储：公共 CSV 文件库（data/strategy/library.json + csv/<id>.csv，跨页共享）+ 按页策略链（data/strategy/<target>/chains.json）+ 步骤专属列快照（<target>/steps/<step_id>.json，求值与公共库解耦）+ 导入即复制托管副本 + 解析/快照缓存 + RATING_ADAPTER / TSDAILY_ADAPTER
 core/tsdaily.py        daily_basic 取数 + 申万回填 + 市值分档（五档常量与配色）
 core/daily.py          daily 取数（全市场逐日 5 请求：行情/因子/市值/涨跌停/停复牌）+ 前复权 + 缺口核算
 core/basic.py          stock_basic 取数（L/D/P 三状态 = 3 请求）：上市日/退市日/上市状态，解决幸存者偏差
@@ -100,11 +100,12 @@ core/screen_live.py    实时快照 → 内存临时 bar：refresh_context() 筛
 core/screen_cache.py   会话内结果缓存（条件指纹 + 数据签名，LRU 4；失效键用 max(trade_date)，不用 mtime）
 ui/main_window.py      主窗口：左操作列表 + 右 QStackedWidget
 ui/table_page.py      六页共用骨架：状态外发 / worker 保活 / 折叠 / 排序分页 / 列宽策略
-ui/rating_page.py      诊股评分页（单一面板：数据动作 + 六项并列条件 + 策略筛选入口 + 表格）
+ui/rating_page.py      诊股评分页（单一面板：数据动作 + 六项并列条件 + 策略筛选入口 + 表格；接入 StrategyPageMixin）
+ui/strategy_mixin.py   策略筛选页面粘合：按钮状态/状态标签/打开面板/保存重算/重置停链（评分页与每日指标页共用）
 ui/strategy_panel.py   策略筛选面板：策略链维护（步骤/排序/启停/刷新快照）+ 合并操作面板（导入文件 + 解析设置 + 选作用列/字段/规则）+ 公共 CSV 文件库（搜索/预览/删除）
 ui/swlive_page.py      申万行业实时行情页（一级/二级/三级行业 + 行业内个股 + 单股详情；四视图 QStackedWidget；面包屑逐级可点、Esc 逐级返回；手动刷新，快照仅内存不落库）
 ui/swquote_page.py     全市场实时行情页（5581 只个股明细 / 关键词 + 六维筛选 / 排序分页 / 列显隐 / 启动恢复上次快照）
-ui/tsdaily_page.py     每日指标页（市值/估值/流动性 + 申万归属 + 规模分档 + 补数）
+ui/tsdaily_page.py     每日指标页（市值/估值/流动性 + 申万归属 + 规模分档 + 补数 + 策略筛选入口）
 ui/daily_page.py       历史日线页（单股时间序列 / 单日全市场横截面 + 前复权 + 逐日全市场入库 + 名称回退 dim_stock + 映射状态跳转）
 ui/screen_page.py      股票筛选页（历史日线形态筛选：M 天窗口 × N 日参照 / 12 默认列（含一级+二级行业）+ 7 可选列 / 五态 / 确定式进度与取消 / 右侧行业抽屉 300px + 二级级联 / 导出）
 ui/screen_worker.py    筛选页后台线程（自建只读连接 / 进度 / 取消；sqlite 连接只在创建它的线程里用）
@@ -149,7 +150,7 @@ docs/25-评估-历史日线增量拉取.md  增量拉取评估：缺口核算 / 
 docs/26-实施-历史日线增量入库.md  增量入库实施记录（`run_incremental` / `gap_days` 实测 / 裁剪保留策略未改）
 docs/27-实施-评分清除范围收缩.md  【清除数据】收缩为只清诊股评分两表（§26 范围边界）
 docs/28-修复-每日指标当日未生成回退失效.md  daily_basic 当日未生成时回退失效的根因与修复（`TsDailyNotReady`）
-docs/29-评估-策略筛选.md  策略筛选：需求讨论与评估 + 实施记录（§14 按页隔离 → §15 公共文件库 → §16 步骤列快照解耦）
+docs/29-评估-策略筛选.md  策略筛选：需求讨论与评估 + 实施记录（§14 按页隔离 → §15 公共文件库 → §16 步骤列快照解耦 → §18 每日指标页接入）
 docs/30-整理-仓库清理与提交准备.md  目录清理、文件清单、文档索引核对、`.gitignore` 与提交说明
 docs/img/              截图归档（`shot_cover.png` / `shot_sidebar.png`）
 ```

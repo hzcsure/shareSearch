@@ -880,7 +880,7 @@ class StrategyStore:
         return run_chain(rows, chain, adapter, self.resolve_step)
 
 
-# ---------------------------------------------------------------- 默认适配器（评分页）
+# ---------------------------------------------------------------- 默认适配器
 RATING_ADAPTER = TargetAdapter(
     key="rating",
     label="诊股评分",
@@ -889,6 +889,19 @@ RATING_ADAPTER = TargetAdapter(
         AdapterField("name", "名称", "text", "name"),
         AdapterField("exchange", "交易所", "text", "exchange"),
         AdapterField("industry", "一级行业", "text", "industry"),
+        AdapterField("l2_name", "二级行业", "text", "l2_name"),
+    ),
+)
+
+# 每日指标页（TsRow）的文本字段与评分页同构；只写属性名，不依赖 TsRow 类
+TSDAILY_ADAPTER = TargetAdapter(
+    key="tsdaily",
+    label="每日指标",
+    fields=(
+        AdapterField("code", "代码", "code", "code"),
+        AdapterField("name", "名称", "text", "name"),
+        AdapterField("exchange", "交易所", "text", "exchange"),
+        AdapterField("industry", "一级行业", "text", "l1_name"),
         AdapterField("l2_name", "二级行业", "text", "l2_name"),
     ),
 )

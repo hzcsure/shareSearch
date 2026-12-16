@@ -15,6 +15,8 @@
 
 筛选为覆盖式、零请求，与评分页同一套交互：改条件可放宽也可改回，
 不存在回不去的中间态。日期是唯一的取数参数 —— 改日期必须点【拉取数据】。
+策略筛选（CSV 名单交集/排除）与评分页共用 ``StrategyPageMixin``：
+结果 = 快照 × 面板条件 × 本页策略链，保存后自动生效；【重置】同时把链置为未生效（步骤保留）。
 """
 from __future__ import annotations
 
@@ -41,6 +43,7 @@ from PySide6.QtWidgets import (
 
 from core.applog import get_logger
 from core.store import get_store
+from core.strategy_store import TSDAILY_ADAPTER
 from core.swmap import get_map
 from core.tsdaily import (
     BACKFILL_CHOICES,
@@ -56,6 +59,7 @@ from core.tsdaily import (
     rows_from_records,
     today_iso,
 )
+from ui.strategy_mixin import StrategyPageMixin
 from ui.table_page import PageSplitter, TablePage, clip, friendly_error
 
 log = get_logger("tsdaily")
@@ -413,7 +417,7 @@ class BackfillWorker(QObject):
 
 
 # ---------------------------------------------------------------- 页面
-class TsDailyPage(TablePage):
+class TsDailyPage(StrategyPageMixin, TablePage):
     PAGE_SIZES = PAGE_SIZES
     HINT_LIMIT = HINT_LIMIT
     DEFAULT_SORT = "total_mv"
@@ -425,6 +429,7 @@ class TsDailyPage(TablePage):
     def __init__(self) -> None:
         super().__init__()
         self._init_page_state()
+        self._init_strategy("tsdaily", TSDAILY_ADAPTER)
         self._trade_date = ""
         self._l1_options: list[tuple[str, str]] = []   # (l1_name, l1_code)，与 swmap 返回顺序一致
 
@@ -612,7 +617,16 @@ class TsDailyPage(TablePage):
         self.lb_hint.setSizePolicy(QSizePolicy.Ignored, QSizePolicy.Preferred)
         self.lb_hint.setMinimumWidth(1)
         self.lb_hint.setWordWrap(False)
-        outer.addWidget(self.lb_hint)
+        # 策略状态与按钮放提示行右侧：不占条件行，独立于 lb_hint，取数提示覆盖不到它
+        self.lb_strategy_state = self._make_strategy_state_label()
+        self.btn_strategy = self._make_strategy_button()
+        hint_row = QHBoxLayout()
+        hint_row.setContentsMargins(0, 0, 0, 0)
+        hint_row.setSpacing(8)
+        hint_row.addWidget(self.lb_hint, 1)
+        hint_row.addWidget(self.lb_strategy_state)
+        hint_row.addWidget(self.btn_strategy)
+        outer.addLayout(hint_row)
         outer.addStretch(1)
         return box
 
@@ -964,19 +978,47 @@ class TsDailyPage(TablePage):
             return
         self._criteria = self._inputs()
         self._recompute()
+        res = self._chain_result
+        chain_active = bool(res is not None and res.active)
         if self._criteria.is_noop():
-            self._hint(f"未设置条件 · 共 {len(self._rows_all)} 只")
-        else:
+            if chain_active and res is not None:
+                self._hint(
+                    f"未设置条件 · {res.chain_text()} · 命中 {len(self._rows_filtered)} 只"
+                )
+            else:
+                self._hint(f"未设置条件 · 共 {len(self._rows_all)} 只")
+            return
+        if self._rows_filtered:
+            extra = f" · {res.chain_text()}" if chain_active and res is not None else ""
             self._hint(
                 f"命中 {len(self._rows_filtered)} / {len(self._rows_all)} 只 · "
-                f"{self._criteria.label()}"
+                f"{self._criteria.label()}{extra}"
             )
+            return
+        if self._rows_base:
+            # 面板条件有命中，但被策略筛选筛空（含失效全部跳过/链本身命中 0）
+            if res is not None and res.invalid:
+                self._hint("当前条件下命中 0 只 · 策略筛选有失效步骤（已跳过），请打开【策略筛选】检查")
+            else:
+                self._hint("当前条件下命中 0 只 · 策略筛选后为 0，打开【策略筛选】调整步骤")
+        else:
+            self._hint("当前条件下命中 0 只 · 放宽规模/市值/PE/换手区间或清空关键词后重新筛选")
 
     def reset_filter(self) -> None:
+        """重置条件框；同时把本页策略筛选置为「未生效」（步骤保留）。"""
         self._reset_filter_inputs()
         self._criteria = None
+        steps_n, was_enabled = self._disable_strategy_on_reset()
         self._recompute()
-        self._hint(f"条件已重置 · 共 {len(self._rows_all)} 只" if self._rows_all else NO_DATA_HINT)
+        if self._rows_all:
+            tail = " · 策略筛选已置为未生效（步骤保留）" if (steps_n and was_enabled) else ""
+            self._hint(f"条件已重置 · 共 {len(self._rows_all)} 只{tail}")
+        else:
+            self._hint(NO_DATA_HINT)
+        log.debug(
+            "指标页条件已重置 · 共 %s 只 · 策略筛选未生效（%s 步保留）",
+            len(self._rows_all), steps_n,
+        )
 
     def _reset_filter_inputs(self) -> None:
         self.cb_l1.blockSignals(True)
@@ -1002,10 +1044,15 @@ class TsDailyPage(TablePage):
             self.lb_hint.setText("条件已修改，尚未应用 · 点【条件筛选】生效")
 
     def _recompute(self) -> None:
-        self._rows_filtered = (
+        """以快照为唯一基准：先面板条件，再已保存的策略链（自动生效）。"""
+        base = (
             list(self._rows_all) if self._criteria is None
             else [r for r in self._rows_all if self._criteria.match(r)]
         )
+        self._rows_base = base
+        result = self._apply_strategy(base)
+        self._rows_filtered = list(result.rows)
+        self._update_strategy_ui()
         self._refresh_view(reset_page=True)
         self._emit_status()
 

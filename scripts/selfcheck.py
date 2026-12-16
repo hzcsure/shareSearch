@@ -4155,6 +4155,7 @@ def main() -> int:
     )
     from core.strategy_store import (
         RATING_ADAPTER as _S_ADAPTER,
+        TSDAILY_ADAPTER as _S_TSADAPTER,
         StrategyStore as _SStore,
         target_label as _s_target_label,
     )
@@ -4604,6 +4605,131 @@ def main() -> int:
     check("评分页策略 · 读库后链仍自动生效", [r.code for r in _srating._rows_filtered], ["000001"])
     check("评分页策略 · 读库不改写链开关", _sst.chain("rating")["enabled"], True)
     check("评分页策略 · 读库后按钮生效", _srating.btn_strategy.text(), "策略筛选·3步生效")
+
+    # 4.1) 每日指标页接入（StrategyPageMixin + TSDAILY_ADAPTER）
+    check("每日指标适配器 · key/label",
+          (_S_TSADAPTER.key, _S_TSADAPTER.label), ("tsdaily", "每日指标"))
+    check("每日指标适配器 · 5 个文本字段",
+          [(f.key, f.kind, f.attr) for f in _S_TSADAPTER.fields],
+          [("code", "code", "code"), ("name", "text", "name"),
+           ("exchange", "text", "exchange"), ("industry", "text", "l1_name"),
+           ("l2_name", "text", "l2_name")])
+
+    _sdir_tp = _tmp("selfcheck_strategy_ts_page")
+    shutil.rmtree(_sdir_tp, ignore_errors=True)
+    _sst_tp = _SStore(_sdir_tp, "tsdaily")
+    _f_tp_inc = _tmp("selfcheck_ts_page_inc.csv")
+    with open(_f_tp_inc, "w", encoding="utf-8") as _fh:
+        _fh.write("代码\n600519.SH\n1\n")
+    _i_tp_inc = _sst_tp.import_csv(_f_tp_inc, name="指标页保留.csv")
+    _f_tp_ex = _tmp("selfcheck_ts_page_ex.csv")
+    with open(_f_tp_ex, "w", encoding="utf-8") as _fh:
+        _fh.write("名称\n平安银行\n")
+    _i_tp_ex = _sst_tp.import_csv(_f_tp_ex, name="指标页排除.csv")
+    _sst_tp.save_chain("tsdaily", {"enabled": True, "steps": [
+        {"op": "include", "csv_id": _i_tp_inc["id"], "column_name": "代码",
+         "column_index": 0, "field": "code", "enabled": True},
+        {"op": "exclude", "csv_id": _i_tp_ex["id"], "column_name": "名称",
+         "column_index": 0, "field": "name", "enabled": True},
+    ]})
+
+    _stpage = TsDailyPage()
+    _stpage._strategy = _sst_tp
+    _stpage._rows_all = list(trows)
+    _stpage._trade_date = "2026-11-16"
+    _stpage._criteria = None
+    _stpage._recompute()
+    app.processEvents()
+    check("每日指标页策略 · 重算自动套用链",
+          [r.code for r in _stpage._rows_filtered], ["600519"])
+    check("每日指标页策略 · 基准行是链前结果", len(_stpage._rows_base), 6)
+    check("每日指标页策略 · 按钮带状态", _stpage.btn_strategy.text(), "策略筛选·2步生效")
+    check("每日指标页策略 · 状态标签明示", _stpage.lb_strategy_state.text(), "策略筛选：生效 2 步")
+    check("每日指标页策略 · 状态标签可见", _stpage.lb_strategy_state.isHidden(), False)
+    check("每日指标页策略 · 表格视图同源", [r.code for r in _stpage._rows_view], ["600519"])
+    check("每日指标页策略 · 状态栏 hits 为筛后",
+          (_stpage.status_payload()["rows"], _stpage.status_payload()["hits"]), (6, 1))
+    # 取数/读库后 lb_hint 会被结果文案覆盖，策略状态标签必须独立保留
+    _stpage._hint("已取 2026-11-16 · 6 只 · 1.0s")
+    check("每日指标页策略 · 取数提示不覆盖状态标签",
+          (_stpage.lb_strategy_state.text(), _stpage.btn_strategy.text()),
+          ("策略筛选：生效 2 步", "策略筛选·2步生效"))
+    # 面板条件叠加：关键词「600」命中 600519/600036，再经链留 600519
+    _stpage.ed_kw.setText("600")
+    _stpage.apply_filter()
+    check("每日指标页策略 · 面板条件与链叠加",
+          [r.code for r in _stpage._rows_filtered], ["600519"])
+    check("每日指标页策略 · 提示含条件与链",
+          ("命中 1 / 6 只" in _stpage.lb_hint.text()
+           and "策略筛选 2 步" in _stpage.lb_hint.text(), True),
+          (True, True))
+    # 被链筛空：关键词「银行」命中平安银行，链排除平安银行 → 0
+    _stpage.ed_kw.setText("银行")
+    _stpage.apply_filter()
+    check("每日指标页策略 · 链筛空为 0", len(_stpage._rows_filtered), 0)
+    check("每日指标页策略 · 筛空提示指向策略筛选",
+          "策略筛选后为 0" in _stpage.lb_hint.text(), True)
+    _stpage.ed_kw.clear()
+    _stpage.apply_filter()
+    check("每日指标页策略 · 清关键词后链仍生效",
+          [r.code for r in _stpage._rows_filtered], ["600519"])
+    # 面板以本页 target/中文页名打开，标题、步骤数与共享库一致
+    _tpanel = _SPanel(None, "tsdaily", "每日指标", _S_TSADAPTER, _sst_tp,
+                      base_rows=_stpage._rows_base)
+    check("每日指标页策略面板 · 标题含中文页名",
+          _tpanel.windowTitle(), "策略筛选 — 每日指标")
+    check("每日指标页策略面板 · 载入本页 2 步", _tpanel.tbl_steps.rowCount(), 2)
+    _tpanel.deleteLater()
+    # 重置：条件复位 + 链置为未生效（步骤保留）
+    _stpage.reset_filter()
+    check("每日指标页策略 · 重置回到全量", len(_stpage._rows_filtered), 6)
+    check("每日指标页策略 · 重置把链置未生效", _sst_tp.chain("tsdaily")["enabled"], False)
+    check("每日指标页策略 · 重置保留步骤", len(_sst_tp.chain("tsdaily")["steps"]), 2)
+    check("每日指标页策略 · 重置后按钮明示未生效",
+          (_stpage.btn_strategy.text(), "未生效" in _stpage.lb_strategy_state.text()),
+          ("策略筛选·未生效", True))
+    check("每日指标页策略 · 重置提示说明链未生效",
+          "策略筛选已置为未生效" in _stpage.lb_hint.text(), True)
+    _sst_tp.set_chain_enabled("tsdaily", True)
+    _stpage._recompute()
+    check("每日指标页策略 · 重新启用后恢复生效",
+          [r.code for r in _stpage._rows_filtered], ["600519"])
+    # 快照缺失：仅该步失效跳过，其余继续；界面标黄不静默
+    _tp_chain = _sst_tp.chain("tsdaily")
+    _tp_step1_id = _tp_chain["steps"][0]["id"]
+    _tp_snap1 = os.path.join(_sdir_tp, "tsdaily", "steps", _tp_step1_id + ".json")
+    os.remove(_tp_snap1)
+    _stpage._recompute()
+    check("每日指标页策略 · 快照缺失降级仍生效",
+          (_stpage._chain_result.state, _stpage._chain_result.executed,
+           _stpage._chain_result.invalid),
+          ("degraded", 1, 1))
+    check("每日指标页策略 · 降级按钮/标签明示",
+          (_stpage.btn_strategy.text(),
+           "1 步失效已跳过" in _stpage.lb_strategy_state.text()),
+          ("策略筛选·1步生效", True))
+    check("每日指标页策略 · 降级标签用 warnHint",
+          _stpage.lb_strategy_state.objectName(), "warnHint")
+    check("每日指标页策略 · 失效步骤跳过，其余继续筛",
+          [r.code for r in _stpage._rows_filtered],
+          [r.code for r in _stpage._rows_all if r.name != "平安银行"])
+    _sst_tp.save_chain("tsdaily", {"enabled": True, "steps": _tp_chain["steps"]})
+    _stpage._recompute()
+    check("每日指标页策略 · 补建快照后恢复两步生效",
+          (_stpage._chain_result.state, [r.code for r in _stpage._rows_filtered]),
+          ("active", ["600519"]))
+    check("每日指标页策略 · 列快照落在本页 steps 目录",
+          os.path.isfile(os.path.join(_sdir_tp, "tsdaily", "steps",
+                                      _tp_chain["steps"][0]["id"] + ".json")), True)
+    # 空数据（未取数）时链对空列表求值不崩，状态仍明示
+    _stpage._rows_all = []
+    _stpage._criteria = None
+    _stpage._recompute()
+    check("每日指标页策略 · 空数据求值不崩且按钮仍明示",
+          (_stpage._rows_filtered, _stpage.btn_strategy.text()),
+          ([], "策略筛选·2步生效"))
+    _stpage.deleteLater()
+    shutil.rmtree(_sdir_tp, ignore_errors=True)
 
     # 5) 面板与合并操作面板（offscreen 构造，不弹真实文件框）
     _spanel = _SPanel(None, "rating", "诊股评分", _S_ADAPTER, _sst, base_rows=_srating._rows_base)
