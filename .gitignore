@@ -1,0 +1,39 @@
+# ---------- Python ----------
+__pycache__/
+*.py[cod]
+*$py.class
+*.egg-info/
+.pytest_cache/
+.mypy_cache/
+
+# ---------- 运行日志 ----------
+logs/
+app.log
+app.log.*
+*.log
+
+# ---------- 本地数据库与运行时数据（首次运行/使用后自动生成，不入库） ----------
+data/*.db
+data/*.db-wal
+data/*.db-shm
+data/backup/
+data/strategy/
+
+# ---------- 环境与密钥 ----------
+.venv/
+venv/
+.env
+.env.*
+# 本地私密配置（Tushare token 等；模板见 config/local.example.json）
+config/local.json
+config/local.*.json
+!config/local.example.json
+
+# ---------- 编辑器 / 系统 ----------
+.idea/
+.vscode/
+.DS_Store
+Thumbs.db
+
+# ---------- 工作区内部记录（保留在本地，不提交） ----------
+.workbuddy/
