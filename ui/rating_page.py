@@ -47,7 +47,7 @@ from PySide6.QtWidgets import (
 from core.api import COL_KEYS, COLUMNS, BaiduRatingClient, RankRow
 from core.applog import get_logger
 from core.store import get_store
-from core.strategy_store import RATING_ADAPTER
+from core.strategy_filter import AdapterField, TargetAdapter
 from core.swmap import SwMap, get_map, reload_map
 from ui.strategy_mixin import StrategyPageMixin
 from ui.table_page import (
@@ -59,6 +59,45 @@ from ui.table_page import (
 )
 
 log = get_logger("rating")
+
+#: 导出单元格文本（表格导出与策略筛选字段值共用这一份：
+#: 导出 CSV 里是什么字符串，策略筛选就按什么字符串匹配）。
+_RATING_SCORE_KEYS = (
+    "avgScore", "techScore", "analystScore", "fundScore", "rvScore", "riskScore",
+)
+#: 历史字段键保持不变，保证已保存步骤（field=code/industry/...）继续可用
+_RATING_FIELD_KEYS = {
+    "stockCode": "code",
+    "stockName": "name",
+    "stockExchange": "exchange",
+    "firstIndustryName": "industry",
+    "secondIndustryName": "l2_name",
+}
+
+
+def rating_cell(row: RankRow, key: str) -> str:
+    """评分行按列键取导出字符串（与 ``export_csv`` 同源）。"""
+    d = row.as_dict()
+    value = d.get(key)
+    if key in _RATING_SCORE_KEYS:
+        return "--" if value is None else f"{value:g}"
+    return "" if value is None else str(value)
+
+
+#: 策略筛选适配器：字段 = 输出列表的全部列（标签与导出表头一致），全部按字符串匹配。
+RATING_ADAPTER = TargetAdapter(
+    key="rating",
+    label="诊股评分",
+    fields=tuple(
+        AdapterField(
+            key=_RATING_FIELD_KEYS.get(col_key, col_key),
+            label=col_label,
+            kind="code" if col_key == "stockCode" else "text",
+            getter=(lambda row, _k=col_key: rating_cell(row, _k)),
+        )
+        for col_key, col_label in COLUMNS
+    ),
+)
 
 SCORE_COLS = {
     "avgScore", "techScore", "analystScore", "fundScore", "rvScore", "riskScore",
@@ -1444,21 +1483,7 @@ class RatingPage(StrategyPageMixin, TablePage):
                 writer = csv.writer(fh)
                 writer.writerow(headers)
                 for row in self._rows_view:
-                    d = row.as_dict()
-                    writer.writerow([
-                        d["stockCode"],
-                        d["stockName"],
-                        d["stockExchange"],
-                        "--" if d["avgScore"] is None else f"{d['avgScore']:g}",
-                        "--" if d["techScore"] is None else f"{d['techScore']:g}",
-                        "--" if d["analystScore"] is None else f"{d['analystScore']:g}",
-                        "--" if d["fundScore"] is None else f"{d['fundScore']:g}",
-                        "--" if d["rvScore"] is None else f"{d['rvScore']:g}",
-                        "--" if d["riskScore"] is None else f"{d['riskScore']:g}",
-                        d["goUp"],
-                        d["firstIndustryName"],
-                        d["secondIndustryName"],
-                    ])
+                    writer.writerow([rating_cell(row, key) for key, _label in COLUMNS])
         except OSError as exc:
             log.exception("导出 CSV 失败 · %s", path)
             QMessageBox.critical(self, "导出失败", str(exc))

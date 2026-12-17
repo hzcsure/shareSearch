@@ -3,9 +3,10 @@
 口径见 ``docs/29-评估-策略筛选.md``：
 
 - 结果恒等于「快照 × 面板条件 × 策略链」；链步骤为「保留命中（交集）/ 排除」。
-- CSV 任意一列映射到输出列表的文本字段：
-  - 代码字段走 ``normalize_code``（去市场前后缀/分隔符、1–5 位补零到 6 位）；
-  - 其余文本 NFKC → 去首尾空白 → 压缩连续空白后**精确相等**（大小写敏感）。
+- CSV 任意一列映射到输出列表的列（字段集合 = 列表的全部列；数值列同样可选）：
+  - 字段值按「列表导出 CSV 的单元格文本」取字符串（适配器提供 ``getter``）；
+  - 代码列走 ``normalize_code``（去市场前后缀/分隔符、1–5 位补零到 6 位）；
+  - 其余列（含数值列）统一 NFKC → 去首尾空白 → 压缩连续空白后**精确相等**（大小写敏感）。
 - 文件级默认属性（编码/分隔符/含标题行）在导入时一次确定。
 - 保存步骤时把所选作用列的原始去重值抽取为步骤专属的「列快照」；
   求值只读快照，与公共库 CSV 文件解耦（文件删除/替换不影响已保存步骤）；
@@ -369,12 +370,25 @@ def extract_column_payload(table: CsvTable, index: int) -> dict[str, Any]:
 # ---------------------------------------------------------------- 目标列表适配器
 @dataclass(frozen=True)
 class AdapterField:
-    """输出列表上一个可匹配的文本字段。"""
+    """输出列表上的一个可匹配列（字段与列表列一一对应，按字符串匹配）。
+
+    - ``key``：步骤里持久化的字段键（新页面与列键一致；历史字段键保持稳定）；
+    - ``label``：与列表列标题 / 导出 CSV 表头一致；
+    - ``kind``：``code``（代码列保留去前后缀/补零归一化）或 ``text``（精确字符串）；
+    - ``getter``：按列表导出文本取该行字符串（数值列也按显示的字符串）；
+      为空时退回 ``getattr(row, attr or key)``。
+    """
 
     key: str
     label: str
     kind: str = "text"   # "code" | "text"
-    attr: str = ""       # 行对象上的属性名；空则用 key
+    attr: str = ""       # 行对象上的属性名；空则用 key（无 getter 时生效）
+    getter: Callable[[Any], str] | None = None
+
+    def value_of(self, row: Any) -> Any:
+        if self.getter is not None:
+            return self.getter(row)
+        return getattr(row, self.attr or self.key, None)
 
 
 @dataclass(frozen=True)
@@ -541,7 +555,6 @@ def run_chain(
         oc.column_label = src.column_label
         oc.stats = src.stats
         oc.effective = src.effective
-        attr = fspec.attr or fspec.key
         kind = fspec.kind
         values = src.values
         before_n = len(cur)
@@ -549,13 +562,13 @@ def run_chain(
         remain: list[Any] = []
         if op == "include":
             for row in cur:
-                nv = normalize_value(getattr(row, attr, None), kind)
+                nv = normalize_value(fspec.value_of(row), kind)
                 if nv and nv in values:
                     matched += 1
                     remain.append(row)
         else:
             for row in cur:
-                nv = normalize_value(getattr(row, attr, None), kind)
+                nv = normalize_value(fspec.value_of(row), kind)
                 if nv and nv in values:
                     matched += 1
                 else:

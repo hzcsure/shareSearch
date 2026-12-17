@@ -4154,12 +4154,19 @@ def main() -> int:
         run_chain as _s_run_chain,
     )
     from core.strategy_store import (
-        RATING_ADAPTER as _S_ADAPTER,
-        TSDAILY_ADAPTER as _S_TSADAPTER,
         StrategyStore as _SStore,
         target_label as _s_target_label,
     )
-    from ui.rating_page import RatingPage as _SratingPage
+    from core.api import COLUMNS as _R_COLUMNS
+    from ui.rating_page import (
+        RATING_ADAPTER as _S_ADAPTER,
+        RatingPage as _SratingPage,
+    )
+    from ui.tsdaily_page import (
+        COLUMNS as _TS_COLUMNS,
+        TSDAILY_ADAPTER as _S_TSADAPTER,
+    )
+    _S_SWADAPTER = swquote_page_mod.SWQUOTE_ADAPTER
     from ui import strategy_panel as _spmod
     from ui.strategy_panel import (
         StrategyPanel as _SPanel,
@@ -4606,14 +4613,41 @@ def main() -> int:
     check("评分页策略 · 读库不改写链开关", _sst.chain("rating")["enabled"], True)
     check("评分页策略 · 读库后按钮生效", _srating.btn_strategy.text(), "策略筛选·3步生效")
 
-    # 4.1) 每日指标页接入（StrategyPageMixin + TSDAILY_ADAPTER）
-    check("每日指标适配器 · key/label",
+    # 4.1) 三页适配器对齐：字段 = 输出列表的全部列（标签 = 导出表头），全部按字符串匹配
+    check("适配器 · 评分页字段 = 列表全部列（标签与导出表头一致）",
+          [f.label for f in _S_ADAPTER.fields],
+          [label for _key, label in _R_COLUMNS])
+    check("适配器 · 评分页字段数", len(_S_ADAPTER.fields), len(_R_COLUMNS))
+    check("适配器 · 评分页全部按导出字符串取值",
+          all(f.getter is not None for f in _S_ADAPTER.fields), True)
+    check("适配器 · 评分页仅代码列走代码归一化",
+          [(f.key, f.kind) for f in _S_ADAPTER.fields if f.kind != "text"],
+          [("code", "code")])
+    check("适配器 · 评分页历史字段键保持稳定",
+          [f.key for f in _S_ADAPTER.fields][:5],
+          ["code", "name", "exchange", "avgScore", "techScore"])
+    check("适配器 · 每日指标 key/label",
           (_S_TSADAPTER.key, _S_TSADAPTER.label), ("tsdaily", "每日指标"))
-    check("每日指标适配器 · 5 个文本字段",
-          [(f.key, f.kind, f.attr) for f in _S_TSADAPTER.fields],
-          [("code", "code", "code"), ("name", "text", "name"),
-           ("exchange", "text", "exchange"), ("industry", "text", "l1_name"),
-           ("l2_name", "text", "l2_name")])
+    check("适配器 · 每日指标字段 = 列表全部列（键/标签与导出表头一致）",
+          [(f.key, f.label) for f in _S_TSADAPTER.fields],
+          [(k, label) for k, label, _w in _TS_COLUMNS])
+    check("适配器 · 每日指标全部按导出字符串取值",
+          all(f.getter is not None for f in _S_TSADAPTER.fields), True)
+    check("适配器 · 每日指标仅代码列走代码归一化",
+          [(f.key, f.kind) for f in _S_TSADAPTER.fields if f.kind != "text"],
+          [("code", "code")])
+    check("适配器 · 全市场行情 key/label",
+          (_S_SWADAPTER.key, _S_SWADAPTER.label), ("swquote", "全市场实时行情"))
+    check("适配器 · 全市场行情字段 = 列表全部列（键/标签与导出表头一致）",
+          [(f.key, f.label) for f in _S_SWADAPTER.fields],
+          [(k, title) for k, title, _w, _v in swquote_page_mod.COLUMNS])
+    check("适配器 · 全市场行情全部按导出字符串取值",
+          all(f.getter is not None for f in _S_SWADAPTER.fields), True)
+    check("适配器 · 全市场行情仅代码列走代码归一化",
+          [(f.key, f.kind) for f in _S_SWADAPTER.fields if f.kind != "text"],
+          [("code", "code")])
+    check("策略页名映射 · 全市场实时行情",
+          _s_target_label("swquote"), "全市场实时行情")
 
     _sdir_tp = _tmp("selfcheck_strategy_ts_page")
     shutil.rmtree(_sdir_tp, ignore_errors=True)
@@ -5071,6 +5105,170 @@ def main() -> int:
           os.path.isfile(os.path.join(_sdir2, "rating", "steps", "s_draft001.json")), True)
     check("草稿步骤 · 保存后链含 2 步",
           len(_sst2.chain("rating")["steps"]), 2)
+
+    # 全部列按导出字符串匹配（含数值列）
+    _scol_dir = _tmp("selfcheck_strategy_cols")
+    shutil.rmtree(_scol_dir, ignore_errors=True)
+    _sst_c = _SStore(_scol_dir)
+    _f_score = _tmp("selfcheck_score.csv")
+    with open(_f_score, "w", encoding="utf-8") as _fh:
+        _fh.write("综合评分\n9\n")
+    _i_score = _sst_c.import_csv(_f_score, name="评分池.csv")
+    _sst_c.save_chain("rating", {"enabled": True, "steps": [
+        {"op": "include", "csv_id": _i_score["id"], "column_name": "综合评分",
+         "column_index": 0, "field": "avgScore", "enabled": True},
+    ]})
+    _r_score = _sst_c.apply_chain("rating", _srows, _S_ADAPTER)
+    check("全列匹配 · 数值列按导出字符串命中（综合评分 9）",
+          [r.code for r in _r_score.rows], ["000001"])
+    _f_score2 = _tmp("selfcheck_score2.csv")
+    with open(_f_score2, "w", encoding="utf-8") as _fh:
+        _fh.write("综合评分\n9.0\n")
+    _i_score2 = _sst_c.import_csv(_f_score2, name="评分池2.csv")
+    _sst_c.save_chain("rating", {"enabled": True, "steps": [
+        {"op": "include", "csv_id": _i_score2["id"], "column_name": "综合评分",
+         "column_index": 0, "field": "avgScore", "enabled": True},
+    ]})
+    check("全列匹配 · 字符串精确（9.0 不命中导出的 9）",
+          _sst_c.apply_chain("rating", _srows, _S_ADAPTER).kept, 0)
+    _f_sup = _tmp("selfcheck_up.csv")
+    with open(_f_sup, "w", encoding="utf-8") as _fh:
+        _fh.write("上升\n559\n-4\n")
+    _i_sup = _sst_c.import_csv(_f_sup, name="上升池.csv")
+    _sst_c.save_chain("rating", {"enabled": True, "steps": [
+        {"op": "include", "csv_id": _i_sup["id"], "column_name": "上升",
+         "column_index": 0, "field": "goUp", "enabled": True},
+    ]})
+    check("全列匹配 · 非典型文本列（上升）可筛",
+          [r.code for r in _sst_c.apply_chain("rating", _srows, _S_ADAPTER).rows],
+          ["600519", "000001"])
+
+    # 8) 全市场实时行情页接入策略筛选
+    _sdir_sw = _tmp("selfcheck_strategy_swquote")
+    shutil.rmtree(_sdir_sw, ignore_errors=True)
+    _sst_sw = _SStore(_sdir_sw, "swquote")
+    _f_sw_st = _tmp("selfcheck_sw_status.csv")
+    with open(_f_sw_st, "w", encoding="utf-8-sig") as _fh:
+        _fh.write("状态\n正常\n涨停\n")
+    _i_sw_st = _sst_sw.import_csv(_f_sw_st, name="状态池.csv")
+    _f_sw_nm = _tmp("selfcheck_sw_name.csv")
+    with open(_f_sw_nm, "w", encoding="utf-8-sig") as _fh:
+        _fh.write("名称\n邯郸钢铁\n")
+    _i_sw_nm = _sst_sw.import_csv(_f_sw_nm, name="名称排除.csv")
+    _sst_sw.save_chain("swquote", {"enabled": True, "steps": [
+        {"op": "include", "csv_id": _i_sw_st["id"], "column_name": "状态",
+         "column_index": 0, "field": "status", "enabled": True},
+        {"op": "exclude", "csv_id": _i_sw_nm["id"], "column_name": "名称",
+         "column_index": 0, "field": "name", "enabled": True},
+    ]})
+    _sw_ui = _tmp("selfcheck_strategy_swquote.db")
+    for _ext in ("", "-wal", "-shm"):
+        if os.path.exists(_sw_ui + _ext):
+            os.remove(_sw_ui + _ext)
+    _swpage = swquote_page_mod.SwQuotePage(store=quote_store_mod.QuoteStore(_sw_ui))
+    _swpage._strategy = _sst_sw
+    _swpage._chain_result = None
+    _swpage._update_strategy_ui()
+    check("全市场页策略 · 空态也明示已保存链状态",
+          _swpage.btn_strategy.text(), "策略筛选·2步生效")
+    _swpage.apply_snapshot(snap_ui)
+    app.processEvents()
+    check("全市场页策略 · 自动套用本页链",
+          [q.code for q in _swpage._rows_filtered], ["600000"])
+    check("全市场页策略 · 基准行是链前结果", len(_swpage._rows_base), 4)
+    check("全市场页策略 · 按钮带状态", _swpage.btn_strategy.text(), "策略筛选·2步生效")
+    check("全市场页策略 · 状态标签明示", _swpage.lb_strategy_state.text(), "策略筛选：生效 2 步")
+    check("全市场页策略 · 状态标签可见", _swpage.lb_strategy_state.isHidden(), False)
+    check("全市场页策略 · 入口在顶部工具条（非底部提示行）",
+          (_swpage.panel.isAncestorOf(_swpage.btn_strategy),
+           _swpage.panel.isAncestorOf(_swpage.lb_strategy_state),
+           _swpage.output.isAncestorOf(_swpage.btn_strategy)),
+          (True, True, False))
+    check("全市场页策略 · 状态栏 rows/hits",
+          (_swpage.status_payload()["rows"], _swpage.status_payload()["hits"]), (4, 1))
+    check("全市场页策略 · 状态栏 criteria 含链摘要",
+          "策略筛选 2 步" in _swpage.status_payload()["criteria"], True)
+    check("全市场页策略 · 表标题含链摘要",
+          "策略筛选 2 步" in _swpage.lb_stat.text(), True)
+    _swpage._hint("刷新完成 · 数据时间 14:03:52")
+    check("全市场页策略 · 刷新提示不覆盖状态标签",
+          (_swpage.lb_strategy_state.text(), "策略筛选 2 步" in _swpage.lb_stat.text()),
+          ("策略筛选：生效 2 步", True))
+    _swpage.ed_search.setText("600001")
+    _swpage._search_timer.stop()
+    _swpage._apply_filters()
+    app.processEvents()
+    check("全市场页策略 · 面板条件与链叠加",
+          (len(_swpage._rows_base), len(_swpage._rows_filtered)), (1, 0))
+    check("全市场页策略 · 链筛空提示指向策略筛选",
+          ("策略筛选后为 0" in _swpage.lb_no_match.text()
+           and "面板条件命中 1 只" in _swpage.lb_no_match.text()), True)
+    _swpage.clear_filters()
+    app.processEvents()
+    check("全市场页策略 · 清空回到全量", len(_swpage._rows_filtered), 4)
+    check("全市场页策略 · 清空把链置未生效", _sst_sw.chain("swquote")["enabled"], False)
+    check("全市场页策略 · 清空保留步骤", len(_sst_sw.chain("swquote")["steps"]), 2)
+    check("全市场页策略 · 清空后按钮明示未生效",
+          (_swpage.btn_strategy.text(), "未生效" in _swpage.lb_strategy_state.text()),
+          ("策略筛选·未生效", True))
+    check("全市场页策略 · 清空后状态栏 criteria 不含链",
+          _swpage.status_payload()["criteria"], "")
+    _sst_sw.set_chain_enabled("swquote", True)
+    _swpage._recompute()
+    check("全市场页策略 · 重新启用后恢复",
+          (_swpage._chain_result.state, [q.code for q in _swpage._rows_filtered]),
+          ("active", ["600000"]))
+    _sw_chain = _sst_sw.chain("swquote")
+    _sw_snap1 = os.path.join(_sdir_sw, "swquote", "steps", _sw_chain["steps"][0]["id"] + ".json")
+    check("全市场页策略 · 列快照落在本页 steps 目录", os.path.isfile(_sw_snap1), True)
+    os.remove(_sw_snap1)
+    _swpage._recompute()
+    check("全市场页策略 · 快照缺失降级",
+          (_swpage._chain_result.state, _swpage._chain_result.executed,
+           _swpage._chain_result.invalid), ("degraded", 1, 1))
+    check("全市场页策略 · 降级标签用 warnHint",
+          (_swpage.lb_strategy_state.objectName(),
+           "1 步失效已跳过" in _swpage.lb_strategy_state.text()), ("warnHint", True))
+    check("全市场页策略 · 失效步骤跳过后继续排除",
+          [q.code for q in _swpage._rows_filtered],
+          ["600000", "603213", "600002"])
+    _sst_sw.save_chain("swquote", {"enabled": True, "steps": _sw_chain["steps"]})
+    _swpage._recompute()
+    check("全市场页策略 · 补建快照后恢复两步生效",
+          (_swpage._chain_result.state, [q.code for q in _swpage._rows_filtered]),
+          ("active", ["600000"]))
+    _f_sw_price = _tmp("selfcheck_sw_price.csv")
+    with open(_f_sw_price, "w", encoding="utf-8-sig") as _fh:
+        _fh.write("现价\n10.33\n11.00\n")
+    _i_sw_price = _sst_sw.import_csv(_f_sw_price, name="现价池.csv")
+    _sst_sw.save_chain("swquote", {"enabled": True, "steps": [
+        {"op": "include", "csv_id": _i_sw_price["id"], "column_name": "现价",
+         "column_index": 0, "field": "price", "enabled": True},
+    ]})
+    _swpage._recompute()
+    check("全市场页策略 · 数值列按导出字符串命中（现价）",
+          [q.code for q in _swpage._rows_filtered], ["600000", "600001"])
+    check("全市场页策略 · 链摘要（现价 1 步）",
+          (_swpage.btn_strategy.text(), _swpage._chain_result.chain_text()),
+          ("策略筛选·1步生效", "策略筛选 1 步（4 → 2）"))
+    _swpanel = _SPanel(None, "swquote", "全市场实时行情", _S_SWADAPTER, _sst_sw,
+                       base_rows=list(_swpage._rows_base))
+    check("全市场页策略面板 · 标题含中文页名",
+          _swpanel.windowTitle(), "策略筛选 — 全市场实时行情")
+    check("全市场页策略面板 · 载入本页 1 步", _swpanel.tbl_steps.rowCount(), 1)
+    _swpanel.deleteLater()
+    _swpage._rows_all = []
+    _swpage._criteria = None
+    _swpage._recompute()
+    check("全市场页策略 · 空数据求值不崩且按钮仍明示",
+          (_swpage._rows_filtered, _swpage.btn_strategy.text()),
+          ([], "策略筛选·1步生效"))
+    _swpage.deleteLater()
+    shutil.rmtree(_sdir_sw, ignore_errors=True)
+    shutil.rmtree(_scol_dir, ignore_errors=True)
+    for _ext in ("", "-wal", "-shm"):
+        if os.path.exists(_sw_ui + _ext):
+            os.remove(_sw_ui + _ext)
 
     _srating.deleteLater()
     _spanel.deleteLater()

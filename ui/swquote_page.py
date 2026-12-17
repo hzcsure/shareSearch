@@ -79,7 +79,9 @@ from core.quote import (
     today_iso,
 )
 from core.quote_store import QuoteStore, SaveResult
+from core.strategy_filter import AdapterField, TargetAdapter
 from core.swmap import get_map
+from ui.strategy_mixin import StrategyPageMixin
 from ui.swlive_page import StockDialog
 from ui.table_page import PageSplitter, TablePage, clip, friendly_error
 
@@ -228,6 +230,32 @@ def format_cell(key: str, quote: StockQuote) -> str:
     if key in {"l1_name", "l2_name", "l3_name"}:
         return getattr(quote, key, "") or "—"
     return str(getattr(quote, key, "") or "—")
+
+
+# ---------------------------------------------------------------- 导出单元格 / 策略筛选适配器
+def export_cell(quote: StockQuote, key: str) -> str:
+    """导出单元格文本（导出 CSV / 右键复制 / 策略筛选字段值共用）。
+
+    去掉千分位逗号：`1,521.50` 在 CSV 里会被引号包住，按逗号切列就整行错位；
+    策略筛选按这份文本做字符串精确匹配（CSV 里写的就是这里导出的字符串）。
+    """
+    return format_cell(key, quote).replace(",", "")
+
+
+#: 字段 = 输出列表的全部列（标签与导出表头一致），全部按字符串匹配。
+SWQUOTE_ADAPTER = TargetAdapter(
+    key="swquote",
+    label="全市场实时行情",
+    fields=tuple(
+        AdapterField(
+            key=col_key,
+            label=col_label,
+            kind="code" if col_key == "code" else "text",
+            getter=(lambda row, _k=col_key: export_cell(row, _k)),
+        )
+        for col_key, col_label, _w, _v in COLUMNS
+    ),
+)
 
 
 def _align_for(key: str) -> int:
@@ -575,7 +603,7 @@ def default_store() -> QuoteStore:
     return QuoteStore()
 
 
-class SwQuotePage(TablePage):
+class SwQuotePage(StrategyPageMixin, TablePage):
     """全市场个股实时行情。复用 `TablePage` 的排序 / 分页 / 后台线程 / 折叠面板。"""
 
     PAGE_SIZES = ["50", "100", "200", "500", "全部"]
@@ -591,6 +619,7 @@ class SwQuotePage(TablePage):
         """`store` 只为自检注入临时库用；生产路径 `SwQuotePage()` 走 `default_store()`。"""
         super().__init__()
         self._init_page_state()
+        self._init_strategy("swquote", SWQUOTE_ADAPTER)
         self._store = store if store is not None else default_store()
         self._snapshot: Snapshot | None = None
         self._quotes: list[StockQuote] = []
@@ -655,6 +684,8 @@ class SwQuotePage(TablePage):
         self._esc = QShortcut(QKeySequence(Qt.Key_Escape), self.ed_search)
         self._esc.setContext(Qt.WidgetShortcut)
         self._esc.activated.connect(self.clear_search)
+        # 空库时 _restore() 提前返回也要把已保存策略链的状态明示出来
+        self._update_strategy_ui()
 
     # ---------------- 界面构建 ----------------
     def _build_top(self) -> QWidget:
@@ -701,6 +732,12 @@ class SwQuotePage(TablePage):
         self.lb_progress.setObjectName("hint")
         row1.addWidget(self.lb_progress)
         row1.addStretch(1)
+
+        # 策略筛选入口放在顶部工具条（与【刷新】同一视觉层级，打开页面即可见）；
+        # 状态标签独立于底部 lb_hint：刷新/补数提示覆盖 lb_hint 时不丢失效警示。
+        row1.addWidget(self._make_strategy_state_label())
+        row1.addWidget(self._make_strategy_button())
+        row1.addSpacing(4)
 
         self.btn_cols = QPushButton("列 ▾")
         self.btn_cols.setToolTip("勾选可选列（昨收/振幅/成交量/涨跌停价/二三级行业）")
@@ -905,13 +942,16 @@ class SwQuotePage(TablePage):
         self.stack.setCurrentIndex(1)
         layout.addWidget(self.stack, 1)
 
+        hint_row = QHBoxLayout()
+        hint_row.setSpacing(8)
         self.lb_hint = QLabel(EMPTY_TEXT)
         self.lb_hint.setObjectName("hint")
         # 异常串可达数百字符，必须隔离 sizeHint，否则会顶宽整个面板
         self.lb_hint.setSizePolicy(QSizePolicy.Ignored, QSizePolicy.Preferred)
         self.lb_hint.setMinimumWidth(1)
         self.lb_hint.setWordWrap(False)
-        layout.addWidget(self.lb_hint)
+        hint_row.addWidget(self.lb_hint, 1)
+        layout.addLayout(hint_row)
         return box
 
     def _build_state(self, text: str, button_text: str, slot,
@@ -1127,15 +1167,26 @@ class SwQuotePage(TablePage):
         return criteria
 
     def _apply_filters(self, reset_page: bool = True) -> None:
-        """条件作用于同一份内存快照，**不重新取数**。"""
+        """条件作用于同一份内存快照，**不重新取数**。
+
+        结果 = 面板条件 → 本页策略链（`swquote`）；链自动生效，状态标签始终明示。
+        """
         criteria = self._build_criteria()
         if criteria.is_noop():
             self._criteria = None
-            self._rows_filtered = list(self._rows_all)
+            base = list(self._rows_all)
         else:
             self._criteria = criteria
-            self._rows_filtered = [quote for quote in self._rows_all if criteria.match(quote)]
+            base = [quote for quote in self._rows_all if criteria.match(quote)]
+        self._rows_base = base
+        result = self._apply_strategy(base)
+        self._rows_filtered = list(result.rows)
+        self._update_strategy_ui()
         self._refresh_view(reset_page=reset_page)
+
+    def _recompute(self) -> None:
+        """策略面板保存后回调：重新按「面板条件 × 策略链」计算（页码归 1）。"""
+        self._apply_filters(reset_page=True)
 
     def clear_filters(self) -> None:
         """一键复位**全部**条件（含搜索词与价格区间）。**不动快照、不重新取数**。
@@ -1167,8 +1218,10 @@ class SwQuotePage(TablePage):
         self.sp_pct_lo.setVisible(False)
         self.sp_pct_hi.setVisible(False)
         self._search_timer.stop()
+        steps_n, was_enabled = self._disable_strategy_on_reset()
         self._apply_filters(reset_page=True)
-        self._say("已清空全部筛选条件")
+        tail = " · 策略筛选已置为未生效（步骤保留）" if (steps_n and was_enabled) else ""
+        self._say(f"已清空全部筛选条件{tail}")
 
     def clear_search(self) -> None:
         """Esc：只清搜索词（其余条件保留）。"""
@@ -1220,13 +1273,20 @@ class SwQuotePage(TablePage):
             self.lb_stat.setText(EMPTY_TEXT)
             self.lb_stat.setToolTip(EMPTY_TEXT)
             return
+        res = self._chain_result
+        chain_active = bool(res is not None and res.active)
         if self._criteria is None:
             text = f"共 {total} {ROW_UNIT}"
-            self.lb_stat.setToolTip("")
+            tip = ""
         else:
             text = f"命中 {hits} / {total} {ROW_UNIT} · 筛选：{self._criteria.label()}"
-            self.lb_stat.setToolTip(self._criteria.label())
+            tip = self._criteria.label()
+        if chain_active and res is not None:
+            chain_text = res.chain_text()
+            text += f" · {chain_text}"
+            tip = f"{tip} · {chain_text}" if tip else chain_text
         self.lb_stat.setText(clip(text, 150))
+        self.lb_stat.setToolTip(tip)
 
     def _sync_state_view(self) -> None:
         """空态 / 无匹配态 / 表格 三选一。两种空态的**文案必须不同**（docs/18 R7）：
@@ -1235,8 +1295,16 @@ class SwQuotePage(TablePage):
             self.stack.setCurrentWidget(self.empty_box)
             return
         if not self._rows_filtered:
-            condition = self._criteria.label() if self._criteria is not None else "—"
-            self.lb_no_match.setText(clip(f"{NO_MATCH_TEXT} · 当前条件：{condition}", 200))
+            base_n = len(self._rows_base)
+            res = self._chain_result
+            if base_n > 0 and res is not None and res.active:
+                extra = (f"（{res.invalid} 步失效已跳过）" if res.invalid else "")
+                msg = (f"{NO_MATCH_TEXT} · 面板条件命中 {base_n} 只 · "
+                       f"策略筛选后为 0{extra}")
+                self.lb_no_match.setText(clip(msg, 200))
+            else:
+                condition = self._criteria.label() if self._criteria is not None else "—"
+                self.lb_no_match.setText(clip(f"{NO_MATCH_TEXT} · 当前条件：{condition}", 200))
             self.stack.setCurrentWidget(self.no_match_box)
             return
         self.stack.setCurrentWidget(self.table)
@@ -1593,7 +1661,7 @@ class SwQuotePage(TablePage):
             QApplication.clipboard().setText(quote.code)
             self._say(f"已复制代码 {quote.code}")
         elif chosen is act_row:
-            cells = [format_cell(key, quote).replace(",", "") for key in self._visible_keys]
+            cells = [export_cell(quote, key) for key in self._visible_keys]
             QApplication.clipboard().setText("\t".join(cells))
             self._say(f"已复制整行 {quote.code} {quote.name}")
 
@@ -1603,13 +1671,18 @@ class SwQuotePage(TablePage):
         snap_at = ""
         if snapshot is not None and snapshot.data_date:
             snap_at = f"{snapshot.data_date[5:]} {snapshot.data_time}".strip()
+        criteria_text = self._criteria.label() if self._criteria is not None else ""
+        res = self._chain_result
+        if res is not None and res.active:
+            chain_text = res.chain_text()
+            criteria_text = f"{criteria_text} · {chain_text}" if criteria_text else chain_text
         return {
             "label": "行情",
             "unit": ROW_UNIT,
             "snap_at": snap_at,
             "rows": len(self._rows_all),
             "hits": len(self._rows_filtered),
-            "criteria": self._criteria.label() if self._criteria is not None else "",
+            "criteria": criteria_text,
         }
 
     # ---------------- 导出 ----------------
@@ -1631,7 +1704,7 @@ class SwQuotePage(TablePage):
         headers = [COL_TITLE.get(key, key) for key in self._visible_keys]
         # 去掉千分位：`1,521.50` 在 CSV 里会被引号包住，按逗号切列就整行错位
         rows = [
-            [format_cell(key, quote).replace(",", "") for key in self._visible_keys]
+            [export_cell(quote, key) for key in self._visible_keys]
             for quote in self._rows_view
         ]
         try:

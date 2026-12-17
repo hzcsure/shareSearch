@@ -32,7 +32,6 @@ from typing import Any, Mapping
 from core.applog import get_logger
 from core.strategy_filter import (
     MAX_CSV_BYTES,
-    AdapterField,
     ChainResult,
     ColumnStats,
     CsvError,
@@ -61,6 +60,7 @@ DEFAULT_LIBRARY: dict[str, Any] = {"version": 1, "items": []}
 TARGET_LABELS: dict[str, str] = {
     "rating": "诊股评分",
     "tsdaily": "每日指标",
+    "swquote": "全市场实时行情",
 }
 
 
@@ -879,32 +879,6 @@ class StrategyStore:
         chain = self.chain(target)
         return run_chain(rows, chain, adapter, self.resolve_step)
 
-
-# ---------------------------------------------------------------- 默认适配器
-RATING_ADAPTER = TargetAdapter(
-    key="rating",
-    label="诊股评分",
-    fields=(
-        AdapterField("code", "代码", "code", "code"),
-        AdapterField("name", "名称", "text", "name"),
-        AdapterField("exchange", "交易所", "text", "exchange"),
-        AdapterField("industry", "一级行业", "text", "industry"),
-        AdapterField("l2_name", "二级行业", "text", "l2_name"),
-    ),
-)
-
-# 每日指标页（TsRow）的文本字段与评分页同构；只写属性名，不依赖 TsRow 类
-TSDAILY_ADAPTER = TargetAdapter(
-    key="tsdaily",
-    label="每日指标",
-    fields=(
-        AdapterField("code", "代码", "code", "code"),
-        AdapterField("name", "名称", "text", "name"),
-        AdapterField("exchange", "交易所", "text", "exchange"),
-        AdapterField("industry", "一级行业", "text", "l1_name"),
-        AdapterField("l2_name", "二级行业", "text", "l2_name"),
-    ),
-)
 
 _stores: dict[str, StrategyStore] = {}
 _store_lock = threading.Lock()

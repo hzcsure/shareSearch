@@ -43,7 +43,7 @@ from PySide6.QtWidgets import (
 
 from core.applog import get_logger
 from core.store import get_store
-from core.strategy_store import TSDAILY_ADAPTER
+from core.strategy_filter import AdapterField, TargetAdapter
 from core.swmap import get_map
 from core.tsdaily import (
     BACKFILL_CHOICES,
@@ -293,6 +293,34 @@ class TsModel(QAbstractTableModel):
             if key == "dv_ttm" and value is None:
                 return "股息率为空：报告期内未分红"
         return None
+
+
+
+# ---------------------------------------------------------------- 导出单元格 / 策略筛选适配器
+def ts_export_cell(row: TsRow, key: str, trade_date: str = "") -> str:
+    """按列键取导出字符串（表格导出与策略筛选字段值共用：导出什么字符串就按什么匹配）。"""
+    value = TsModel._value(row, key)
+    if key in NUM2:
+        return "" if value is None else f"{value:.2f}"
+    if key == "trade_date":
+        return str(value or trade_date or "")
+    return "--" if value in (None, "") else str(value)
+
+
+#: 字段 = 输出列表的全部列（标签与导出表头一致），全部按字符串匹配。
+TSDAILY_ADAPTER = TargetAdapter(
+    key="tsdaily",
+    label="每日指标",
+    fields=tuple(
+        AdapterField(
+            key=col_key,
+            label=col_label,
+            kind="code" if col_key == "code" else "text",
+            getter=(lambda row, _k=col_key: ts_export_cell(row, _k)),
+        )
+        for col_key, col_label, _w in COLUMNS
+    ),
+)
 
 
 # ---------------------------------------------------------------- 线程
@@ -1063,13 +1091,8 @@ class TsDailyPage(StrategyPageMixin, TablePage):
 
     # ---------------- 导出 ----------------
     def _export_cell(self, row: TsRow, key: str) -> str:
-        """按列键取导出值。与表格同一套取值口径（`TsModel._value`），不另写一份。"""
-        value = TsModel._value(row, key)
-        if key in NUM2:
-            return "" if value is None else f"{value:.2f}"
-        if key == "trade_date":
-            return str(value or self._trade_date or "")
-        return "--" if value in (None, "") else str(value)
+        """按列键取导出值。与表格/策略筛选同一套取值口径（`ts_export_cell`）。"""
+        return ts_export_cell(row, key, self._trade_date)
 
     def export_csv(self) -> None:
         if not self._rows_view:
