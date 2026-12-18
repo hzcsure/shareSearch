@@ -71,7 +71,9 @@ from core.screen_query import (
     UNCLASSIFIED,
     ScreenCondition,
 )
+from core.strategy_filter import AdapterField, TargetAdapter
 from ui.screen_worker import ScreenWorker
+from ui.strategy_mixin import StrategyPageMixin
 from ui.table_page import TablePage, clip
 
 log = get_logger("screen")
@@ -208,6 +210,41 @@ def fmt_cell(key: str, hit: ScreenHit) -> str:
     return ""
 
 
+# ---------------------------------------------------------------- 导出单元格 / 策略筛选适配器
+SCREEN_FIELD_KEYS = DEFAULT_KEYS + OPTIONAL_KEYS
+SCREEN_REF_DEFAULT = "前N日最高收"
+
+
+def screen_export_cell(hit: ScreenHit, key: str) -> str:
+    """导出单元格文本（导出 CSV / 右键复制 / 策略筛选字段值共用，去千分位逗号）。"""
+    return fmt_cell(key, hit).replace(",", "")
+
+
+def build_screen_adapter(ref_title: str = SCREEN_REF_DEFAULT) -> TargetAdapter:
+    """字段 = 输出列表全部 19 列（标签与导出表头一致），全部按字符串精确匹配。
+
+    ``ref`` 的标签随当前方向/N 变化（如「前 60 日最高收」「前 20 日最低收」），
+    步骤只持久化字段键 ``ref``，标签在面板打开/重算时按当前适配器显示。
+    """
+    return TargetAdapter(
+        key="screen",
+        label="股票筛选",
+        fields=tuple(
+            AdapterField(
+                key=key,
+                label=ref_title if key == "ref" else COL_TITLE[key],
+                kind="code" if key == "code" else "text",
+                getter=(lambda row, _k=key: screen_export_cell(row, _k)),
+            )
+            for key in SCREEN_FIELD_KEYS
+        ),
+    )
+
+
+#: 默认条件（新高）下的适配器；页面运行中随 ``ref_title`` 重建以保持表头一致。
+SCREEN_ADAPTER = build_screen_adapter()
+
+
 class ScreenModel(QAbstractTableModel):
     def __init__(self) -> None:
         super().__init__()
@@ -241,7 +278,13 @@ class ScreenModel(QAbstractTableModel):
         return 0 if parent.isValid() else len(self._keys)
 
     def headerData(self, section, orientation, role=Qt.DisplayRole):  # noqa: N802
-        if orientation != Qt.Horizontal or role != Qt.DisplayRole:
+        if orientation == Qt.Vertical:
+            if role == Qt.DisplayRole:
+                return str(self._offset + section + 1)
+            if role == Qt.TextAlignmentRole:
+                return int(Qt.AlignCenter)
+            return None
+        if role != Qt.DisplayRole:
             return None
         if not 0 <= section < len(self._keys):
             return None
@@ -450,7 +493,7 @@ class RateBarDelegate(QStyledItemDelegate):
         painter.restore()
 
 
-class ScreenPage(TablePage):
+class ScreenPage(StrategyPageMixin, TablePage):
     """筛选页。复用 `TablePage` 的排序 / 分页 / 后台线程 / 折叠面板。"""
 
     PAGE_SIZES = ["50", "100", "200", "500", "全部"]
@@ -464,6 +507,8 @@ class ScreenPage(TablePage):
     def __init__(self, db_path: str = DB_PATH, quote_path: str = QUOTE_PATH) -> None:
         super().__init__()
         self._init_page_state()
+        self._init_strategy("screen", SCREEN_ADAPTER)
+        self._adapter_ref_title = SCREEN_REF_DEFAULT
         self._db_path = db_path
         self._quote_path = quote_path
         self._result: ScreenResult | None = None
@@ -497,6 +542,8 @@ class ScreenPage(TablePage):
         self._probe_data_end()
         self._sync_dir_text()
         self._wire()
+        # 未筛选空态也把已保存策略链的状态明示出来
+        self._update_strategy_ui()
 
     # ---------------- 布局 ----------------
     def _build_split(self):
@@ -557,6 +604,12 @@ class ScreenPage(TablePage):
         self.lb_live.setObjectName("hint")
         row1.addWidget(self.lb_live)
         row1.addStretch(1)
+
+        # 策略筛选入口放在顶部工具条（与【开始筛选】同一视觉层级，打开页面即可见）；
+        # 状态标签独立于底部 lb_hint：扫描/失败提示覆盖 lb_hint 时不丢失效警示。
+        row1.addWidget(self._make_strategy_state_label())
+        row1.addWidget(self._make_strategy_button())
+        row1.addSpacing(4)
         outer.addLayout(row1)
 
         # ② 条件表单（两行）
@@ -1038,6 +1091,15 @@ class ScreenPage(TablePage):
         self.model.ref_title = f"前{n}日最高收" if self._direction() == DIR_HIGH else f"前{n}日最低收"
         for chip in self._chips:
             chip.setChecked(int(chip.text()) == n)
+        self._sync_strategy_adapter()
+
+    def _sync_strategy_adapter(self) -> None:
+        """ref 列标签随 N/方向变化，同步到本页策略筛选适配器。"""
+        title = self.model.ref_title
+        if title == getattr(self, "_adapter_ref_title", ""):
+            return
+        self._adapter_ref_title = title
+        self._strategy_adapter = build_screen_adapter(title)
 
     def _on_mn_changed(self, _value: int) -> None:
         # M ≤ N 是硬约束：只夹取、不弹窗（弹窗会打断连续调节的手感）
@@ -1098,7 +1160,10 @@ class ScreenPage(TablePage):
         self.ed_kw.clear()
         self._sync_dir_text()
         self._dirty = True
-        self._hint("条件已恢复默认 · 点【开始筛选】重新计算")
+        steps_n, was_enabled = self._disable_strategy_on_reset()
+        self._apply_memory_filters()
+        tail = " · 策略筛选已置为未生效（步骤保留）" if (steps_n and was_enabled) else ""
+        self._hint(f"条件已恢复默认 · 点【开始筛选】重新计算{tail}")
         self._paint_summary(dirty=self._result is not None)
 
     # ---------------- 执行 ----------------
@@ -1422,7 +1487,10 @@ class ScreenPage(TablePage):
 
     def _apply_memory_filters(self, *_args) -> None:
         """内存过滤（毫秒级，不重算）。行业统计**不**跟着变：它始终是全量口径，
-        否则选了计算机后其他行业就消失，没法反选。"""
+        否则选了计算机后其他行业就消失，没法反选。
+
+        结果 = 扫描命中 → 面板条件（行业/关键词）→ 本页策略链（screen）。
+        """
         rows = list(self._rows_all)
         l1 = self.cb_l1.currentData() or ""
         if l1 == UNC:
@@ -1437,20 +1505,38 @@ class ScreenPage(TablePage):
         kw = self.ed_kw.text().strip().lower()
         if kw:
             rows = [h for h in rows if kw in h.code or kw in h.name.lower()]
-        self._rows_filtered = rows
+        self._rows_base = rows
+        result = self._apply_strategy(rows)
+        self._rows_filtered = list(result.rows)
+        self._update_strategy_ui()
         # 未分类也要高亮（它的 code 是哨兵 "?"，不是空串）
         self.ind_model.set_active("" if l1 == "" else l1)
         self._refresh_view(reset_page=True)
+
+    def _recompute(self) -> None:
+        """策略筛选面板保存后回调：按当前扫描结果重算内存过滤/链（不重发 SQL）。"""
+        self._apply_memory_filters()
 
     def _render_page(self, reset: bool = False) -> None:
         super()._render_page(reset=reset)
         total = len(self._rows_view)
         if self._result is None:
             return
-        if self._dirty:
-            self.lb_stat.setText(f"陈旧结果 · 命中 {total} / {self._result.meta.pool} 只（条件已变，点【开始筛选】重算）")
+        meta = self._result.meta
+        pool = meta.pool if meta is not None else 0
+        chain = self._chain_result
+        chain_active = bool(chain is not None and chain.active)
+        if chain_active and total == 0 and self._rows_base:
+            extra = f"（{chain.invalid} 步失效已跳过）" if chain.invalid else ""
+            text = (f"命中 0 / {pool} 只（面板条件命中 {len(self._rows_base)} 只，"
+                    f"策略筛选后为 0）{extra}")
         else:
-            self.lb_stat.setText(f"命中 {total} / {self._result.meta.pool} 只 · {self._result.cond.label()}")
+            text = f"命中 {total} / {pool} 只 · {self._result.cond.label()}"
+            if chain_active and chain is not None:
+                text += f" · {chain.chain_text()}"
+        if self._dirty:
+            text = f"陈旧结果 · {text}（条件已变，点【开始筛选】重算）"
+        self.lb_stat.setText(text)
 
     def _paint_summary(self, dirty: bool) -> None:
         self.lb_summary.setObjectName("dirtyHint" if dirty else "hint")
@@ -1468,6 +1554,11 @@ class ScreenPage(TablePage):
         parts = [
             head,
             f"命中 {res.count} / {meta.pool} 只",
+        ]
+        chain = self._chain_result
+        if chain is not None and chain.active:
+            parts.append(chain.chain_text())
+        parts += [
             f"判定日 {meta.judge_first}~{meta.judge_last}（M={res.cond.m_days}）",
             f"N={res.cond.n_days}",
             f"前复权（基准 {meta.base_date}）",
@@ -1563,24 +1654,29 @@ class ScreenPage(TablePage):
             QApplication.clipboard().setText(hit.code)
             self._say(f"已复制代码 {hit.code}")
         elif chosen is act_row:
-            cells = [fmt_cell(k, hit).replace(",", "") for k in self._visible_keys]
+            cells = [screen_export_cell(hit, k) for k in self._visible_keys]
             QApplication.clipboard().setText("\t".join(cells))
             self._say(f"已复制整行 {hit.code} {hit.name}")
 
     # ---------------- 状态栏 / 导出 ----------------
     def status_payload(self) -> dict:
         res = self._result
+        criteria = res.cond.label() if res is not None else ""
+        chain = self._chain_result
+        if chain is not None and chain.active:
+            chain_text = chain.chain_text()
+            criteria = f"{criteria} · {chain_text}" if criteria else chain_text
         return {
             "label": "结果",
             "unit": ROW_UNIT,
             "snap_at": (self._base.data_end if self._base is not None else ""),
             "rows": len(self._rows_all),
             "hits": len(self._rows_filtered),
-            "criteria": res.cond.label() if res is not None else "",
+            "criteria": criteria,
         }
 
     def export_csv(self, path: str | None = None) -> str:
-        """导出当前过滤 + 排序后的全量。首行写口径注释，便于日后复盘。"""
+        """导出当前过滤 + 排序后的全量（UTF-8 BOM，首行即表头，不带注释行）。"""
         if not self._rows_view:
             self._hint("当前没有可导出的结果 · 先点【开始筛选】")
             return ""
@@ -1595,22 +1691,10 @@ class ScreenPage(TablePage):
                 return ""
         headers = [COL_TITLE[k] if k != "ref" else self.model.ref_title
                    for k in self._visible_keys]
-        rows = [[fmt_cell(k, h).replace(",", "") for k in self._visible_keys]
+        rows = [[screen_export_cell(h, k) for k in self._visible_keys]
                 for h in self._rows_view]
-        res = self._result
-        note = ""
-        if res is not None:
-            note = (
-                f"# 方向={res.cond.label()}; 判定日={res.meta.judge_first}~{res.meta.judge_last}"
-                f"(M={res.cond.m_days}); N={res.cond.n_days}; 前复权基准={res.meta.base_date}; "
-                f"数据截止={res.meta.data_end}; 样本池={res.meta.pool}; "
-                f"实时={'未使用' if not res.live_note else res.live_note}; "
-                f"表现列起点=首次突破日（非「突破日」列的代表日）"
-            )
         try:
             with open(path, "w", encoding="utf-8-sig", newline="") as fh:
-                if note:
-                    fh.write(note + "\n")
                 import csv as _csv
 
                 writer = _csv.writer(fh)

@@ -149,6 +149,7 @@ class CsvTable:
     columns: list[str]
     empty_lines: int = 0
     total_lines: int = 0
+    comment_lines: int = 0
 
     @property
     def column_count(self) -> int:
@@ -184,7 +185,11 @@ def parse_csv(
     delimiter: str | None = None,
     has_header: bool = True,
 ) -> CsvTable:
-    """解析 CSV 字节。行/列处理规则见 docs/29 §3。"""
+    """解析 CSV 字节。行/列处理规则见 docs/29 §3。
+
+    表头/数据之前以 ``#`` 开头的注释行会被跳过（见 ``comment_lines``），
+    因此带口径注释首行的导出文件可直接再次导入。
+    """
     if len(raw) > MAX_CSV_BYTES:
         raise CsvError(
             f"CSV 文件 {len(raw) / 1024 / 1024:.1f}MB 超过上限 "
@@ -192,7 +197,14 @@ def parse_csv(
         )
     text, enc = decode_csv_bytes(raw, encoding)
     if delimiter is None or delimiter == "":
-        delim = detect_delimiter(text)
+        # 探测分隔符时忽略开头注释行，避免注释里的标点干扰判断
+        lines = text.splitlines()
+        start = 0
+        while start < len(lines) and (
+            not lines[start].strip() or lines[start].lstrip().startswith("#")
+        ):
+            start += 1
+        delim = detect_delimiter("\n".join(lines[start:]))
     else:
         delim = delimiter
         if not isinstance(delim, str) or len(delim) != 1 or delim in "\r\n":
@@ -210,6 +222,10 @@ def parse_csv(
             continue
         cleaned.append([str(c) for c in row])
 
+    comment_lines = 0
+    while cleaned and str(cleaned[0][0]).lstrip().startswith("#"):
+        cleaned.pop(0)
+        comment_lines += 1
     total_lines = len(cleaned)
     if has_header and cleaned:
         header_raw = cleaned[0]
@@ -247,6 +263,7 @@ def parse_csv(
         columns=columns,
         empty_lines=empty_lines,
         total_lines=total_lines,
+        comment_lines=comment_lines,
     )
 
 

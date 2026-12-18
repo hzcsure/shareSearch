@@ -18,10 +18,12 @@ class Operation:
 def get_operations() -> list[Operation]:
     # 延迟导入，避免启动时加载全部页面
     from ui.daily_page import DailyPage
+    from ui.holders_page import HoldersPage
     from ui.rating_page import RatingPage
     from ui.screen_page import ScreenPage
     from ui.swlive_page import SwLivePage
     from ui.swquote_page import SwQuotePage
+    from ui.top10_page import Top10Page
     from ui.tsdaily_page import TsDailyPage
 
     return [
@@ -63,6 +65,22 @@ def get_operations() -> list[Operation]:
             title="每日指标",
             subtitle="Tushare 每日基础指标 · 申万归属 · 市值分档",
             factory=TsDailyPage,
+        ),
+        # 与「每日指标」同属基本面加工，但数据源与粒度完全不同：本页按报告期
+        # 对比股东户数（筹码集中/分散），并带报告期规整与修订审计（docs/31、docs/32）。
+        Operation(
+            op_id="holders",
+            title="股东变化",
+            subtitle="股东户数两期对比 · 报告期管理 · 修订留痕",
+            factory=HoldersPage,
+        ),
+        # 与「股东变化」同属股东口径，但数据源是十大股东/十大流通股东整榜（docs/33）：
+        # 单股两期对比 + 跨股大股东归集；排第 8 位，历史日线顺延到第 9 位。
+        Operation(
+            op_id="top10",
+            title="十大股东",
+            subtitle="单股十大名单 · 两期变动 · 跨股大股东归集",
+            factory=Top10Page,
         ),
         Operation(
             op_id="daily",

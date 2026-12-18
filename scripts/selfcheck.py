@@ -8,6 +8,7 @@
 from __future__ import annotations
 
 import atexit
+import contextlib
 import dataclasses
 import io
 import logging
@@ -67,6 +68,9 @@ from core.tsdaily import (  # noqa: E402
 )
 import core.tsdaily as tsdaily_mod  # noqa: E402
 import ui.tsdaily_page as ts_page_mod  # noqa: E402
+import core.top10_holder as top10_mod  # noqa: E402
+import ui.top10_detail_dialog as top10_dlg_mod  # noqa: E402
+import ui.top10_page as top10_page_mod  # noqa: E402
 from ui.daily_page import COLUMNS as D_COLUMNS  # noqa: E402
 from ui.daily_page import DailyPage, format_cell  # noqa: E402
 from ui.main_window import MainWindow  # noqa: E402
@@ -3001,18 +3005,2174 @@ def main() -> int:
     win.status.set_page_state({"label": "日线", "unit": "行", "rows": 0})
     check("状态栏无日线文案", win.status.snap.text(), "无日线")
 
-    # 多页路由：侧栏六项各自惰性构造，状态栏「当前操作」跟着走
-    check("操作项数量", win.op_list.count(), 6)
+    # 11.5) 十大股东（docs/33）：数据层 + 单股视图 + 跨股视图 + 明细弹窗 + 手工合并
+    #      全离线（fake poster）、独立临时库、冻结 now_fn 让季末窗口不随系统日期漂移。
+    from core import report_period as _t10rp  # noqa: E402
+
+    _t10q = ["2026-09-30", "2026-06-30", "2026-03-31", "2025-12-31"]
+    _t10ann = {e: _t10rp.add_days(e, 30).replace("-", "") for e in _t10q}
+
+    def t10_row(ts, end, name, amt, typ="机构"):
+        return [ts, _t10ann.get(end) or _t10rp.add_days(end, 30).replace("-", ""),
+                end.replace("-", ""), name, amt, 1.0, 0.5, 0.0, typ]
+
+    def t10_payload(items):
+        return {"code": 0, "data": {"fields": list(top10_mod.TOP10_FIELDS), "items": items}}
+
+    t10_items = []
+    for _e in _t10q:
+        if _e == "2026-09-30":
+            _r519 = [("股东1", 12000000, "机构"), ("股东2", 9000000, "机构"), ("股东3", 9000000, "机构"),
+                     ("股东4", 8000000, "机构"), ("股东5", 7000000, "机构"), ("股东6", 6000000, "机构"),
+                     ("股东7", 5000000, "机构"), ("股东8", 3000000, "机构"), ("新进股东", 4000000, "自然人"),
+                     ("股东10", 1000000, "机构")]
+            _r600 = [("股东1", 6000000, "机构"), ("地方国企", 1000000, "国资局"), ("新人", 500000, "自然人")]
+        else:
+            _r519 = [(f"股东{i}", 10000000 - i * 1000, "机构") for i in range(1, 11)]
+            _r600 = [("股东1", 5000000, "机构"), ("退出股东", 2000000, "机构"), ("地方国企", 1000000, "国资局")]
+        for _n, _a, _t in _r519:
+            t10_items.append(t10_row("600519.SH", _e, _n, _a, _t))
+        for _n, _a, _t in _r600:
+            t10_items.append(t10_row("600000.SH", _e, _n, _a, _t))
+        _r817 = [(n, 50000000 - i * 1000000, "机构") for i, n in enumerate("甲乙丙丁戊己庚辛壬癸")]
+        _r817 += [("重复人", 8000000, "自然人"), ("重复人", 3000000, "自然人"), ("张戈", 10050000, "自然人")]
+        for _n, _a, _t in _r817:
+            t10_items.append(t10_row("600817.SH", _e, _n, _a, _t))
+
+    t10_calls = []
+
+    def t10_poster(api, params):
+        t10_calls.append((api, dict(params)))
+        _ts = params.get("ts_code", "")
+        return t10_payload([x for x in t10_items if x[0] == _ts])
+
+    t10db = _tmp("selfcheck_top10.db")
+    for _ext in ("", "-wal", "-shm"):
+        if os.path.exists(t10db + _ext):
+            os.remove(t10db + _ext)
+    t10store = top10_mod.Top10Store(t10db, now_fn=lambda: "2026-12-18 10:00:00")
+    t10store.ensure_schema()
+    with contextlib.closing(sqlite3.connect(t10db)) as _c:
+        _t10tabs = {r[0] for r in _c.execute("SELECT name FROM sqlite_master WHERE type='table'")}
+        _t10idx = [r[0] for r in _c.execute("SELECT name FROM sqlite_master WHERE type='index'")]
+    check("十大股东·6 张表齐备",
+          {"raw_top10_holder", "top10_board", "cur_top10_holder", "top10_period_stat",
+           "top10_ingest_run", "top10_manual_merge"} <= _t10tabs, True)
+    check("十大股东·索引 7 个",
+          len([i for i in _t10idx if "top10" in i and not i.startswith("sqlite_autoindex")]), 7)
+    check("十大股东·复用报告期表", "dim_report_period" in _t10tabs, True)
+    check("十大股东·默认口径", top10_mod.DATASET_FLOATHOLDERS, "floatholders")
+    check("十大股东·接口名", top10_mod.API_NAMES[top10_mod.DATASET_HOLDERS], "top10_holders")
+    check("十大股东·默认窗口 4 期",
+          (top10_mod.STOCK_QUARTERS_DEFAULT, top10_mod.STOCK_WINDOW_RECENT), (4, "近 4 期"))
+    check("十大股东·全部历史起点", top10_mod.HISTORY_START, "19900101")
+    check("十大股东·状态集", list(top10_mod.CHANGE_STATES),
+          ["新进前十", "增持", "减持", "不变", "退出前十", "未对比"])
+    check("十大股东·代码补后缀", top10_mod.normalize_ts_code("600519"), "600519.SH")
+    check("十大股东·深市补后缀", top10_mod.normalize_ts_code("000001"), "000001.SZ")
+    _t10rej = 0
+    for _bad in ("830799.BJ", "830799", "600519.XX", "abc"):
+        try:
+            top10_mod.normalize_ts_code(_bad)
+        except top10_mod.Top10Error:
+            _t10rej += 1
+    check("十大股东·北交所/非法代码拒绝", _t10rej, 4)
+    check("十大股东·季末判定",
+          (top10_mod.is_quarter_end("2026-09-30"), top10_mod.is_quarter_end("2025-11-05")),
+          (True, False))
+
+    # ---- 入库：近 4 期 × 3 只（幂等）----
+    t10r519 = t10store.ingest_stock("floatholders", "600519", quarters=4, poster=t10_poster)
+    check("十大股东·600519 新增 40 行", t10r519.rows_new, 40)
+    check("十大股东·600519 覆盖 4 期", (t10r519.boards, len(t10r519.periods)), (4, 4))
+    check("十大股东·600519 窗口文案", t10r519.window, "近 4 期")
+    check("十大股东·默认走流通股东接口", t10_calls[-1][0], "top10_floatholders")
+    check("十大股东·区间起点=4 季前", t10_calls[-1][1]["start_date"], "20251231")
+    check("十大股东·区间终点=基准日", t10_calls[-1][1]["end_date"], "20261218")
+    t10r519b = t10store.ingest_stock("floatholders", "600519", quarters=4, poster=t10_poster)
+    check("十大股东·重复拉取不新增", t10r519b.rows_new, 0)
+    check("十大股东·重复拉取只刷新", t10r519b.rows_refreshed, 40)
+    check("十大股东·重复拉取榜单不变", t10r519b.boards_changed, 0)
+    t10r600 = t10store.ingest_stock("floatholders", "600000.SH", quarters=4, poster=t10_poster)
+    check("十大股东·600000 入库 12 行", (t10r600.rows_new, t10r600.boards), (12, 4))
+    t10r817 = t10store.ingest_stock("floatholders", "600817.SH", quarters=4, poster=t10_poster)
+    check("十大股东·600817 入库 52 行", (t10r817.rows_new, t10r817.boards), (52, 4))
+    t10sp = t10store.stock_periods("floatholders", "600519.SH")
+    check("十大股东·单股期次 4 期", [b.end_date for b in t10sp], _t10q)
+    check("十大股东·榜单头信息",
+          (t10sp[0].board_size, t10sp[0].ann_date, t10sp[0].versions), (10, "2026-10-30", 1))
+    t10cov = t10store.list_periods("floatholders")
+    check("十大股东·期次覆盖 4 期", [p.end_date for p in t10cov], _t10q)
+    check("十大股东·覆盖统计·上榜只数", (t10cov[0].boards, t10cov[0].shsz_stocks), (3, 3))
+    check("十大股东·未回填不算全市场", t10cov[0].is_full_market(5582), False)
+    check("十大股东·覆盖标签", (t10cov[0].kind, t10cov[0].kind_label), ("Q3", "三季报"))
+    check("十大股东·默认期次对", t10store.latest_pair("floatholders"), ("2026-09-30", "2026-06-30"))
+    check("十大股东·沪深股票池 > 5000", t10store.universe_shsz() > 5000, True)
+
+    # ---- 全部历史 + 口径隔离 + 异常 ----
+    t10r_all = t10store.ingest_stock("floatholders", "600519", quarters=None, poster=t10_poster)
+    check("十大股东·全部历史起点 19900101", t10_calls[-1][1]["start_date"], "19900101")
+    check("十大股东·全部历史窗口文案", t10r_all.window, "全部历史")
+    check("十大股东·全部历史刷新不新增",
+          (t10r_all.rows_new, t10r_all.rows_refreshed), (0, 40))
+    t10r_hold = t10store.ingest_stock("holders", "600519", quarters=4, poster=t10_poster)
+    check("十大股东·十大股东口径走另一接口", t10_calls[-1][0], "top10_holders")
+    check("十大股东·两口径独立入库", t10r_hold.rows_new, 40)
+    check("十大股东·两口径各自成榜",
+          (len(t10store.stock_periods("floatholders", "600519.SH")),
+           len(t10store.stock_periods("holders", "600519.SH"))), (4, 4))
+    _t10err = ""
+    try:
+        t10store.ingest_stock("bogus", "600519", quarters=4, poster=t10_poster)
+    except top10_mod.Top10Error as _exc:
+        _t10err = str(_exc)
+    check("十大股东·未知口径拒绝", "未知口径" in _t10err, True)
+    _t10badsig = t10store.board("floatholders", "600519.SH", "2026-09-30").signature
+
+    def t10_bad_poster(api, params):
+        raise top10_mod.Top10Error("boom")
+
+    _t10raised = ""
+    try:
+        t10store.ingest_stock("floatholders", "600519", quarters=4, poster=t10_bad_poster)
+    except top10_mod.Top10Error as _exc:
+        _t10raised = str(_exc)
+    check("十大股东·拉取异常抛 Top10Error", "boom" in _t10raised, True)
+    check("十大股东·失败不动旧榜单",
+          t10store.board("floatholders", "600519.SH", "2026-09-30").signature, _t10badsig)
+    _t10run = t10store.runs(1)[0]
+    check("十大股东·失败批次状态", (_t10run.status, "boom" in _t10run.error), ("failed", True))
+
+    # ---- 纯函数：去重 / 规范排序 / 并列 / 同名 / 签名 ----
+    _t10raw = [
+        top10_mod.RawTop10Row("floatholders", "600000.SH", "2026-09-30", "20261030", "丙", "机构", 100.0, 1.0, 0.5, 0.0),
+        top10_mod.RawTop10Row("floatholders", "600000.SH", "2026-09-30", "20261030", "甲", "机构", 300.0, 3.0, 1.0, -5.0),
+        top10_mod.RawTop10Row("floatholders", "600000.SH", "2026-09-30", "20261030", "乙", "机构", 100.0, 2.0, 0.8, 0.0),
+        top10_mod.RawTop10Row("floatholders", "600000.SH", "2026-09-30", "20261030", "丙", "机构", 100.0, 1.0, 0.5, 0.0),
+        top10_mod.RawTop10Row("floatholders", "600000.SH", "2026-09-30", "20261030", "乙", "机构", 90.0, 0.9, 0.4, 0.0),
+        top10_mod.RawTop10Row("floatholders", "600000.SH", "2026-09-30", "20261030", "缺数", "机构", None, None, None, None),
+    ]
+    check("十大股东·9 字段全同去重", len(top10_mod.dedupe_rows(_t10raw)), 5)
+    check("十大股东·按公告分组", len(top10_mod.group_announcements(_t10raw)), 1)
+    _canon = top10_mod.canonical_board(_t10raw)
+    check("十大股东·规范榜排序（额降序·同额按名·缺失垫底）",
+          [r.holder_name for r in _canon], ["甲", "丙", "乙", "乙", "缺数"])
+    check("十大股东·规范榜 seq", [r.seq for r in _canon], [1, 2, 3, 4, 5])
+    check("十大股东·同额相邻标并列（丙乙）",
+          [r.tie for r in _canon], [False, True, True, False, False])
+    check("十大股东·同名行标 dup_name",
+          [r.dup_name for r in _canon], [False, False, True, True, False])
+    check("十大股东·并列组数", top10_mod.count_tie_groups(_canon), 1)
+    check("十大股东·多公告取最新",
+          top10_mod.pick_latest_announcement(_t10raw + [
+              top10_mod.RawTop10Row("floatholders", "600000.SH", "2026-09-30", "20261105", "新人", "机构", 50.0),
+          ])[0], "20261105")
+    _t10sig_a = [top10_mod.Top10Row(1, "甲", "机构", 300.0, 1.0, 0.5, 0.0),
+                 top10_mod.Top10Row(2, "乙", "机构", 100.0, 1.0, 0.5, 0.0)]
+    _t10sig_b = [top10_mod.Top10Row(1, "甲", "机构", 300.0, 1.0, 0.5, 0.0),
+                 top10_mod.Top10Row(2, "乙", "机构", 101.0, 1.0, 0.5, 0.0)]
+    check("十大股东·签名长度 16", len(top10_mod.board_signature(_t10sig_a)), 16)
+    check("十大股东·签名对行内容敏感",
+          top10_mod.board_signature(_t10sig_a) != top10_mod.board_signature(_t10sig_b), True)
+    check("十大股东·空榜签名稳定", top10_mod.board_signature([]), top10_mod.board_signature([]))
+
+    # ---- 纯函数：两期对比 / 同名合计 / 手工合并折叠 / 跨股聚合 ----
+    def t10_mkboard(rows, end="2026-09-30", ann="20261030"):
+        return top10_mod.StockBoard(
+            dataset="floatholders", ts_code="600000.SH", end_date=end, ann_date=ann,
+            rows=tuple(rows),
+        )
+
+    _prev = t10_mkboard([
+        top10_mod.Top10Row(1, "增持者", "机构", 100.0, 1.0, 0.5, 0.0),
+        top10_mod.Top10Row(2, "减持者", "机构", 200.0, 1.0, 0.5, 0.0),
+        top10_mod.Top10Row(3, "不变者", "机构", 300.0, 1.0, 0.5, 0.0),
+        top10_mod.Top10Row(4, "退出者", "机构", 400.0, 1.0, 0.5, 0.0),
+        top10_mod.Top10Row(5, "缺数者", "机构", None, None, None, None),
+    ], end="2026-06-30", ann="20260830")
+    _cur = t10_mkboard([
+        top10_mod.Top10Row(1, "增持者", "机构", 110.0, 1.0, 0.5, 0.0),
+        top10_mod.Top10Row(2, "减持者", "机构", 150.0, 1.0, 0.5, 0.0),
+        top10_mod.Top10Row(3, "不变者", "机构", 300.0, 1.0, 0.5, 0.0),
+        top10_mod.Top10Row(4, "新进者", "机构", 50.0, 1.0, 0.5, 0.0),
+        top10_mod.Top10Row(5, "缺数者", "机构", 20.0, None, None, None),
+        top10_mod.Top10Row(6, "无对比", "机构", 10.0, 1.0, 0.5, 0.0),
+    ])
+    _cmp = {r.holder_name: r for r in top10_mod.compare_boards(_cur, _prev)}
+    check("十大股东·对比·增持", (_cmp["增持者"].change_state, _cmp["增持者"].change_amount), ("增持", 10.0))
+    check("十大股东·对比·减持", (_cmp["减持者"].change_state, _cmp["减持者"].change_amount), ("减持", -50.0))
+    check("十大股东·对比·不变", (_cmp["不变者"].change_state, _cmp["不变者"].change_amount), ("不变", 0.0))
+    check("十大股东·对比·新进", (_cmp["新进者"].change_state, _cmp["新进者"].change_amount), ("新进前十", None))
+    check("十大股东·对比·退出",
+          (_cmp["退出者"].change_state, _cmp["退出者"].prev_amount, _cmp["退出者"].cur_amount),
+          ("退出前十", 400.0, None))
+    check("十大股东·对比·缺数不填 0",
+          (_cmp["缺数者"].change_state, _cmp["缺数者"].change_amount), ("未对比", None))
+    check("十大股东·对比·缺数备注", "比例缺失" in _cmp["缺数者"].note, True)
+    _cmp_none = top10_mod.compare_boards(_cur, None)
+    check("十大股东·无对比期全部未对比",
+          (len(_cmp_none), all(r.change_state == "未对比" for r in _cmp_none),
+           all(r.prev_amount is None for r in _cmp_none)), (6, True, True))
+    _cmp_exit = top10_mod.compare_boards(None, _prev)
+    check("十大股东·仅上期在榜算退出",
+          (len(_cmp_exit), all(r.change_state == "退出前十" for r in _cmp_exit),
+           all(r.cur_amount is None for r in _cmp_exit)), (5, True, True))
+    # 同名合计：本期两行 60 + 40 vs 上期单行 90 → 增持 +10，两行各自保留且显示同一份判定
+    _cur_dup = t10_mkboard([
+        top10_mod.Top10Row(1, "同名", "机构", 60.0, 1.0, 0.5, 0.0, dup_name=True),
+        top10_mod.Top10Row(2, "同名", "自然人", 40.0, 1.0, 0.5, 0.0, dup_name=True),
+    ])
+    _prev_dup = t10_mkboard([top10_mod.Top10Row(1, "同名", "机构", 90.0, 1.0, 0.5, 0.0)], end="2026-06-30")
+    _cmp_dup = top10_mod.compare_boards(_cur_dup, _prev_dup)
+    check("十大股东·同名合计比较（两行各显示同一判定）",
+          (len(_cmp_dup), [r.change_state for r in _cmp_dup], [r.change_amount for r in _cmp_dup]),
+          (2, ["增持", "增持"], [10.0, 10.0]))
+    check("十大股东·未合并同名两行备注", [r.note for r in _cmp_dup], ["同名重复", "同名重复"])
+    _folded = top10_mod.merge_board_rows(_cur_dup.rows, {"同名"})
+    check("十大股东·手工合并折叠为一行",
+          (len(_folded), _folded[0].hold_amount, _folded[0].merged_rows, _folded[0].holder_type),
+          (1, 100.0, 2, "机构"))
+    check("十大股东·合并行不再标 dup_name/并列", (_folded[0].dup_name, _folded[0].tie), (False, False))
+    check("十大股东·合并行重排名次 1..N", [r.rank_no for r in _folded], [1])
+    _cur_dup_merged = t10_mkboard(_folded)
+    _cmp_merged = top10_mod.compare_boards(_cur_dup_merged, _prev_dup)
+    check("十大股东·合并后对比为一行",
+          (len(_cmp_merged), _cmp_merged[0].change_state, "手工合并（2 行）" in _cmp_merged[0].note),
+          (1, "增持", True))
+    _holders_cur = {
+        "甲": {"600001.SH": top10_mod.HolderStock(100.0, "机构"),
+               "600002.SH": top10_mod.HolderStock(200.0, "机构"),
+               "600003.SH": top10_mod.HolderStock(300.0, "机构")},
+        "乙": {"600001.SH": top10_mod.HolderStock(50.0, "自然人"),
+               "600004.SH": top10_mod.HolderStock(10.0, "自然人")},
+    }
+    _holders_prev = {
+        "甲": {"600001.SH": top10_mod.HolderStock(80.0, "机构"),
+               "600002.SH": top10_mod.HolderStock(220.0, "机构"),
+               "600005.SH": top10_mod.HolderStock(10.0, "机构")},
+        "乙": {"600001.SH": top10_mod.HolderStock(50.0, "自然人")},
+        "退出人": {"600001.SH": top10_mod.HolderStock(5.0, "机构")},
+    }
+    _aggp = {r.holder_name: r for r in top10_mod.aggregate_holders(
+        _holders_cur, _holders_prev, {"600001.SH", "600002.SH"})}
+    check("十大股东·聚合·甲只数与合计",
+          (_aggp["甲"].stock_count, _aggp["甲"].total_amount), (3, 600.0))
+    check("十大股东·聚合·甲变动只数",
+          (_aggp["甲"].new_count, _aggp["甲"].add_count, _aggp["甲"].cut_count, _aggp["甲"].exit_count),
+          (0, 1, 1, 0))
+    check("十大股东·聚合·甲可比变动为 0（不可比 2 只不计）",
+          (_aggp["甲"].total_change, _aggp["甲"].incomparable, "含不可比 2 只" in _aggp["甲"].note),
+          (0.0, 2, True))
+    check("十大股东·聚合·乙无可比变动", (_aggp["乙"].total_change, _aggp["乙"].incomparable), (0.0, 1))
+    check("十大股东·聚合·默认不含退出股东", "退出人" in _aggp, False)
+    _aggpx = {r.holder_name: r for r in top10_mod.aggregate_holders(
+        _holders_cur, _holders_prev, {"600001.SH", "600002.SH"}, include_exited=True)}
+    _agg_ex = _aggpx.get("退出人")
+    check("十大股东·聚合·含退出只",
+          (_agg_ex is not None, _agg_ex.stock_count if _agg_ex else -1,
+           _agg_ex.exit_count if _agg_ex else -1, bool(_agg_ex and _agg_ex.exited_only),
+           _agg_ex.total_amount if _agg_ex else 1.0, "已退出" in (_agg_ex.note if _agg_ex else "")),
+          (True, 0, 1, True, None, True))
+    _agg_np = top10_mod.aggregate_holders(_holders_cur, {}, set())
+    check("十大股东·聚合·无对比期四类只数全 0 且不标不可比",
+          (all((r.new_count, r.add_count, r.cut_count, r.exit_count) == (0, 0, 0, 0) for r in _agg_np),
+           all(r.total_change is None for r in _agg_np), all(r.incomparable == 0 for r in _agg_np)),
+          (True, True, True))
+    _parsed = top10_mod.parse_top10_items(
+        [["600519.SH", "20261030", "20260930", "张三", 1000, 1.0, 0.5, 0, "自然人"],
+         ["600519.SH", "20261030", "2025-11-05", "非季末", 900, 1.0, 0.5, 0, "自然人"],
+         ["600519.SH", "20261030", "20260930", "  ", 800, 1.0, 0.5, 0, "自然人"],
+         ["600519.SH", "", "20260930", "无公告", 700, 1.0, 0.5, 0, "自然人"]],
+        top10_mod.TOP10_FIELDS, dataset="floatholders", default_ts_code="600519.SH")
+    check("十大股东·解析丢弃缺关键字段行", [r.holder_name for r in _parsed], ["张三", "非季末"])
+    check("十大股东·解析日期归 ISO", _parsed[0].end_date, "2026-09-30")
+    check("十大股东·解析持股为数值", _parsed[0].hold_amount, 1000.0)
+
+    # ---- 存储层：手工合并规则 + 聚合/明细/重建 ----
+    t10st_600817 = t10store.board("floatholders", "600817.SH", "2026-09-30")
+    check("十大股东·600817 同名 13 行",
+          (len(t10st_600817.rows), t10st_600817.dup_names), (13, 2))
+    check("十大股东·600817 张戈按金额排第 11",
+          (t10st_600817.rows[10].holder_name, t10st_600817.rows[10].rank_no), ("张戈", 11))
+    check("十大股东·600817 并列组数 0", t10st_600817.tie_groups, 0)
+    _cmp817 = t10store.stock_compare_rows("floatholders", "600817.SH", "2026-09-30", "2026-06-30")
+    _dup827 = [r for r in _cmp817 if r.holder_name == "重复人"]
+    check("十大股东·未合并同名两行并列显示",
+          (len(_dup827), [r.cur_amount for r in _dup827], all("同名重复" in r.note for r in _dup827)),
+          (2, [11000000.0, 11000000.0], True))
+    check("十大股东·合并规则·不存在的名拒绝",
+          t10store.set_merge("floatholders", "600817.SH", "2026-09-30", "不存在"), False)
+    check("十大股东·合并规则·登记成功",
+          t10store.set_merge("floatholders", "600817.SH", "2026-09-30", "重复人"), True)
+    _b817m = t10store.board("floatholders", "600817.SH", "2026-09-30")
+    _m827 = [r for r in _b817m.rows if r.holder_name == "重复人"]
+    check("十大股东·合并后 12 行",
+          (len(_b817m.rows), len(_m827), _m827[0].merged_rows, _m827[0].hold_amount),
+          (12, 1, 2, 11000000.0))
+    check("十大股东·合并后重排名次 1..12", [r.rank_no for r in _b817m.rows], list(range(1, 13)))
+    check("十大股东·合并后名次：张戈 12 / 重复人 11",
+          ([r.rank_no for r in _b817m.rows if r.holder_name == "张戈"],
+           [r.rank_no for r in _b817m.rows if r.holder_name == "重复人"]), ([12], [11]))
+    with contextlib.closing(sqlite3.connect(t10db)) as _c:
+        _cur817 = _c.execute(
+            "SELECT COUNT(*) FROM cur_top10_holder WHERE ts_code='600817.SH' "
+            "AND end_date='2026-09-30'").fetchone()[0]
+        _raw817 = _c.execute(
+            "SELECT COUNT(*) FROM raw_top10_holder WHERE ts_code='600817.SH'").fetchone()[0]
+    check("十大股东·合并只改读取层（cur/raw 不删）", (_cur817, _raw817), (13, 52))
+    _cmp817m = t10store.stock_compare_rows("floatholders", "600817.SH", "2026-09-30", "2026-06-30")
+    _m827c = [r for r in _cmp817m if r.holder_name == "重复人"]
+    check("十大股东·合并后对比备注",
+          (len(_m827c), "手工合并（2 行）" in _m827c[0].note, _m827c[0].cur_amount),
+          (1, True, 11000000.0))
+    check("十大股东·合并规则·撤销成功",
+          t10store.clear_merge("floatholders", "600817.SH", "2026-09-30", "重复人"), True)
+    check("十大股东·撤销后恢复 13 行",
+          len(t10store.board("floatholders", "600817.SH", "2026-09-30").rows), 13)
+    check("十大股东·撤销不存在的规则返回 False",
+          t10store.clear_merge("floatholders", "600817.SH", "2026-09-30", "重复人"), False)
+
+    def t10_poster_817_new(api, params):
+        _its = []
+        for _i, _nm in enumerate("甲乙丙丁戊己庚辛壬癸"):
+            _its.append(["600817.SH", "20261105", "20260930", _nm, 50000000 - _i * 1000000,
+                         1.0, 0.5, 0.0, "机构"])
+        _its.append(["600817.SH", "20261105", "20260930", "重复人", 8000000, 1.0, 0.5, 0.0, "自然人"])
+        _its.append(["600817.SH", "20261105", "20260930", "重复人", 3000000, 1.0, 0.5, 0.0, "自然人"])
+        _its.append(["600817.SH", "20261105", "20260930", "张戈", 10050000, 1.0, 0.5, 0.0, "自然人"])
+        return t10_payload(_its)
+
+    check("十大股东·新公告前重新登记合并规则",
+          t10store.set_merge("floatholders", "600817.SH", "2026-09-30", "重复人"), True)
+    t10r817n = t10store.ingest_stock("floatholders", "600817.SH", quarters=4, poster=t10_poster_817_new)
+    _b817n = t10store.board("floatholders", "600817.SH", "2026-09-30")
+    check("十大股东·新公告占 2 个版本",
+          (_b817n.ann_date, _b817n.versions, _b817n.raw_rows), ("2026-11-05", 2, 26))
+    check("十大股东·新公告后旧公告的合并规则不生效", len(_b817n.rows), 13)
+    check("十大股东·新公告批量计算变更期数", t10r817n.boards_changed, 1)
+    with contextlib.closing(sqlite3.connect(t10db)) as _c:
+        _rule_n = _c.execute(
+            "SELECT COUNT(*) FROM top10_manual_merge WHERE ts_code='600817.SH'").fetchone()[0]
+    check("十大股东·旧公告合并规则仍留档", _rule_n, 1)
+    check("十大股东·新旧公告 raw 都保留 26 行",
+          t10store.board("floatholders", "600817.SH", "2026-09-30").raw_rows, 26)
+
+    # 聚合（store 层）+ 缓存身份 + 明细
+    t10ag = t10store.aggregate("floatholders", "2026-09-30", "2026-06-30")
+    check("十大股东·跨股聚合口径数字",
+          (t10ag.stocks_cur, t10ag.stocks_prev, t10ag.comparable_stocks, t10ag.only_cur_stocks),
+          (3, 3, 3, 0))
+    check("十大股东·聚合按缓存返回同一对象",
+          t10store.aggregate("floatholders", "2026-09-30", "2026-06-30") is t10ag, True)
+    t10store.invalidate()
+    check("十大股东·清缓存后重建聚合对象",
+          t10store.aggregate("floatholders", "2026-09-30", "2026-06-30") is t10ag, False)
+    _detail1 = t10store.holder_detail("floatholders", "股东1", "2026-09-30", "2026-06-30")
+    check("十大股东·明细命中 2 只",
+          [d.ts_code for d in _detail1], ["600519.SH", "600000.SH"])
+    _d_mt = [d for d in _detail1 if d.ts_code == "600519.SH"][0]
+    check("十大股东·明细名称/行业来自申万映射",
+          (_d_mt.code, _d_mt.name, _d_mt.l1_name, _d_mt.l2_name),
+          ("600519", "贵州茅台", "食品饮料", "白酒Ⅱ"))
+    check("十大股东·明细变动与对比一致",
+          (_d_mt.state, _d_mt.cur_amount, _d_mt.prev_amount, _d_mt.change_amount),
+          ("增持", 12000000.0, 9999000.0, 2001000.0))
+    check("十大股东·明细另一只行业", [d.l1_name for d in _detail1 if d.code == "600000"], ["银行"])
+    _detail_dup = t10store.holder_detail("floatholders", "重复人", "2026-09-30", "2026-06-30")
+    check("十大股东·明细·同名重复提示",
+          (len(_detail_dup), "同名重复" in _detail_dup[0].note, _detail_dup[0].cur_amount),
+          (1, True, 11000000.0))
+    _detail_np = t10store.holder_detail("floatholders", "重复人", "2026-09-30", None)
+    check("十大股东·明细·无对比期全部未对比",
+          (len(_detail_np), _detail_np[0].state, _detail_np[0].prev_amount), (1, "未对比", None))
+    check("十大股东·明细·查无此人返回空",
+          t10store.holder_detail("floatholders", "查无此人", "2026-09-30", "2026-06-30"), [])
+    _rebuilt = t10store.rebuild_cur()
+    with contextlib.closing(sqlite3.connect(t10db)) as _c:
+        _cur519 = _c.execute(
+            "SELECT COUNT(*) FROM cur_top10_holder WHERE ts_code='600519.SH' "
+            "AND dataset='floatholders'").fetchone()[0]
+        _cur_all = _c.execute("SELECT COUNT(*) FROM cur_top10_holder").fetchone()[0]
+    check("十大股东·重建 cur 覆盖全部 (股,期)", _rebuilt, 16)
+    check("十大股东·重建后 600519 四期 40 行", _cur519, 40)
+    check("十大股东·重建后 cur 总行数（600519 40 + 600000 12 + 600817 52 + holders 40）", _cur_all, 144)
+
+    # ---- 单股视图（Top10Page，直连临时库）----
+    t10p = top10_page_mod.Top10Page(store=t10store)
+    t10p._last_activate = 0.0
+    check("十大股东页·初始视角为单股", t10p._view, "stock")
+    check("十大股东页·单股 10 列", t10p.model.columnCount(), 10)
+    check("十大股东页·单股列键", t10p.COL_KEYS, top10_page_mod.STOCK_COL_KEYS)
+    check("十大股东页·单股列宽合计 994",
+          sum(t10p.table.columnWidth(i) for i in range(10)), 994)
+    check("十大股东页·初始空态提示", t10p.lb_hint.text(), top10_page_mod.NO_STOCK_TEXT)
+    check("十大股东页·初始空态标题", t10p.lb_stat.text(), "本地暂无数据 · 等待拉取或读库")
+    check("十大股东页·初始状态载荷",
+          (t10p.status_payload()["label"], t10p.status_payload()["unit"],
+           t10p.status_payload()["rows"], t10p.status_payload()["hits"],
+           t10p.status_payload()["criteria"]), ("十大股东", "名", 0, 0, ""))
+    check("十大股东页·排序下拉 10 项且默认本期持股", (t10p.cb_sort.count(), t10p.cb_sort.currentData()),
+          (10, "cur_amount"))
+    check("十大股东页·默认筛选栈为单股", t10p.stack_filters.currentIndex(), 0)
+    # S4 起回填有真实行为：三枚按钮只在跨股视角出现（单股隐藏）
+    check("十大股东页·单股视角回填按钮隐藏（S4：仅跨股可见）",
+          (t10p.btn_backfill_cur.isHidden(), t10p.btn_backfill_prev.isHidden(),
+           t10p.btn_periods.isHidden()), (True, True, True))
+    check("十大股东页·回填按钮 primary 样式", t10p.btn_backfill_cur.objectName(), "primary")
+    check("十大股东页·口径下拉 2 项默认流通股东",
+          (t10p.cb_dataset.count(), t10p.cb_dataset.currentData()), (2, "floatholders"))
+    check("十大股东页·范围下拉默认近 4 期", t10p.cb_scope.currentText(), "近 4 期")
+    check("十大股东页·变动状态下拉 7 项", t10p.cb_state.count(), 7)
+    check("十大股东页·分页下拉 5 档", t10p.cb_page.count(), 5)
+    check("十大股东页·股东类型初始仅全部", t10p.cb_type_stock.count(), 1)
+    check("十大股东页·跨股勾选默认：≥2 只开 / 含退出关",
+          (t10p.chk_min2.isChecked(), t10p.chk_exited.isChecked()), (True, False))
+    # S4：回填按钮已有真实行为 —— 单股视角不提供回填（直接调也只会早退，不启后台任务、不改提示）；
+    # 【报告期管理】点击会弹模态（dlg.exec() 会阻塞），自检不点它：对话框的行为在下面的
+    # 「11.6) S4 回填」段直接构造 Top10PeriodDialog 实例验证。
+    check("十大股东页·单股视角点回填不启动任务",
+          (t10p._on_backfill_clicked("cur"), t10p._backfill, t10p._busy, t10p.lb_hint.text()),
+          (None, None, False, top10_page_mod.NO_STOCK_TEXT))
+    check("十大股东页·报告期管理入口（文案/提示/单股隐藏）",
+          (t10p.btn_periods.text(), "报告期" in t10p.btn_periods.toolTip(),
+           t10p.btn_periods.isHidden()), ("报告期管理", True, True))
+
+    # 选中 600519 → 默认 2026-09-30 vs 2026-06-30
+    t10p.preset_code("600519.SH")
+    app.processEvents()
+    check("十大股东页·带入后当前股", t10p._ts_code, "600519.SH")
+    check("十大股东页·默认期次对",
+          (t10p._cur_end, t10p._prev_end, t10p.cb_cur.currentData(), t10p.cb_prev.currentData()),
+          ("2026-09-30", "2026-06-30", "2026-09-30", "2026-06-30"))
+    check("十大股东页·期次下拉选项", [t10p.cb_cur.itemText(i) for i in range(t10p.cb_cur.count())], _t10q)
+    check("十大股东页·对比期不含本期",
+          [t10p.cb_prev.itemData(i) for i in range(t10p.cb_prev.count())],
+          ["", "2026-06-30", "2026-03-31", "2025-12-31"])
+    check("十大股东页·两期对比 11 行（10 本期 + 1 退出）", len(t10p._rows_all), 11)
+    check("十大股东页·统计：共 11 名",
+          (t10p.lb_stat.text(), t10p.status_payload()["unit"], t10p.status_payload()["rows"]),
+          ("共 11 名", "名", 11))
+    check("十大股东页·统计栏文案", t10p.lb_hint.text(),
+          "11 名 · 十大流通股东 · 2026-09-30（公告 2026-10-30） vs 2026-06-30（公告 2026-07-30） · "
+          "新进 1 / 增持 1 / 减持 8 / 不变 0 / 退出 1")
+    _by_name = {r.holder_name: r for r in t10p._rows_all}
+    check("十大股东页·股东1 增持 +2,001,000",
+          (_by_name["股东1"].rank, _by_name["股东1"].change_state, _by_name["股东1"].cur_amount,
+           _by_name["股东1"].prev_amount, _by_name["股东1"].change_amount),
+          (1, "增持", 12000000.0, 9999000.0, 2001000.0))
+    check("十大股东页·新进股东不填 0",
+          (_by_name["新进股东"].change_state, _by_name["新进股东"].prev_amount,
+           _by_name["新进股东"].change_amount, _by_name["新进股东"].rank),
+          ("新进前十", None, None, 8))
+    check("十大股东页·退出股东无本期数无名次",
+          (_by_name["股东9"].change_state, _by_name["股东9"].rank, _by_name["股东9"].cur_amount,
+           _by_name["股东9"].prev_amount), ("退出前十", None, None, 9991000.0))
+    check("十大股东页·同额并列备注", (_by_name["股东2"].note, _by_name["股东3"].note),
+          ("名次并列", "名次并列"))
+    check("十大股东页·单股无多公告警示", t10p.lb_warn.isHidden(), True)
+    check("十大股东页·默认排序本期持股降序",
+          (t10p._sort_key, t10p._sort_desc, t10p.cb_sort.currentData()), ("cur_amount", True, "cur_amount"))
+    check("十大股东页·排序缺失置底",
+          [r.holder_name for r in t10p._rows_view][-1], "股东9")
+    check("十大股东页·排序金额非增",
+          [r.cur_amount for r in t10p._rows_view if r.cur_amount is not None],
+          sorted([r.cur_amount for r in t10p._rows_view if r.cur_amount is not None], reverse=True))
+
+    # 展示 / 导出纯函数
+    check("十大股东页·持股千分位", top10_page_mod.display_text(_by_name["股东1"], "cur_amount"), "12,000,000")
+    check("十大股东页·变动带正号", top10_page_mod.display_text(_by_name["股东1"], "change_amount"), "+2,001,000")
+    check("十大股东页·缺失显示破折号",
+          (top10_page_mod.display_text(_by_name["新进股东"], "prev_amount"),
+           top10_page_mod.display_text(_by_name["股东9"], "rank"),
+           top10_page_mod.display_text(_by_name["股东9"], "cur_amount")), ("—", "—", "—"))
+    check("十大股东页·比例两位小数", top10_page_mod.display_text(_by_name["股东1"], "hold_ratio"), "1.00")
+    check("十大股东页·导出无千分位无加号",
+          (top10_page_mod.export_cell(_by_name["股东1"], "cur_amount"),
+           top10_page_mod.export_cell(_by_name["股东1"], "change_amount"),
+           top10_page_mod.export_cell(_by_name["新进股东"], "prev_amount")), ("12000000", "2001000", ""))
+    check("十大股东页·着色：新进/增持红",
+          (top10_page_mod.foreground(_by_name["新进股东"], "change_state") is top10_page_mod.RED,
+           top10_page_mod.foreground(_by_name["股东1"], "change_state") is top10_page_mod.RED), (True, True))
+    check("十大股东页·着色：减持/退出绿",
+          (top10_page_mod.foreground(_by_name["股东2"], "change_state") is top10_page_mod.GREEN,
+           top10_page_mod.foreground(_by_name["股东9"], "change_state") is top10_page_mod.GREEN), (True, True))
+    check("十大股东页·着色：备注琥珀/缺失浅灰",
+          (top10_page_mod.foreground(_by_name["股东2"], "note") is top10_page_mod.WARN,
+           top10_page_mod.foreground(_by_name["股东9"], "cur_amount") is top10_page_mod.MUTED), (True, True))
+    check("十大股东页·显示文本透传模型", t10p.model.data(t10p.model.index(0, 3), Qt.DisplayRole), "12,000,000")
+    check("十大股东页·模型表头", t10p.model.headerData(3, Qt.Horizontal), "本期持股(股)")
+
+    # 排序切换
+    t10p.cb_sort.setCurrentIndex(t10p.cb_sort.findData("prev_amount"))
+    app.processEvents()
+    check("十大股东页·切排序字段", (t10p._sort_key, t10p._sort_desc), ("prev_amount", True))
+    t10p._on_header_clicked(t10p.COL_KEYS.index("holder_name"))
+    check("十大股东页·点表头名称列默认升序", (t10p._sort_key, t10p._sort_desc), ("holder_name", False))
+    t10p._on_header_clicked(t10p.COL_KEYS.index("holder_name"))
+    check("十大股东页·再点同列翻转降序", (t10p._sort_key, t10p._sort_desc), ("holder_name", True))
+    t10p._on_header_clicked(t10p.COL_KEYS.index("cur_amount"))
+    check("十大股东页·点金额列回默认降序", (t10p._sort_key, t10p._sort_desc), ("cur_amount", True))
+
+    # 筛选：关键词 / 状态 / 类型 / 无匹配 / 重置
+    t10p.ed_kw.setText("新进")
+    app.processEvents()
+    check("十大股东页·关键词筛选命中 1 行",
+          [r.holder_name for r in t10p._rows_filtered], ["新进股东"])
+    check("十大股东页·关键词命中提示", "命中 1 / 11 名" in t10p.lb_hint.text(), True)
+    check("十大股东页·筛选后统计栏", (t10p.lb_stat.text(), t10p.status_payload()["hits"]),
+          ("命中 1 / 11 名", 1))
+    t10p.ed_kw.setText("")
+    t10p.cb_state.setCurrentIndex(t10p.cb_state.findData("减持"))
+    app.processEvents()
+    check("十大股东页·按减持状态筛选 8 行", len(t10p._rows_filtered), 8)
+    t10p.cb_state.setCurrentIndex(t10p.cb_state.findData("新进前十"))
+    app.processEvents()
+    check("十大股东页·按新进状态筛选 1 行", len(t10p._rows_filtered), 1)
+    t10p.cb_state.setCurrentIndex(0)
+    t10p.cb_type_stock.setCurrentIndex(t10p.cb_type_stock.findData("自然人"))
+    app.processEvents()
+    check("十大股东页·股东类型选项现取", [t10p.cb_type_stock.itemData(i) for i in range(t10p.cb_type_stock.count())],
+          ["", "机构", "自然人"])
+    check("十大股东页·类型=自然人命中 1 行", [r.holder_name for r in t10p._rows_filtered], ["新进股东"])
+    check("十大股东页·条件进状态栏",
+          (t10p.status_payload()["criteria"], t10p.status_payload()["hits"]), ("自然人", 1))
+    t10p.ed_kw.setText("查无此股东")
+    app.processEvents()
+    check("十大股东页·无匹配 0 行及提示",
+          (len(t10p._rows_filtered), t10p.lb_hint.text()),
+          (0, "无匹配股东 · 放宽条件或点【重置】 · 11 名中命中 0"))
+    t10p.reset_filters()
+    app.processEvents()
+    check("十大股东页·重置清空三条件",
+          (t10p.ed_kw.text(), t10p.cb_type_stock.currentData(), t10p.cb_state.currentData()), ("", "", ""))
+    check("十大股东页·重置后 11 行且提示",
+          (len(t10p._rows_filtered), t10p.lb_hint.text()), (11, "条件已重置 · 共 11 名"))
+
+    # 不对比期 → 全部未对比
+    t10p.cb_prev.setCurrentIndex(t10p.cb_prev.findData(""))
+    app.processEvents()
+    check("十大股东页·不对比期时无退出行", len(t10p._rows_all), 10)
+    check("十大股东页·不对比期全部未对比",
+          (all(r.change_state == "未对比" for r in t10p._rows_all),
+           all(r.prev_amount is None for r in t10p._rows_all)), (True, True))
+    check("十大股东页·不对比期提示", t10p.lb_hint.text().endswith("未对比 10"), True)
+    check("十大股东页·未对比着浅灰",
+          top10_page_mod.foreground(t10p._rows_all[0], "change_state") is top10_page_mod.MUTED, True)
+    check("十大股东页·未对比变动显示破折号",
+          top10_page_mod.display_text(t10p._rows_all[0], "change_amount"), "—")
+    t10p.cb_prev.setCurrentIndex(t10p.cb_prev.findData("2026-06-30"))
+    app.processEvents()
+    check("十大股东页·恢复对比期 11 行", (t10p._prev_end, len(t10p._rows_all)), ("2026-06-30", 11))
+
+    # 换本期到 2026-03-31：与本身上一期同额 → 10 行全不变
+    t10p.cb_cur.setCurrentIndex(t10p.cb_cur.findData("2026-03-31"))
+    app.processEvents()
+    check("十大股东页·换本期后对比期自动让开",
+          (t10p._cur_end, t10p._prev_end), ("2026-03-31", "2026-06-30"))
+    check("十大股东页·对比期下拉不含本期", t10p.cb_prev.findData("2026-03-31"), -1)
+    check("十大股东页·同额期全不变",
+          (len(t10p._rows_all), [r.change_state for r in t10p._rows_all]), (10, ["不变"] * 10))
+    check("十大股东页·不变着灰", top10_page_mod.foreground(t10p._rows_all[0], "change_state")
+          is top10_page_mod.FLAT, True)
+    t10p.cb_cur.setCurrentIndex(t10p.cb_cur.findData("2026-09-30"))
+    app.processEvents()
+    check("十大股东页·换回本期", (t10p._cur_end, t10p._prev_end, len(t10p._rows_all)),
+          ("2026-09-30", "2026-06-30", 11))
+
+    # 读取本地按钮 / 口径切换
+    t10p.btn_read.click()
+    app.processEvents()
+    check("十大股东页·读取本地按钮（单股）", t10p.lb_hint.text().startswith("已读取本地 · 600519"), True)
+    t10p.cb_dataset.setCurrentIndex(t10p.cb_dataset.findData("holders"))
+    app.processEvents()
+    check("十大股东页·切到十大股东口径",
+          (t10p._dataset, t10p._ts_code, len(t10p._rows_all)),
+          ("holders", "600519.SH", 11))
+    check("十大股东页·口径切换后文案", "十大股东 · 2026-09-30" in t10p.lb_hint.text(), True)
+    t10p.cb_dataset.setCurrentIndex(t10p.cb_dataset.findData("floatholders"))
+    app.processEvents()
+    check("十大股东页·切回流通股东口径",
+          (t10p._dataset, "十大流通股东 · 2026-09-30" in t10p.lb_hint.text()), ("floatholders", True))
+
+    # CSV 导出（单股）
+    t10csv = _tmp("selfcheck_top10_stock.csv")
+    check("十大股东页·单股导出路径返回", t10p.export_csv(t10csv), t10csv)
+    with open(t10csv, "r", encoding="utf-8-sig") as _fh:
+        _t10lines = _fh.read().splitlines()
+    check("十大股东页·单股 CSV 行数（表头 + 11）", len(_t10lines), 12)
+    check("十大股东页·单股 CSV 表头",
+          _t10lines[0], "ts_code,排名,股东名称,股东类型,本期持股(股),上期持股(股),持股比例%,流通持股%,较上期变动(股),变动状态,备注")
+    check("十大股东页·单股 CSV 首行", _t10lines[1].startswith("600519.SH,1,股东1,机构,12000000,9999000,1.00,0.50,2001000,增持"), True)
+    check("十大股东页·导出提示", "已导出 11 行" in t10p.lb_hint.text(), True)
+    t10p.ed_kw.setText("新进")
+    app.processEvents()
+    check("十大股东页·导出按当前筛选 1 行",
+          (t10p.export_csv(t10csv), len(open(t10csv, "r", encoding="utf-8-sig").read().splitlines())),
+          (t10csv, 2))
+    t10p.reset_filters()
+    app.processEvents()
+
+    # ---- 手动合并（UI 流程，600817 新公告 2026-11-05）----
+    t10p.preset_code("600817")
+    app.processEvents()
+    check("十大股东页·600817 带入", t10p._ts_code, "600817.SH")
+    check("十大股东页·600817 当前 13 行", len(t10p._rows_all), 13)
+    check("十大股东页·多公告警示文案",
+          "本期共 2 份公告 · 取最新 2026-11-05" in t10p.lb_warn.text(), True)
+    check("十大股东页·多公告警示可见", t10p.lb_warn.isHidden(), False)
+    _cr817 = [r for r in t10p._rows_all if r.holder_name == "重复人"]
+    check("十大股东页·同名重复两行并列",
+          (len(_cr817), [r.rank for r in _cr817], all("同名重复" in r.note for r in _cr817),
+           [r.cur_amount for r in _cr817]),
+          (2, [12, 13], True, [11000000.0, 11000000.0]))
+    check("十大股东页·同名合并按合计判定不变",
+          ([r.change_state for r in _cr817], [r.change_amount for r in _cr817]),
+          (["不变", "不变"], [0.0, 0.0]))
+    _idx_cr = t10p._rows_view.index(_cr817[0])
+    t10p.table.setCurrentIndex(t10p.model.index(_idx_cr, 0))
+    t10p._update_merge_btn()
+    check("十大股东页·选中同名重复行可合并",
+          (t10p.btn_merge.text(), t10p.btn_merge.isEnabled()), ("合并同名", True))
+    _idx_jia = next(i for i, r in enumerate(t10p._rows_view) if r.holder_name == "甲")
+    t10p.table.setCurrentIndex(t10p.model.index(_idx_jia, 0))
+    t10p._update_merge_btn()
+    check("十大股东页·选中唯一名行不可合并",
+          (t10p.btn_merge.text(), t10p.btn_merge.isEnabled()), ("合并同名", False))
+    t10p._on_merge_clicked()
+    app.processEvents()
+    check("十大股东页·唯一名点合并只提示", t10p.lb_hint.text(), "该股东在当前榜不足 2 行 · 无需合并")
+    t10p.table.clearSelection()
+    t10p.table.setCurrentIndex(t10p.model.index(_idx_cr, 0))
+    t10p._update_merge_btn()
+    t10p._confirm_merge = lambda _n, _rows: True
+    t10p._on_merge_clicked()
+    app.processEvents()
+    check("十大股东页·合并后 12 行", len(t10p._rows_all), 12)
+    _m817 = [r for r in t10p._rows_all if r.holder_name == "重复人"]
+    check("十大股东页·合并行内容",
+          (len(_m817), _m817[0].cur_amount, _m817[0].rank, _m817[0].change_state, _m817[0].note),
+          (1, 11000000.0, 11, "不变", "手工合并（2 行）"))
+    check("十大股东页·合并后重排名次 1..12", [r.rank for r in t10p._rows_all], list(range(1, 13)))
+    check("十大股东页·合并后提示", t10p.lb_hint.text(), "已合并同名 · 重复人（2 行 → 1 行）")
+    check("十大股东页·合并名单已记录", t10p._merged_names, {"重复人"})
+    _idx_m = t10p._rows_view.index(_m817[0])
+    t10p.table.setCurrentIndex(t10p.model.index(_idx_m, 0))
+    t10p._update_merge_btn()
+    check("十大股东页·选中合并行可取消合并",
+          (t10p.btn_merge.text(), t10p.btn_merge.isEnabled()), ("取消合并", True))
+    t10p._on_merge_clicked()
+    app.processEvents()
+    check("十大股东页·取消合并恢复 13 行", len(t10p._rows_all), 13)
+    check("十大股东页·取消合并提示", t10p.lb_hint.text(), "已取消合并 · 重复人 恢复逐行展示")
+    check("十大股东页·取消后合并名单清空", t10p._merged_names, set())
+    check("十大股东页·取消后选中行清空按钮禁用", t10p.btn_merge.isEnabled(), False)
+
+    # ---- 跨股视图（S3）----
+    t10p.preset_code("600519")
+    app.processEvents()
+    t10p.btn_view_cross.click()
+    app.processEvents()
+    check("十大股东页·切到跨股视角", t10p._view, "cross")
+    check("十大股东页·跨股 10 列", t10p.model.columnCount(), 10)
+    check("十大股东页·跨股列键", t10p.COL_KEYS, top10_page_mod.HOLDER_COL_KEYS)
+    check("十大股东页·跨股列宽合计 960",
+          sum(t10p.table.columnWidth(i) for i in range(10)), 960)
+    check("十大股东页·跨股默认排序合计持股降序",
+          (t10p.cb_sort.currentData(), t10p._sort_key, t10p._sort_desc), ("total_amount", "total_amount", True))
+    check("十大股东页·跨股筛选栈", t10p.stack_filters.currentIndex(), 1)
+    check("十大股东页·跨股隐藏单股控件",
+          (t10p.cb_stock.isHidden(), t10p.cb_scope.isHidden(), t10p.btn_fetch.isHidden()), (True, True, True))
+    check("十大股东页·跨股读取本地可见", t10p.btn_read.isHidden(), False)
+    check("十大股东页·切视角沿用期次",
+          (t10p._cur_end, t10p._prev_end), ("2026-09-30", "2026-06-30"))
+    check("十大股东页·样本视图警示",
+          ("样本视图" in t10p.lb_warn.text(), "5582" in t10p.lb_warn.text(),
+           t10p.lb_warn.isHidden()), (True, True, False))
+    check("十大股东页·跨股默认仅 ≥2 只命中 1 位",
+          (len(t10p._rows_all), len(t10p._rows_filtered), t10p._rows_filtered[0].holder_name),
+          (24, 1, "股东1"))
+    check("十大股东页·跨股统计栏（位）",
+          (t10p.lb_stat.text(), t10p.status_payload()["unit"]), ("命中 1 / 24 位", "位"))
+    check("十大股东页·跨股提示", t10p.lb_hint.text(),
+          "命中 1 / 24 位股东（持股 ≥2 只）· 2026-09-30 vs 2026-06-30 · "
+          "新进 0 / 增持 2 / 减持 0 / 退出 0 · 可比 3 只（缺上期 0 只未参与对比）")
+    _agg1 = t10p._rows_filtered[0]
+    check("十大股东页·股东1 跨股合计",
+          (_agg1.stock_count, _agg1.total_amount, _agg1.total_change, _agg1.add_count, _agg1.cut_count),
+          (2, 18000000.0, 3001000.0, 2, 0))
+    check("十大股东页·跨股聚合对象数字",
+          (t10p._agg.stocks_cur, t10p._agg.comparable_stocks, t10p._agg.only_cur_stocks),
+          (3, 3, 0))
+    check("十大股东页·跨股着色（合计变动红/计数红）",
+          (top10_page_mod.foreground(_agg1, "total_change") is top10_page_mod.RED,
+           top10_page_mod.foreground(_agg1, "add_count") is top10_page_mod.RED,
+           top10_page_mod.foreground(_agg1, "cut_count")), (True, True, None))
+    check("十大股东页·跨股显示格式",
+          (top10_page_mod.display_text(_agg1, "total_amount"),
+           top10_page_mod.display_text(_agg1, "total_change"),
+           top10_page_mod.export_cell(_agg1, "total_change")), ("18,000,000", "+3,001,000", "3001000"))
+    check("十大股东页·跨股导出表头无 ts_code 列",
+          top10_page_mod.HOLDER_COLUMNS[0][1], "股东名称")
+
+    # 放开 ≥2 只
+    t10p.chk_min2.setChecked(False)
+    app.processEvents()
+    check("十大股东页·放开 ≥2 只后全部 24 位",
+          (len(t10p._rows_filtered), t10p.lb_hint.text().startswith("共 24 位股东（全部）")), (24, True))
+    check("十大股东页·放开后含单股股东",
+          any(r.stock_count == 1 for r in t10p._rows_filtered), True)
+    check("十大股东页·统计栏去筛选后为共 N 位",
+          (t10p.lb_stat.text(), t10p.status_payload()["criteria"]), ("共 24 位", ""))
+    # 含本期已退出
+    t10p.chk_exited.setChecked(True)
+    app.processEvents()
+    check("十大股东页·含本期已退出后 26 位", len(t10p._rows_filtered), 26)
+    _ex_rows = [r for r in t10p._rows_filtered if r.holder_name == "退出股东"]
+    check("十大股东页·退出股东 0 只 / 1 次退出",
+          (_ex_rows[0].stock_count, _ex_rows[0].exit_count, _ex_rows[0].exited_only,
+           _ex_rows[0].total_amount, _ex_rows[0].total_change, _ex_rows[0].note),
+          (0, 1, True, None, None, "已退出"))
+    check("十大股东页·退出股东着浅灰/绿",
+          (top10_page_mod.foreground(_ex_rows[0], "total_amount") is top10_page_mod.MUTED,
+           top10_page_mod.foreground(_ex_rows[0], "exit_count") is top10_page_mod.GREEN,
+           top10_page_mod.display_text(_ex_rows[0], "total_amount") == "—"), (True, True, True))
+    check("十大股东页·含退出口径提示",
+          (t10p.lb_hint.text().startswith("共 26 位股东（含本期已退出）"), "退出 2" in t10p.lb_hint.text()),
+          (True, True))
+    # 关键词（大小写不敏感 / 子串）
+    t10p.ed_kw_agg.setText("股东1")
+    app.processEvents()
+    check("十大股东页·跨股关键词命中 2 / 26",
+          ([r.holder_name for r in t10p._rows_filtered], t10p.lb_hint.text().startswith("命中 2 / 26 位股东（含「股东1」 · 含本期已退出）")),
+          (["股东1", "股东10"], True))
+    t10p.ed_kw_agg.setText("")
+    t10p.reset_filters()
+    app.processEvents()
+    check("十大股东页·跨股重置回默认",
+          (t10p.chk_min2.isChecked(), t10p.chk_exited.isChecked(), t10p.ed_kw_agg.text(),
+           len(t10p._rows_filtered), len(t10p._rows_all)),
+          (True, False, "", 1, 24))
+    check("十大股东页·跨股重置提示", t10p.lb_hint.text(), "条件已重置 · 共 24 位股东")
+    # 跨股类型筛选
+    check("十大股东页·跨股类型下拉现取",
+          [t10p.cb_type_agg.itemData(i) for i in range(t10p.cb_type_agg.count())],
+          ["", "国资局", "机构", "自然人"])
+    t10p.chk_min2.setChecked(False)
+    app.processEvents()
+    t10p.cb_type_agg.setCurrentIndex(t10p.cb_type_agg.findData("自然人"))
+    app.processEvents()
+    check("十大股东页·跨股类型=自然人 4 位",
+          sorted(r.holder_name for r in t10p._rows_filtered),
+          sorted(["新进股东", "新人", "重复人", "张戈"]))
+    t10p.cb_type_agg.setCurrentIndex(0)
+    t10p.chk_min2.setChecked(True)
+    app.processEvents()
+    check("十大股东页·跨股收窄到 ≥2 只且全部类型", len(t10p._rows_filtered), 1)
+
+    # 明细弹窗
+    t10dlg = t10p.build_detail_dialog("股东1")
+    check("十大股东页·明细标题", t10dlg.windowTitle(), "股东持仓明细 · 股东1 · 2026-09-30 vs 2026-06-30")
+    check("十大股东页·明细 10 列 2 行",
+          (t10dlg.model.columnCount(), t10dlg.model.rowCount()), (10, 2))
+    check("十大股东页·明细列宽合计 908",
+          sum(top10_dlg_mod.DETAIL_COLUMNS[i][2] for i in range(10)), 908)
+    check("十大股东页·明细表头首尾",
+          (t10dlg.model.headerData(0, Qt.Horizontal), t10dlg.model.headerData(9, Qt.Horizontal)),
+          ("代码", "二级行业"))
+    _d0 = t10dlg.model.row_at(0)
+    _d1 = t10dlg.model.row_at(1)
+    check("十大股东页·明细首行（本期持股降序）",
+          (_d0.code, _d0.name, _d0.state, _d0.cur_amount, _d0.prev_amount, _d0.change_amount,
+           _d0.l1_name, _d0.l2_name),
+          ("600519", "贵州茅台", "增持", 12000000.0, 9999000.0, 2001000.0, "食品饮料", "白酒Ⅱ"))
+    check("十大股东页·明细次行",
+          (_d1.code, _d1.name, _d1.state, _d1.cur_amount, _d1.l1_name),
+          ("600000", "浦发银行", "增持", 6000000.0, "银行"))
+    check("十大股东页·明细顶部汇总",
+          ("样本 3 只" in t10dlg.lb_hint.text(), "共 2 只" in t10dlg.lb_hint.text(),
+           "合计持股 18,000,000 股" in t10dlg.lb_hint.text(),
+           "较上期 +3,001,000" in t10dlg.lb_hint.text()),
+          (True, True, True, True))
+    check("十大股东页·明细单元格显示", t10dlg.model.data(t10dlg.model.index(0, 3), Qt.DisplayRole), "12,000,000")
+    check("十大股东页·明细着色相同",
+          (top10_dlg_mod.detail_foreground(_d0, "state") is top10_dlg_mod.RED,
+           top10_dlg_mod.detail_foreground(_d0, "change_amount") is top10_dlg_mod.RED,
+           top10_dlg_mod.detail_foreground(_d0, "l2_name")), (True, True, None))
+    check("十大股东页·明细导出格式",
+          (top10_dlg_mod.detail_export_cell(_d0, "cur_amount"),
+           top10_dlg_mod.detail_display_text(_d0, "change_amount"),
+           top10_dlg_mod.detail_code_tip(_d0)), ("12000000", "+2,001,000", "600519.SH · 增持"))
+    check("十大股东页·明细空样本提示",
+          top10_dlg_mod.summary_text([]), "该股东在所选期次没有明细数据")
+    check("十大股东页·明细汇总无对比期",
+          top10_dlg_mod.summary_text([_d0], cur_end="2026-09-30"), "2026-09-30 · 共 1 只 · 合计持股 12,000,000 股")
+    check("十大股东页·明细关闭按钮", t10dlg.btn_close.text(), "关闭")
+    t10dlg.deleteLater()
+
+    # 跨股 CSV
+    t10csv2 = _tmp("selfcheck_top10_cross.csv")
+    check("十大股东页·跨股导出路径", t10p.export_csv(t10csv2), t10csv2)
+    with open(t10csv2, "r", encoding="utf-8-sig") as _fh:
+        _t10lines2 = _fh.read().splitlines()
+    check("十大股东页·跨股 CSV 行数（表头 + 1）", len(_t10lines2), 2)
+    check("十大股东页·跨股 CSV 表头",
+          _t10lines2[0], "股东名称,股东类型,持股只数,合计持股(股),合计变动(股),新进只数,增持只数,减持只数,退出只数,备注")
+    check("十大股东页·跨股 CSV 首行",
+          _t10lines2[1], "股东1,机构,2,18000000,3001000,0,2,0,0,")
+
+    # 跨股读取本地
+    t10p.btn_read.click()
+    app.processEvents()
+    check("十大股东页·读取本地按钮（跨股）", t10p.lb_hint.text().startswith("已读取本地 · 跨股聚合"), True)
+
+    # 单股双击 → 跨股跳转；再切回单股不串状态
+    t10p.btn_view_stock.click()
+    app.processEvents()
+    check("十大股东页·切回单股列与排序复原",
+          (t10p._view, t10p.COL_KEYS == top10_page_mod.STOCK_COL_KEYS, t10p.cb_sort.currentData(),
+           t10p._sort_key, t10p.ROW_UNIT), ("stock", True, "cur_amount", "cur_amount", "名"))
+    check("十大股东页·切回单股 11 行无残留筛选", len(t10p._rows_filtered), 11)
+    _idx_s1 = next(i for i, r in enumerate(t10p._rows_view) if r.holder_name == "股东1")
+    t10p._last_activate = 0.0
+    t10p._on_table_double_clicked(t10p.model.index(_idx_s1, 0))
+    app.processEvents()
+    check("十大股东页·双击股东行跳到跨股", (t10p._view, t10p.ed_kw_agg.text(), t10p.chk_min2.isChecked()),
+          ("cross", "股东1", False))
+    check("十大股东页·跳转保留期次", (t10p._cur_end, t10p._prev_end), ("2026-09-30", "2026-06-30"))
+    check("十大股东页·跳转提示前缀",
+          t10p.lb_hint.text().startswith("来自单股 600519 的跳转 · 当前样本 3 只 · 命中 2 / 24 位股东（含「股东1」）"), True)
+    check("十大股东页·跳转后命中列表",
+          sorted(r.holder_name for r in t10p._rows_filtered), ["股东1", "股东10"])
+    t10p.btn_view_stock.click()
+    app.processEvents()
+    check("十大股东页·切回单股清掉跳转说明",
+          (t10p._jump_note, t10p._view, len(t10p._rows_filtered)), ("", "stock", 11))
+
+    # ---- 异步【拉取数据】：近 4 期 / 全部历史 / 失败保留旧数据 ----
+    t10_fake2 = []
+    for _e in _t10q:
+        for _i in (1, 2, 3):
+            t10_fake2.append(t10_row("000002.SZ", _e, f"平安股东{_i}", 1000000 * _i, "机构"))
+
+    def t10_poster2(api, params):
+        t10_calls.append((api, dict(params)))
+        return t10_payload(t10_fake2)
+
+    t10p.preset_code("000002")
+    app.processEvents()
+    check("十大股东页·000002 本地无数据", t10p._ts_code, "000002.SZ")
+    check("十大股东页·空数据提示引导拉取",
+          (t10p._rows_all == [], t10p.lb_hint.text()),
+          (True, "000002 本地暂无十大流通股东数据 · 点【拉取数据】获取（1 请求）"))
+    t10p.run_fetch(poster=t10_poster2)
+    _dl = time.time() + 15.0
+    while t10p._busy and time.time() < _dl:
+        app.processEvents()
+        time.sleep(0.02)
+    app.processEvents()
+    check("十大股东页·异步拉取已结束", t10p._busy, False)
+    check("十大股东页·异步拉取后 3 行且默认期次",
+          (len(t10p._rows_all), t10p._cur_end, t10p._prev_end, t10p._cur_board.ann_date),
+          (3, "2026-09-30", "2026-06-30", "2026-10-30"))
+    check("十大股东页·近 4 期拉取提示", t10p.lb_hint.text(),
+          "拉取完成 · 000002 近 4 期 · 新增 12 行 / 覆盖 4 期 / 变更 4 期")
+    check("十大股东页·近 4 期请求参数",
+          (t10_calls[-1][0], t10_calls[-1][1]["start_date"], t10_calls[-1][1]["end_date"]),
+          ("top10_floatholders", "20251231", "20261218"))
+    check("十大股东页·拉取后按钮恢复",
+          (t10p.btn_fetch.isEnabled(), t10p.btn_read.isEnabled(), t10p.btn_view_stock.isEnabled()),
+          (True, True, True))
+    t10p.cb_scope.setCurrentText("全部历史")
+    t10p.run_fetch(poster=t10_poster2)
+    _dl = time.time() + 15.0
+    while t10p._busy and time.time() < _dl:
+        app.processEvents()
+        time.sleep(0.02)
+    app.processEvents()
+    check("十大股东页·全部历史请求起点 19900101", t10_calls[-1][1]["start_date"], "19900101")
+    check("十大股东页·全部历史拉取提示", t10p.lb_hint.text(),
+          "拉取完成 · 000002 全部历史 · 新增 0 行 / 覆盖 4 期 / 刷新 12 行")
+    check("十大股东页·全部历史窗口仍 3 行", len(t10p._rows_all), 3)
+    _sig2 = t10p._cur_board.signature
+    t10p.run_fetch(poster=t10_bad_poster)
+    _dl = time.time() + 15.0
+    while t10p._busy and time.time() < _dl:
+        app.processEvents()
+        time.sleep(0.02)
+    app.processEvents()
+    check("十大股东页·拉取失败提示", (t10p._busy, t10p.lb_hint.text()), (False, "拉取失败 · boom"))
+    check("十大股东页·拉取失败保留旧数据",
+          (len(t10p._rows_all), t10p._cur_board.signature, t10p.btn_fetch.isEnabled()),
+          (3, _sig2, True))
+
+    # 跨股视角能看到刚拉取的 000002（worker 独立连接 → 页面缓存必须失效）
+    t10p.btn_view_cross.click()
+    app.processEvents()
+    t10p.reset_filters()
+    app.processEvents()
+    check("十大股东页·跨股覆盖新增股票后 27 位",
+          (len(t10p._rows_all), t10p._agg.stocks_cur, t10p._agg.comparable_stocks), (27, 4, 4))
+    check("十大股东页·跨股重置后 ≥2 只命中 1 位", len(t10p._rows_filtered), 1)
+    t10p.chk_min2.setChecked(False)
+    app.processEvents()
+    t10p.ed_kw_agg.setText("平安")
+    app.processEvents()
+    check("十大股东页·跨股按名命中 000002 的 3 位",
+          (sorted(r.holder_name for r in t10p._rows_filtered), [r.stock_count for r in t10p._rows_filtered]),
+          (["平安股东1", "平安股东2", "平安股东3"], [1, 1, 1]))
+    check("十大股东页·跨股更新后提示样本 4 只",
+          (t10p._agg.stocks_cur, t10p._agg.stocks_prev, t10p.lb_hint.text().startswith("命中 3 / 27 位股东")),
+          (4, 4, True))
+    t10p.reset_filters()
+    app.processEvents()
+    check("十大股东页·跨股重置回 27 位中 ≥2 只 1 位",
+          (len(t10p._rows_all), len(t10p._rows_filtered)), (27, 1))
+    t10p.deleteLater()
+    app.processEvents()
+
+    # ==== 11.6) 十大股东 S4 回填（docs/33 §11.5）：按期回填 + 两枚回填按钮 + 报告期管理对话框 ====
+    # 全离线：fake poster（page_limit=5 / sleep_fn 空转）+ 独立临时库，不碰 data/rating.db、不联网。
+    # A 数据层 ingest_period / top10_period_stat / period_catalog；B 页面三按钮与两枚回填；
+    # C 对话框（期次表 / 纯函数 / 回填 / 取消 / 失败 / 关闭 / 不 import 股东户数模块）。
+    from ui import top10_period_dialog as s4dlg_mod  # noqa: E402
+    # contextlib 已在模块顶部 import（第 11 行）：此处不做函数内重复导入，否则会遮蔽模块级名字
+
+    def s4_row(ts, name, amt, ann="20261030", end="20260930"):
+        """S4 fake 的一行（字段序同 TOP10_FIELDS）；9 个字段任一不同即为不同行。"""
+        return [ts, ann, end, name, amt, 1.0, 0.5, 0.0, "机构"]
+
+    def s4_poster_of(items):
+        """「只回这一页」的 fake poster（配合 page_limit > len(items) 一发收尾）。"""
+        def _post(api, params):
+            return t10_payload(list(items))
+        return _post
+
+    s4_sleeps = []
+
+    def s4_sleep(sec):
+        """``sleep_fn``：空转，只记录页间节流调用过几次 / 值是多少。"""
+        s4_sleeps.append(sec)
+
+    def s4_wait_done(obj, timeout=20.0):
+        """轮询到 ``obj._busy`` 变 False（后台 worker 结束）；返回残留的忙碌标记。"""
+        _dl = time.time() + timeout
+        while obj._busy and time.time() < _dl:
+            app.processEvents()
+            time.sleep(0.02)
+        app.processEvents()
+        return obj._busy
+
+    @contextlib.contextmanager
+    def s4_db(path):
+        """只读查询用连接：``with sqlite3.connect(...)`` 只提交、**不关**连接，
+        不显式 close 会让收尾删不掉临时库（%TEMP% 里那些 selfcheck_top10_*.db 残留）。
+        这里一定关。"""
+        _conn = sqlite3.connect(path)
+        try:
+            yield _conn
+        finally:
+            _conn.close()
+
+    # ---- A1. 数据层：3 页 fake（5/5/3 行），埋 4 个陷阱 ----
+    # 跨页重叠 1 行（600003 戊 600）、一只两公告（600003 第二份 20261105）、
+    # 一只 .BJ（830001）、一只同公告同名两行（600004 庚 500 / 庚 400）。
+    s4_page1 = [
+        s4_row("600001.SH", "甲", 1000.0),
+        s4_row("600001.SH", "乙", 900.0),
+        s4_row("600002.SH", "丙", 800.0),
+        s4_row("830001.BJ", "丁", 700.0),
+        s4_row("600003.SH", "戊", 600.0),
+    ]
+    s4_page2 = [
+        s4_row("600003.SH", "戊", 600.0),                   # 跨页重叠：与第 1 页末行 9 字段全同
+        s4_row("600003.SH", "戊", 650.0, ann="20261105"),   # 同一只股票的第二份公告（更新）
+        s4_row("600003.SH", "己", 550.0, ann="20261105"),
+        s4_row("600004.SH", "庚", 500.0),
+        s4_row("600004.SH", "庚", 400.0),                   # 同公告同名重复（金额不同 → 不去重）
+    ]
+    s4_page3 = [
+        s4_row("600004.SH", "辛", 300.0),
+        s4_row("600005.SH", "壬", 200.0),
+        s4_row("600005.SH", "癸", 100.0),
+    ]
+    s4_pages = [s4_page1, s4_page2, s4_page3]
+    s4_calls = []
+
+    def s4_poster(api, params):
+        """按 ``offset // 5`` 取页的 3 页 fake（page_limit=5 时正好 5/5/3，末页不满 → 收尾）。"""
+        s4_calls.append((api, dict(params)))
+        _idx = int(params.get("offset", 0)) // 5
+        return t10_payload(s4_pages[_idx] if _idx < len(s4_pages) else [])
+
+    S4_END = "2026-09-30"
+    s4db = _tmp("selfcheck_top10_s4.db")
+    for _ext in ("", "-wal", "-shm"):
+        if os.path.exists(s4db + _ext):
+            os.remove(s4db + _ext)
+    s4clk = ["2026-12-18 10:00:00"]
+    s4store = top10_mod.Top10Store(s4db, now_fn=lambda: s4clk[0])
+    s4store.ensure_schema()
+
+    s4r = s4store.ingest_period(
+        "floatholders", S4_END, poster=s4_poster, page_limit=5, sleep_fn=s4_sleep,
+    )
+    check("十大股东S4·分页 3 页（kind/scope/pages）",
+          (s4r.kind, s4r.dataset, s4r.scope, s4r.pages), ("period", "floatholders", S4_END, 3))
+    check("十大股东S4·rows_fetched=接口行数 13 / 去重后入库 12 行（rows_new）",
+          (s4r.rows_fetched, s4r.rows_new, s4r.rows_refreshed), (13, 12, 0))
+    check("十大股东S4·complete 与 periods",
+          (s4r.complete, s4r.periods, s4r.ignored_non_quarter), (True, [S4_END], 0))
+    check("十大股东S4·6 只股票全部落榜（boards/boards_changed）",
+          (s4r.boards, s4r.boards_changed), (6, 6))
+    check("十大股东S4·请求逐页参数（period + offset，不传 limit）", s4_calls, [
+        ("top10_floatholders", {"period": "20260930"}),
+        ("top10_floatholders", {"period": "20260930", "offset": 5}),
+        ("top10_floatholders", {"period": "20260930", "offset": 10}),
+    ])
+    check("十大股东S4·请求里始终没有 limit 键",
+          any("limit" in _p for _api, _p in s4_calls), False)
+    check("十大股东S4·页间节流 2 次 PAGE_INTERVAL", s4_sleeps, [top10_mod.PAGE_INTERVAL] * 2)
+
+    # ---- A2. top10_period_stat 字段 + 与 coverage / list_periods 对齐 ----
+    with s4_db(s4db) as _c:
+        _c.row_factory = sqlite3.Row
+        _s4stat = dict(_c.execute(
+            "SELECT * FROM top10_period_stat WHERE dataset='floatholders' AND end_date=?",
+            (S4_END,)).fetchone())
+    check("十大股东S4·stat 计数（boards/shhsz/bj/raw_rows/raw_codes/multi/dup/max_ann）",
+          (_s4stat["boards"], _s4stat["shsz_codes"], _s4stat["bj_codes"],
+           _s4stat["raw_rows"], _s4stat["raw_codes"], _s4stat["multi_ann_codes"],
+           _s4stat["dup_name_codes"], _s4stat["max_ann_date"]),
+          (6, 5, 1, 12, 6, 1, 1, "2026-11-05"))
+    check("十大股东S4·stat 完成态（complete/pages/run_id/fetched_at/updated_at）",
+          (_s4stat["complete"], _s4stat["pages"], _s4stat["run_id"],
+           _s4stat["fetched_at"], _s4stat["updated_at"]),
+          (1, 3, s4r.run_id, "2026-12-18 10:00:00", "2026-12-18 10:00:00"))
+    _s4run = s4store.runs(1)[0]
+    check("十大股东S4·批次 run=ok，run_id 与 stat 对齐",
+          (_s4run.run_id, _s4run.kind, _s4run.dataset, _s4run.scope, _s4run.status,
+           _s4run.pages, _s4run.rows_fetched, _s4run.rows_inserted, _s4run.boards_changed),
+          (s4r.run_id, "period", "floatholders", S4_END, "ok", 3, 13, 12, 6))
+    _s4cov = s4store.coverage("floatholders", S4_END)
+    check("十大股东S4·coverage 字段与 stat 一致",
+          (_s4cov.boards, _s4cov.shsz_stocks, _s4cov.bj_stocks, _s4cov.raw_rows,
+           _s4cov.complete, _s4cov.pages, _s4cov.max_ann_date, _s4cov.multi_ann_codes,
+           _s4cov.dup_name_codes, _s4cov.fetched_at),
+          (6, 5, 1, 12, True, 3, "2026-11-05", 1, 1, "2026-12-18 10:00:00"))
+    check("十大股东S4·全市场判定看 80% 覆盖（5/5 真、5/10 假）",
+          (_s4cov.is_full_market(5), _s4cov.is_full_market(10),
+           _s4cov.is_full_market(0)), (True, False, True))
+    _s4lp = s4store.list_periods("floatholders")
+    check("十大股东S4·list_periods 与 coverage 一致",
+          (len(_s4lp), _s4lp[0].end_date, _s4lp[0].boards, _s4lp[0].shsz_stocks,
+           _s4lp[0].complete, _s4lp[0].raw_rows),
+          (1, S4_END, 6, 5, True, 12))
+
+    # ---- A3. 跨页重叠：并入同一条 raw，不等于两页相加 ----
+    with s4_db(s4db) as _c:
+        _s4b3 = _c.execute(
+            "SELECT board_size, versions, raw_rows, ann_date, dup_names FROM top10_board "
+            "WHERE dataset='floatholders' AND ts_code='600003.SH' AND end_date=?",
+            (S4_END,)).fetchone()
+        _s4raw3 = _c.execute(
+            "SELECT ann_date, seq FROM raw_top10_holder WHERE dataset='floatholders' "
+            "AND ts_code='600003.SH' AND end_date=? ORDER BY ann_date, seq",
+            (S4_END,)).fetchall()
+        _s4cur3 = _c.execute(
+            "SELECT rank_no, holder_name, hold_amount FROM cur_top10_holder "
+            "WHERE dataset='floatholders' AND ts_code='600003.SH' AND end_date=? "
+            "ORDER BY rank_no", (S4_END,)).fetchall()
+        _s4b4 = _c.execute(
+            "SELECT board_size, dup_names, raw_rows FROM top10_board "
+            "WHERE dataset='floatholders' AND ts_code='600004.SH' AND end_date=?",
+            (S4_END,)).fetchone()
+    check("十大股东S4·跨页重叠并榜（600003 board_size=2 / versions=2 / raw_rows=3）",
+          tuple(_s4b3), (2, 2, 3, "2026-11-05", 0))
+    check("十大股东S4·跨页重叠在该股该公告下无重复 seq",
+          _s4raw3, [("2026-10-30", 1), ("2026-11-05", 1), ("2026-11-05", 2)])
+    check("十大股东S4·多公告取最新整榜（600003 取 2026-11-05 的戊650/己550）",
+          [tuple(r) for r in _s4cur3], [(1, "戊", 650.0), (2, "己", 550.0)])
+    check("十大股东S4·同公告同名两行各占一位（600004 board_size=3 / dup_names=2）",
+          tuple(_s4b4), (3, 2, 3))
+    with s4_db(s4db) as _c:
+        _s4b_bj = _c.execute(
+            "SELECT board_size FROM top10_board WHERE dataset='floatholders' "
+            "AND ts_code='830001.BJ' AND end_date=?", (S4_END,)).fetchone()
+        _s4cur_bj = _c.execute(
+            "SELECT holder_name FROM cur_top10_holder WHERE dataset='floatholders' "
+            "AND ts_code='830001.BJ' AND end_date=?", (S4_END,)).fetchall()
+    # 说明：store.board() 走 normalize_ts_code（天然拒绝 .BJ），北交所榜单只能查库断言
+    check("十大股东S4·.BJ 单独成榜（830001.BJ board_size=1 / cur 1 行）",
+          (tuple(_s4b_bj), [r[0] for r in _s4cur_bj]), ((1,), ["丁"]))
+
+    # ---- A4. 重复回填同一 fake：不新增只刷新，fetched_at 前移 ----
+    s4clk[0] = "2026-12-18 10:05:00"
+    s4r2 = s4store.ingest_period(
+        "floatholders", S4_END, poster=s4_poster, page_limit=5, sleep_fn=s4_sleep,
+    )
+    check("十大股东S4·重复回填 rows_new=0 / rows_refreshed=12 / boards_changed=0",
+          (s4r2.rows_new, s4r2.rows_refreshed, s4r2.boards_changed), (0, 12, 0))
+    check("十大股东S4·重复回填仍 complete 且页数行数不变",
+          (s4r2.complete, s4r2.pages, s4r2.rows_fetched), (True, 3, 13))
+    with s4_db(s4db) as _c:
+        _s4stat2 = _c.execute(
+            "SELECT fetched_at, updated_at, run_id, boards, raw_rows, complete "
+            "FROM top10_period_stat WHERE dataset='floatholders' AND end_date=?",
+            (S4_END,)).fetchone()
+    check("十大股东S4·重复回填刷新 fetched_at 与 run_id（计数不变）",
+          tuple(_s4stat2), ("2026-12-18 10:05:00", "2026-12-18 10:05:00", s4r2.run_id, 6, 12, 1))
+
+    # ---- A5. period_catalog：8 期降序 + 未回填占位 ----
+    _s4cat = s4store.period_catalog("floatholders", limit=8)
+    check("十大股东S4·期次目录 8 期降序（截至 2026-12-18 的已完成季末）",
+          [p.end_date for p in _s4cat],
+          ["2026-09-30", "2026-06-30", "2026-03-31", "2025-12-31",
+           "2025-09-30", "2025-06-30", "2025-03-31", "2024-12-31"])
+    check("十大股东S4·目录已回填期语义（boards/complete/is_full_market）",
+          (_s4cat[0].boards, _s4cat[0].complete, _s4cat[0].is_full_market(5),
+           _s4cat[0].is_full_market(10)), (6, True, True, False))
+    check("十大股东S4·目录其余 7 期为未回填占位（boards=0 / complete=False）",
+          [(p.boards, p.complete) for p in _s4cat[1:]], [(0, False)] * 7)
+    check("十大股东S4·目录 limit=4 只给 4 期",
+          [p.end_date for p in s4store.period_catalog("floatholders", limit=4)],
+          ["2026-09-30", "2026-06-30", "2026-03-31", "2025-12-31"])
+
+    # ---- A6. 失败回滚：先成功回填一期，再让第 2 页抛错 ----
+    S4_END2 = "2026-06-30"
+    s4_q2 = [
+        s4_row("600001.SH", "老甲", 100.0, ann="20260830", end="20260630"),
+        s4_row("600001.SH", "老乙", 90.0, ann="20260830", end="20260630"),
+        s4_row("600002.SH", "老丙", 80.0, ann="20260830", end="20260630"),
+    ]
+    s4r3 = s4store.ingest_period(
+        "floatholders", S4_END2, poster=s4_poster_of(s4_q2), page_limit=5, sleep_fn=s4_sleep,
+    )
+    check("十大股东S4·第二期回填 1 页 3 行 / 2 只成榜",
+          (s4r3.pages, s4r3.rows_fetched, s4r3.rows_new, s4r3.boards), (1, 3, 3, 2))
+
+    def s4_snap(path, end):
+        """某期在库内的全部计数 + stat 全字段（回滚前后必须逐字段相同）。"""
+        with s4_db(path) as _c:
+            _st = _c.execute(
+                "SELECT run_id, pages, raw_rows, raw_codes, shsz_codes, bj_codes, boards, "
+                "multi_ann_codes, dup_name_codes, max_ann_date, complete, fetched_at, updated_at "
+                "FROM top10_period_stat WHERE dataset='floatholders' AND end_date=?",
+                (end,)).fetchone()
+            _cnt = tuple(_c.execute(
+                f"SELECT COUNT(*) FROM {t} WHERE dataset='floatholders' AND end_date=?",
+                (end,)).fetchone()[0]
+                for t in ("top10_board", "cur_top10_holder", "raw_top10_holder"))
+            _sig = [tuple(r) for r in _c.execute(
+                "SELECT ts_code, signature FROM top10_board WHERE dataset='floatholders' "
+                "AND end_date=? ORDER BY ts_code", (end,))]
+        return (_st, _cnt, _sig)
+
+    _s4snap_before = s4_snap(s4db, S4_END2)
+    s4_fail_calls = []
+
+    def s4_fail_poster(api, params):
+        """第 1 页满页（5 行）→ 第 2 页抛错，验证整期回滚。"""
+        s4_fail_calls.append(dict(params))
+        if params.get("offset"):
+            raise top10_mod.Top10Error("boom-page2")
+        return t10_payload([
+            s4_row("600009.SH", f"补{i}", 100.0 + i, ann="20260830", end="20260630")
+            for i in range(5)
+        ])
+
+    _s4err = ""
+    try:
+        s4store.ingest_period(
+            "floatholders", S4_END2, poster=s4_fail_poster, page_limit=5, sleep_fn=s4_sleep)
+    except top10_mod.Top10Error as _exc:
+        _s4err = str(_exc)
+    check("十大股东S4·第 2 页失败抛 Top10Error（且确实请求了 2 页）",
+          ("boom-page2" in _s4err, len(s4_fail_calls)), (True, 2))
+    check("十大股东S4·失败整期回滚（stat 全字段 / board·cur·raw 行数 / 签名全同）",
+          s4_snap(s4db, S4_END2), _s4snap_before)
+    check("十大股东S4·失败不留半截股票（600009 无榜）",
+          s4store.board("floatholders", "600009.SH", S4_END2), None)
+    _s4runf = s4store.runs(1)[0]
+    check("十大股东S4·失败批次 run=failed 且 error 记原因",
+          (_s4runf.kind, _s4runf.dataset, _s4runf.scope, _s4runf.status,
+           "boom-page2" in _s4runf.error), ("period", "floatholders", S4_END2, "failed", True))
+
+    # ---- A7. 取消：新库，should_cancel 第 2 次（第 2 页前）返回 True ----
+    s4cdb = _tmp("selfcheck_top10_s4_cancel.db")
+    for _ext in ("", "-wal", "-shm"):
+        if os.path.exists(s4cdb + _ext):
+            os.remove(s4cdb + _ext)
+    s4cstore = top10_mod.Top10Store(s4cdb, now_fn=lambda: "2026-12-18 10:00:00")
+    s4cstore.ensure_schema()
+    s4c_calls = []
+    s4c_n = {"n": 0}
+
+    def s4c_poster(api, params):
+        s4c_calls.append(dict(params))
+        return t10_payload(s4_page1)
+
+    def s4c_cancel():
+        """ ``should_cancel``：每页请求前调一次 —— 第 1 页放行、第 2 页前请求取消。"""
+        s4c_n["n"] += 1
+        return s4c_n["n"] >= 2
+
+    _s4cexc = None
+    try:
+        s4cstore.ingest_period(
+            "floatholders", S4_END, poster=s4c_poster, should_cancel=s4c_cancel,
+            page_limit=5, sleep_fn=s4_sleep)
+    except top10_mod.Top10Error as _exc:
+        _s4cexc = _exc
+    check("十大股东S4·取消抛 Top10Cancelled（且 isinstance Top10Error）",
+          (type(_s4cexc).__name__, isinstance(_s4cexc, top10_mod.Top10Cancelled),
+           isinstance(_s4cexc, top10_mod.Top10Error), "已取消" in str(_s4cexc)),
+          ("Top10Cancelled", True, True, True))
+    with s4_db(s4cdb) as _c:
+        _s4ccnt = tuple(_c.execute(f"SELECT COUNT(*) FROM {t}").fetchone()[0] for t in (
+            "top10_board", "cur_top10_holder", "raw_top10_holder",
+            "top10_period_stat", "top10_manual_merge"))
+    check("十大股东S4·取消后新库不留行（board/cur/raw/stat/merge 全 0）", _s4ccnt, (0, 0, 0, 0, 0))
+    check("十大股东S4·取消只发 1 次请求、should_cancel 被调 2 次",
+          (len(s4c_calls), s4c_n["n"]), (1, 2))
+    _s4crun = s4cstore.runs(1)[0]
+    check("十大股东S4·取消批次 run=cancelled",
+          (_s4crun.kind, _s4crun.scope, _s4crun.status, "已取消" in _s4crun.error),
+          ("period", S4_END, "cancelled", True))
+
+    # ---- A8. 空结果 / 非季末 / 非法日期 / max_pages 上限 ----
+    def s4_empty_poster(api, params):
+        return t10_payload([])
+
+    _s4e = ""
+    try:
+        s4store.ingest_period(
+            "floatholders", "2025-06-30", poster=s4_empty_poster, page_limit=5, sleep_fn=s4_sleep)
+    except top10_mod.Top10Error as _exc:
+        _s4e = str(_exc)
+    check("十大股东S4·空结果抛 Top10Error", "未返回任何十大股东数据" in _s4e, True)
+    with s4_db(s4db) as _c:
+        _s4e_stat = _c.execute(
+            "SELECT COUNT(*) FROM top10_period_stat WHERE end_date='2025-06-30'").fetchone()[0]
+        _s4e_board = _c.execute(
+            "SELECT COUNT(*) FROM top10_board WHERE end_date='2025-06-30'").fetchone()[0]
+    check("十大股东S4·空结果不写 stat、不留榜（run 仍记 failed）",
+          (_s4e_stat, _s4e_board, s4store.coverage("floatholders", "2025-06-30"),
+           s4store.runs(1)[0].status), (0, 0, None, "failed"))
+    _s4nrun = len(s4store.runs(20))
+    _s4top = s4store.runs(1)[0].run_id
+    _s4ncalls = len(s4_calls)
+    _s4bad = ""
+    try:
+        s4store.ingest_period("floatholders", "2026-11-05", poster=s4_poster, page_limit=5)
+    except top10_mod.Top10Error as _exc:
+        _s4bad = str(_exc)
+    _s4bad2 = ""
+    try:
+        s4store.ingest_period("floatholders", "2026-13-40", poster=s4_poster, page_limit=5)
+    except top10_mod.Top10Error as _exc:
+        _s4bad2 = str(_exc)
+    check("十大股东S4·非季末期拒绝（提示含「季末」）", "季末" in _s4bad, True)
+    check("十大股东S4·非法日期拒绝（提示含「日期」）", "日期" in _s4bad2, True)
+    check("十大股东S4·两次参数校验失败都零请求、不记批次",
+          (len(s4_calls), s4store.runs(1)[0].run_id, len(s4store.runs(20))),
+          (_s4ncalls, _s4top, _s4nrun))
+    _s4mpcalls = len(s4_calls)
+    _s4mp = ""
+    try:
+        s4store.ingest_period(
+            "floatholders", "2025-03-31", poster=s4_poster, page_limit=5, max_pages=2,
+            sleep_fn=s4_sleep)
+    except top10_mod.Top10Error as _exc:
+        _s4mp = str(_exc)
+    check("十大股东S4·页数上限中止（2 页上限、请求 2 页、提示含「超过 2 页」）",
+          ("超过 2 页" in _s4mp, len(s4_calls) - _s4mpcalls,
+           s4store.coverage("floatholders", "2025-03-31")), (True, 2, None))
+
+    # ---- A9. 两口径独立：holders 走 top10_holders，stat 各自一行 ----
+    s4_hcalls = []
+
+    def s4_hold_poster(api, params):
+        s4_hcalls.append((api, dict(params)))
+        return t10_payload([s4_row("600100.SH", "独有", 42.0)])
+
+    s4r_h = s4store.ingest_period(
+        "holders", S4_END, poster=s4_hold_poster, page_limit=5, sleep_fn=s4_sleep)
+    check("十大股东S4·holders 口头口径走 top10_holders 接口",
+          (s4_hcalls[-1][0], s4r_h.dataset, s4r_h.rows_new, s4r_h.boards),
+          ("top10_holders", "holders", 1, 1))
+    with s4_db(s4db) as _c:
+        _s4stats = {r[0]: tuple(r[1:]) for r in _c.execute(
+            "SELECT dataset, boards, shsz_codes, raw_rows, complete FROM top10_period_stat "
+            "WHERE end_date=?", (S4_END,))}
+    check("十大股东S4·两口径 stat 各一行互不覆盖",
+          (_s4stats.get("floatholders"), _s4stats.get("holders")),
+          ((6, 5, 12, 1), (1, 1, 1, 1)))
+    check("十大股东S4·两口径榜单互不可见",
+          (s4store.board("floatholders", "600100.SH", S4_END),
+           s4store.board("holders", "600100.SH", S4_END) is not None), (None, True))
+
+    # ---- B. 页面 Top10Page：三按钮显隐 / 空闲文案 / 回填 / 取消 / 警示 / 期次回传 ----
+    t10s4 = top10_page_mod.Top10Page(store=s4store)
+    t10s4._last_activate = 0.0
+    check("S4页·单股视角三按钮隐藏",
+          (t10s4.btn_backfill_cur.isHidden(), t10s4.btn_backfill_prev.isHidden(),
+           t10s4.btn_periods.isHidden()), (True, True, True))
+    t10s4.btn_view_cross.click()
+    app.processEvents()
+    check("S4页·跨股显示回填本期与报告期管理",
+          (t10s4._view, t10s4.btn_backfill_cur.isHidden(), t10s4.btn_periods.isHidden()),
+          ("cross", False, False))
+    check("S4页·跨股默认期次对，有对比期 → 回填对比期可见",
+          (t10s4._cur_end, t10s4._prev_end, t10s4.btn_backfill_prev.isHidden()),
+          ("2026-09-30", "2026-06-30", False))
+    t10s4.cb_prev.setCurrentIndex(t10s4.cb_prev.findData(""))
+    app.processEvents()
+    check("S4页·不设对比期时回填对比期隐藏",
+          (t10s4._prev_end, t10s4.btn_backfill_prev.isHidden()), ("", True))
+    t10s4.cb_prev.setCurrentIndex(t10s4.cb_prev.findData("2026-06-30"))
+    app.processEvents()
+    check("S4页·重设对比期后按钮再现且可用",
+          (t10s4._prev_end, t10s4.btn_backfill_prev.isHidden(),
+           t10s4.btn_backfill_prev.isEnabled()), ("2026-06-30", False, True))
+    check("S4页·空闲文案随覆盖（大池 → 两期都算样本 → 回填…）",
+          (t10s4._universe > 5000, t10s4.btn_backfill_cur.text(),
+           t10s4.btn_backfill_prev.text()),
+          (True, "回填本期", "回填对比期"))
+    t10s4._universe = 5            # 本期 boards=6/沪深 5 → 全市场；对比期沪深 2 → 样本
+    t10s4._reload_from_local(cur="2026-09-30", prev="2026-06-30")
+    app.processEvents()
+    check("S4页·全市场期的空闲文案变刷新本期（对比期仍回填）",
+          (t10s4.btn_backfill_cur.text(), t10s4.btn_backfill_prev.text()),
+          ("刷新本期", "回填对比期"))
+
+    # ---- B2. 跨股回填本期（fake 单页 3 只，< PAGE_LIMIT 即收尾）----
+    t10s4._universe = 0
+    t10s4._reload_from_local()
+    app.processEvents()
+    t10s4.cb_cur.setCurrentIndex(t10s4.cb_cur.findData("2026-06-30"))
+    app.processEvents()
+    check("S4页·切本期到 2026-06-30，原对比期让位改由 2026-09-30 当对比期",
+          (t10s4._cur_end, t10s4._prev_end), ("2026-06-30", "2026-09-30"))
+    s4pg_calls = []
+    s4p_items = [
+        s4_row("600007.SH", "庚", 60.0, ann="20260830", end="20260630"),
+        s4_row("600008.SH", "辛", 50.0, ann="20260830", end="20260630"),
+        s4_row("600009.SH", "壬", 40.0, ann="20260830", end="20260630"),
+    ]
+
+    def s4_page_poster(api, params):
+        s4pg_calls.append((api, dict(params)))
+        return t10_payload(s4p_items)
+
+    t10s4._poster = s4_page_poster
+    check("S4页·回填本期按钮可用", t10s4.btn_backfill_cur.isEnabled(), True)
+    t10s4.btn_backfill_cur.click()
+    check("S4页·回填启动：忙碌 + 按钮变取消 + 另一枚与期次/口径/视角/读取/期次管理全禁用",
+          (t10s4._busy, t10s4._backfill, t10s4.btn_backfill_cur.text(),
+           t10s4.btn_backfill_prev.isEnabled(), t10s4.cb_cur.isEnabled(),
+           t10s4.cb_prev.isEnabled(), t10s4.cb_dataset.isEnabled(),
+           t10s4.btn_view_stock.isEnabled(), t10s4.btn_view_cross.isEnabled(),
+           t10s4.btn_read.isEnabled(), t10s4.btn_periods.isEnabled()),
+          (True, ("cur", "floatholders", "2026-06-30"), "取消",
+           False, False, False, False, False, False, False, False))
+    check("S4页·回填已结束（_busy 回落）", s4_wait_done(t10s4), False)
+    check("S4页·回填后状态复位（_backfill/_worker/取消标记）",
+          (t10s4._busy, t10s4._backfill, t10s4._backfill_worker,
+           t10s4._backfill_cancel_requested), (False, None, None, False))
+    check("S4页·回填请求参数（period=20260630，无 limit）",
+          s4pg_calls, [("top10_floatholders", {"period": "20260630"})])
+    _s4phint = t10s4.lb_hint.text()
+    check("S4页·回填完成提示（期/页/行/沪深/耗时/新增/变更）",
+          (_s4phint.startswith("2026-06-30 回填完成 · 1 页 · 3 行 · 沪深 5 只 · "),
+           _s4phint.endswith(" s · 新增 3 行 · 变更 3 期")), (True, True))
+    check("S4页·回填后该期覆盖更新（boards 5 / 沪深 5 / complete）",
+          (t10s4._period_map["2026-06-30"].boards, t10s4._period_map["2026-06-30"].shsz_stocks,
+           t10s4._period_map["2026-06-30"].complete, t10s4._agg.stocks_cur),
+          (5, 5, True, 5))
+    check("S4页·回填后保持原期次选择",
+          (t10s4._cur_end, t10s4._prev_end), ("2026-06-30", "2026-09-30"))
+    check("S4页·回填后控件恢复",
+          (t10s4.btn_backfill_cur.isEnabled(), t10s4.btn_backfill_cur.text(),
+           t10s4.btn_backfill_prev.isEnabled(), t10s4.cb_cur.isEnabled(),
+           t10s4.btn_read.isEnabled(), t10s4.btn_periods.isEnabled(),
+           t10s4.btn_view_stock.isEnabled(), t10s4.cb_dataset.isEnabled()),
+          (True, "回填本期", True, True, True, True, True, True))
+
+    # ---- B3. 页面取消：满页慢 fake（=PAGE_LIMIT 行）→ 运行中再点同一枚=取消 ----
+    def s4_slow_poster(api, params):
+        """满页（PAGE_LIMIT 行）慢 fake：让取消落在「第 1 页返回后、第 2 页请求前」。"""
+        time.sleep(0.1)
+        _end = params.get("period", "")
+        return t10_payload([
+            s4_row("600200.SH", f"慢{i}", 1000.0 + i, ann="20261105", end=_end)
+            for i in range(top10_mod.PAGE_LIMIT)
+        ])
+
+    t10s4._poster = s4_slow_poster
+    _s4b_before = s4store.coverage("floatholders", "2026-06-30")
+    t10s4.btn_backfill_cur.click()
+    check("S4页·回填运行中同一枚按钮变取消且可点",
+          (t10s4._backfill, t10s4.btn_backfill_cur.text(),
+           t10s4.btn_backfill_cur.isEnabled()),
+          (("cur", "floatholders", "2026-06-30"), "取消", True))
+    t10s4.btn_backfill_cur.click()
+    check("S4页·运行中再点=请求取消（标记 / 取消中… / 禁用 / 提示）",
+          (t10s4._backfill_cancel_requested, t10s4.btn_backfill_cur.text(),
+           t10s4.btn_backfill_cur.isEnabled(), t10s4.lb_hint.text()),
+          (True, "取消中…", False, "正在取消…（当前页返回后停止，本期不写入）"))
+    check("S4页·取消已结束（_busy 回落）", s4_wait_done(t10s4), False)
+    check("S4页·取消提示为「已取消 · 期 未写入」",
+          t10s4.lb_hint.text(), "已取消 · 2026-06-30 未写入")
+    check("S4页·取消后状态复位",
+          (t10s4._backfill, t10s4._backfill_worker, t10s4._backfill_cancel_requested,
+           t10s4._busy), (None, None, False, False))
+    check("S4页·取消不写库（该期 coverage 一字不变）",
+          (s4store.coverage("floatholders", "2026-06-30") == _s4b_before,
+           t10s4._period_map["2026-06-30"].boards), (True, 5))
+    check("S4页·取消后控件恢复",
+          (t10s4.btn_backfill_cur.isEnabled(), t10s4.btn_backfill_cur.text(),
+           t10s4.btn_read.isEnabled(), t10s4.btn_periods.isEnabled()),
+          (True, "回填本期", True, True))
+
+    # ---- B4. 全市场 / 混合态警示（真实库路径 + PeriodCoverage 三分支）----
+    t10s4._universe = 5
+    t10s4._reload_from_local(cur="2026-06-30", prev="")
+    app.processEvents()
+    check("S4页·仅本期全市场且无对比期 → 无警示",
+          (t10s4._cross_warn_text()[0], t10s4.lb_warn.text(), t10s4.lb_warn.isHidden()),
+          ("", "", True))
+    check("S4页·样本文案·全市场", t10s4._sample_text(), "全市场 · 沪深 5 只")
+    t10s4._universe = 10
+    t10s4._reload_from_local(cur="2026-06-30", prev="")
+    app.processEvents()
+    check("S4页·覆盖不足 80% → 样本警示（lb_warn 可见）",
+          (t10s4._cross_warn_text()[0], t10s4.lb_warn.text(), t10s4.lb_warn.isHidden()),
+          ("样本视图 · 基于本地 5 只（沪深全市场 10 只，未回填）",
+           "样本视图 · 基于本地 5 只（沪深全市场 10 只，未回填）", False))
+    check("S4页·样本文案·样本", t10s4._sample_text(),
+          "样本 5 只（沪深全市场 10 只，未回填）")
+    t10s4._period_map = {
+        "2026-09-30": top10_mod.PeriodCoverage(
+            "floatholders", "2026-09-30", boards=5, shsz_stocks=5, complete=True),
+        "2026-06-30": top10_mod.PeriodCoverage(
+            "floatholders", "2026-06-30", boards=5, shsz_stocks=5, complete=True),
+        "2026-03-31": top10_mod.PeriodCoverage(
+            "floatholders", "2026-03-31", boards=2, shsz_stocks=2, complete=True),
+    }
+    t10s4._universe = 5
+    t10s4._cur_end, t10s4._prev_end = "2026-06-30", ""
+    check("S4页·警示·本期全市场 + 无对比期 → 空", t10s4._cross_warn_text()[0], "")
+    t10s4._prev_end = "2026-09-30"
+    check("S4页·警示·本期与对比期都全市场 → 空", t10s4._cross_warn_text()[0], "")
+    t10s4._prev_end = "2026-03-31"
+    check("S4页·警示·对比期为样本",
+          t10s4._cross_warn_text()[0], "对比期 2026-03-31 为样本视图 · 基于本地 2 只（未回填）")
+    t10s4._cur_end, t10s4._prev_end = "2026-03-31", "2026-09-30"
+    check("S4页·警示·本期为样本",
+          t10s4._cross_warn_text()[0], "本期 2026-03-31 为样本视图 · 基于本地 2 只（未回填）")
+    t10s4._period_map["2025-12-31"] = top10_mod.PeriodCoverage(
+        "floatholders", "2025-12-31", boards=2, shsz_stocks=2, complete=True)
+    t10s4._cur_end, t10s4._prev_end = "2026-03-31", "2025-12-31"
+    check("S4页·警示·两期都是样本",
+          t10s4._cross_warn_text()[0],
+          "样本视图 · 本期 2 只 / 对比期 2 只（沪深全市场 5 只，未回填）")
+
+    # ---- B5. _on_periods_changed：库里多了一期 → 页面重读且保留选择 ----
+    s4_p031 = [
+        s4_row("600007.SH", "庚", 61.0, ann="20260430", end="20260331"),
+        s4_row("600008.SH", "辛", 51.0, ann="20260430", end="20260331"),
+        s4_row("600009.SH", "壬", 41.0, ann="20260430", end="20260331"),
+    ]
+    s4store.ingest_period(
+        "floatholders", "2026-03-31", poster=s4_poster_of(s4_p031), page_limit=10,
+        sleep_fn=s4_sleep)
+    _s4plen_before = len(t10s4._periods)
+    t10s4._cur_end, t10s4._prev_end = "2026-06-30", "2026-09-30"
+    t10s4._universe = 0
+    t10s4._on_periods_changed()
+    app.processEvents()
+    check("S4页·_on_periods_changed 重读期次（2 → 3 期）且保留选择",
+          (_s4plen_before, [p.end_date for p in t10s4._periods],
+           t10s4._cur_end, t10s4._prev_end, t10s4._universe > 5000),
+          (2, ["2026-09-30", "2026-06-30", "2026-03-31"], "2026-06-30", "2026-09-30", True))
+    check("S4页·_on_periods_changed 后回填按钮重同步（样本 → 回填本期）",
+          (t10s4.btn_backfill_cur.isEnabled(), t10s4.btn_backfill_cur.text(),
+           t10s4.btn_backfill_prev.text()), (True, "回填本期", "回填对比期"))
+    t10s4.deleteLater()
+    app.processEvents()
+
+    # ---- C. 对话框 Top10PeriodDialog：期次表 / 纯函数 / 回填 / 取消 / 失败 / 关闭 ----
+    # C1 纯函数：period_state（顺序敏感）+ period_cell 各列文案
+    _s4c_none = top10_mod.PeriodCoverage("floatholders", "2026-09-30")
+    _s4c_smp = top10_mod.PeriodCoverage(
+        "floatholders", "2026-03-31", boards=2, shsz_stocks=2, raw_rows=2,
+        max_ann_date="2026-04-30", complete=True, fetched_at="2026-12-18 10:00:00",
+        pages=1)
+    _s4c_full = top10_mod.PeriodCoverage(
+        "floatholders", "2026-06-30", boards=5, shsz_stocks=5, bj_stocks=1, raw_rows=12,
+        multi_ann_codes=1, dup_name_codes=2, max_ann_date="2026-08-30", complete=True,
+        fetched_at="2026-12-18 10:05:00", pages=3)
+    check("S4对话框·period_state 四态（未回填/样本/全市场/回填中）",
+          (s4dlg_mod.period_state(_s4c_none, 5), s4dlg_mod.period_state(_s4c_smp, 5),
+           s4dlg_mod.period_state(_s4c_full, 5), s4dlg_mod.period_state(_s4c_full, 10),
+           s4dlg_mod.period_state(_s4c_full, 5, "2026-06-30"),
+           s4dlg_mod.period_state(_s4c_none, 5, "2026-09-30")),
+          ("未回填", "样本", "全市场", "样本", "回填中", "回填中"))
+    check("S4对话框·period_cell 未回填行（数值列占位 —）",
+          [s4dlg_mod.period_cell(_s4c_none, k, 5) for k in s4dlg_mod.PERIOD_KEYS],
+          ["2026-09-30", "三季报", "2026-10-31", "未回填", "—", "—", "—", "—", "—"])
+    check("S4对话框·period_cell 已回填行",
+          [s4dlg_mod.period_cell(_s4c_full, k, 5) for k in s4dlg_mod.PERIOD_KEYS],
+          ["2026-06-30", "半年报", "2026-08-31", "全市场", "5 只", "12", "1",
+           "2026-08-30", "2026-12-18 10:05:00"])
+    check("S4对话框·period_cell 回填中覆盖状态列",
+          s4dlg_mod.period_cell(_s4c_full, "state", 5, "2026-06-30"), "回填中")
+    check("S4对话框·period_tooltip 五要素",
+          all(_t in s4dlg_mod.period_tooltip(_s4c_full, 5) for _t in (
+              "覆盖 5 只（北交所 1 只）", "原始 12 行", "多公告 1 只",
+              "同名重复 2 只", "页数 3", "最晚公告 2026-08-30",
+              "最近回填 2026-12-18 10:05:00", "状态 全市场")), True)
+
+    # C2 独立临时库：2026-06-30 全市场（5 只）· 2026-03-31 样本（2 只）· 其余 6 期未回填
+    s4ddb = _tmp("selfcheck_top10_s4_dlg.db")
+    for _ext in ("", "-wal", "-shm"):
+        if os.path.exists(s4ddb + _ext):
+            os.remove(s4ddb + _ext)
+    s4dstore = top10_mod.Top10Store(s4ddb, now_fn=lambda: "2026-12-18 11:00:00")
+    s4dstore.ensure_schema()
+    s4d_full = [s4_row(f"6001{i:02d}.SH", f"满{i}", 1000.0 - i, ann="20260830", end="20260630")
+                for i in range(5)]
+    s4d_mid = [s4_row(f"6001{i:02d}.SH", f"中{i}", 900.0 - i, ann="20260430", end="20260331")
+               for i in range(2)]
+    s4dstore.ingest_period(
+        "floatholders", "2026-06-30", poster=s4_poster_of(s4d_full), page_limit=10,
+        sleep_fn=s4_sleep)
+    s4dstore.ingest_period(
+        "floatholders", "2026-03-31", poster=s4_poster_of(s4d_mid), page_limit=10,
+        sleep_fn=s4_sleep)
+
+    s4dlg = s4dlg_mod.Top10PeriodDialog(s4dstore, "floatholders", poster=None, universe=3)
+    app.processEvents()
+    check("S4对话框·标题含口径", s4dlg.windowTitle(), "报告期管理 · 十大流通股东")
+    check("S4对话框·8 行 × 9 列",
+          (s4dlg.model.rowCount(), s4dlg.model.columnCount()), (8, 9))
+    check("S4对话框·表头 9 列文案与顺序",
+          [s4dlg.model.headerData(i, Qt.Horizontal) for i in range(9)],
+          ["报告期", "类型", "法定截止", "回填状态", "沪深覆盖", "原始行数", "多公告",
+           "最晚公告", "最近回填"])
+    check("S4对话框·列键顺序", s4dlg_mod.PERIOD_KEYS,
+          ["end_date", "kind", "deadline", "state", "coverage", "raw_rows", "multi",
+           "max_ann", "fetched_at"])
+    check("S4对话框·列宽合计 814",
+          [s4dlg_mod.PERIOD_COLUMNS[i][2] for i in range(9)],
+          [92, 78, 88, 112, 92, 88, 68, 88, 108])
+    check("S4对话框·默认选中最近一个有榜期（第 0 行未回填 → 落第 1 行）",
+          (s4dlg._selected().end_date, s4dlg.table.currentIndex().row()), ("2026-06-30", 1))
+    check("S4对话框·概要计数（全市场 1 / 样本 1 / 未回填 6）", s4dlg.lb_info.text(),
+          "共 8 个季末报告期 · 已全市场 1 期 · 样本 1 期 · 未回填 6 期")
+    check("S4对话框·未回填整行显示占位 —",
+          [s4dlg.model.data(s4dlg.model.index(0, c), Qt.DisplayRole) for c in range(9)],
+          ["2026-09-30", "三季报", "2026-10-31", "未回填", "—", "—", "—", "—", "—"])
+    check("S4对话框·全市场行单元格",
+          [s4dlg.model.data(s4dlg.model.index(1, c), Qt.DisplayRole) for c in range(9)],
+          ["2026-06-30", "半年报", "2026-08-31", "全市场", "5 只", "5", "0",
+           "2026-08-30", "2026-12-18 11:00:00"])
+    check("S4对话框·样本行状态列",
+          [s4dlg.model.data(s4dlg.model.index(2, c), Qt.DisplayRole) for c in (0, 3, 4)],
+          ["2026-03-31", "样本", "2 只"])
+    check("S4对话框·按钮初始文案（选中全市场期 → 刷新所选）",
+          (s4dlg.btn_fetch.text(), s4dlg.btn_refresh.text(), s4dlg.btn_close.text()),
+          ("刷新所选", "刷新列表", "关闭"))
+    s4dlg._select_row(2)
+    app.processEvents()
+    check("S4对话框·选中样本期 → 主按钮文案回填所选",
+          (s4dlg._selected().end_date, s4dlg.btn_fetch.text()), ("2026-03-31", "回填所选"))
+
+    # C3 回填所选（未回填期 2026-09-30，fake 3 只 → universe=3 时算全市场）
+    s4d_sig = {"n": 0}
+    s4dlg.periods_changed.connect(lambda: s4d_sig.__setitem__("n", s4d_sig["n"] + 1))
+    s4d_new = [s4_row(f"6002{i:02d}.SH", f"新{i}", 500.0 + i, ann="20261030", end="20260930")
+               for i in range(3)]
+    s4dlg._poster = s4_poster_of(s4d_new)
+    s4dlg._select_row(0)
+    app.processEvents()
+    check("S4对话框·选中未回填期 2026-09-30",
+          (s4dlg._selected().end_date, s4dlg.btn_fetch.text()), ("2026-09-30", "回填所选"))
+    s4dlg._on_fetch()
+    check("S4对话框·回填中：按钮变取消 + 刷新/关闭/表格禁用",
+          (s4dlg._busy, s4dlg.btn_fetch.text(), s4dlg.btn_fetch.isEnabled(),
+           s4dlg.btn_refresh.isEnabled(), s4dlg.btn_close.isEnabled(),
+           s4dlg.table.isEnabled()), (True, "取消", True, False, False, False))
+    check("S4对话框·回填中该行状态列=回填中",
+          s4dlg.model.data(s4dlg.model.index(0, 3), Qt.DisplayRole), "回填中")
+    check("S4对话框·回填已结束（_busy 回落）", s4_wait_done(s4dlg), False)
+    check("S4对话框·完成后 worker 引用清空", (s4dlg._busy, s4dlg._worker), (False, None))
+    check("S4对话框·periods_changed 发 1 次", s4d_sig["n"], 1)
+    check("S4对话框·回填后保持选中该期", s4dlg._selected().end_date, "2026-09-30")
+    check("S4对话框·该行状态列变全市场",
+          s4dlg.model.data(s4dlg.model.index(0, 3), Qt.DisplayRole), "全市场")
+    check("S4对话框·完成后主按钮变刷新所选", s4dlg.btn_fetch.text(), "刷新所选")
+    check("S4对话框·完成后 hint 为「期 回填完成 · N 页 · M 行 · X s」",
+          (s4dlg.lb_hint.text().startswith("2026-09-30 回填完成 · 1 页 · 3 行 · "),
+           s4dlg.lb_hint.text().endswith(" s")), (True, True))
+    check("S4对话框·概要计数更新（全市场 2 / 样本 1 / 未回填 5）", s4dlg.lb_info.text(),
+          "共 8 个季末报告期 · 已全市场 2 期 · 样本 1 期 · 未回填 5 期")
+    with s4_db(s4ddb) as _c:
+        _s4dtabs = {r[0] for r in _c.execute(
+            "SELECT name FROM sqlite_master WHERE type='table'")}
+    check("S4对话框·临时库含 6 张 top10_* 表",
+          {"raw_top10_holder", "top10_board", "cur_top10_holder", "top10_period_stat",
+           "top10_ingest_run", "top10_manual_merge"} <= _s4dtabs, True)
+    check("S4对话框·库内不存在任何 holder_* 表（不触碰股东户数）",
+          sorted(t for t in _s4dtabs if t.startswith("holder_")), [])
+
+    # C4 运行中再点 = 取消（满页慢 fake → 取消落在页间）
+    s4dlg._poster = s4_slow_poster
+    s4dlg._select_row(3)
+    app.processEvents()
+    check("S4对话框·选中未回填期 2025-12-31",
+          (s4dlg._selected().end_date, s4dlg.btn_fetch.text()), ("2025-12-31", "回填所选"))
+    s4dlg._on_fetch()
+    check("S4对话框·回填中主按钮为取消",
+          (s4dlg._busy, s4dlg.btn_fetch.text(), s4dlg.btn_fetch.isEnabled()),
+          (True, "取消", True))
+    s4dlg._on_fetch()
+    check("S4对话框·运行中再点=取消（取消中… / 禁用 / 提示）",
+          (s4dlg._cancel_requested, s4dlg.btn_fetch.text(), s4dlg.btn_fetch.isEnabled(),
+           s4dlg.lb_hint.text()),
+          (True, "取消中…", False, "正在取消…（当前页返回后停止，本期不写入）"))
+    check("S4对话框·取消已结束（_busy 回落）", s4_wait_done(s4dlg), False)
+    check("S4对话框·取消提示为「已取消 · 期 未写入」",
+          (s4dlg._busy, s4dlg.lb_hint.text()), (False, "已取消 · 2025-12-31 未写入"))
+    check("S4对话框·取消后该期仍未回填（boards 仍 0 / 状态列未回填）",
+          (s4dlg.model.data(s4dlg.model.index(3, 3), Qt.DisplayRole),
+           s4dlg._selected().end_date, s4dstore.coverage("floatholders", "2025-12-31")),
+          ("未回填", "2025-12-31", None))
+    check("S4对话框·取消不发 periods_changed", s4d_sig["n"], 1)
+    check("S4对话框·取消后控件恢复",
+          (s4dlg.btn_fetch.isEnabled(), s4dlg.btn_fetch.text(),
+           s4dlg.btn_refresh.isEnabled(), s4dlg.btn_close.isEnabled(),
+           s4dlg.table.isEnabled()), (True, "回填所选", True, True, True))
+
+    # C5 失败（poster 抛 RuntimeError）→ 提示「回填失败 · …」、该期不写入
+    def s4_boom_poster(api, params):
+        raise RuntimeError("boom")
+
+    s4dlg._poster = s4_boom_poster
+    s4dlg._select_row(4)
+    app.processEvents()
+    s4dlg._on_fetch()
+    check("S4对话框·失败已结束（_busy 回落）", s4_wait_done(s4dlg), False)
+    _s4fail_hint = s4dlg.lb_hint.text()
+    check("S4对话框·失败提示（「回填失败 · 」+ 数据层原话）",
+          (s4dlg._busy, _s4fail_hint.startswith("回填失败 · "),
+           "十大股东失败：boom" in _s4fail_hint, "2025-09-30" in _s4fail_hint),
+          (False, True, True, True))
+    check("S4对话框·失败后该期仍未回填且按钮恢复",
+          (s4dlg.model.data(s4dlg.model.index(4, 3), Qt.DisplayRole),
+           s4dlg.btn_fetch.isEnabled(), s4dlg.btn_close.isEnabled(),
+           s4dstore.coverage("floatholders", "2025-09-30")), ("未回填", True, True, None))
+    check("S4对话框·失败不发 periods_changed", s4d_sig["n"], 1)
+    s4dlg._on_refresh()
+    app.processEvents()
+    check("S4对话框·刷新列表零请求并保留选择",
+          (s4dlg.lb_hint.text(), s4dlg._selected().end_date), ("列表已刷新（零请求）", "2025-09-30"))
+
+    # C6 关闭 + 解耦（不 import 股东户数模块 / 复用页面 worker）
+    s4dlg._on_close()
+    check("S4对话框·关闭 → Accepted（result=1）", s4dlg.result(), 1)
+    s4dlg.deleteLater()
+    app.processEvents()
+    import ast  # noqa: E402
+    import inspect  # noqa: E402
+
+    _s4tree = ast.parse(inspect.getsource(s4dlg_mod))
+    _s4imports = sorted(
+        {(n.module or "") for n in ast.walk(_s4tree) if isinstance(n, ast.ImportFrom)}
+        | {a.name for n in ast.walk(_s4tree) if isinstance(n, ast.Import) for a in n.names}
+    )
+    check("S4对话框·import 清单里没有股东户数三模块",
+          [m for m in _s4imports if "holder" in m and "top10" not in m], [])
+    check("S4对话框·复用页面回填 worker（不另造一份）",
+          s4dlg_mod.Top10PeriodBackfillWorker is top10_page_mod.Top10PeriodBackfillWorker,
+          True)
+
+    # ---- D. 回填过程日志：开始/每页(has_more,count)/规范化/取数完成/完成、取消、失败 ----
+    _s4log_lines: list[str] = []
+
+    class _S4LogCap(logging.Handler):
+        def emit(self, record):
+            _s4log_lines.append(record.getMessage())
+
+    _s4cap = _S4LogCap(level=logging.INFO)
+    top10_mod.log.addHandler(_s4cap)
+    try:
+        s4ldb = _tmp("selfcheck_top10_s4_log.db")
+        for _ext in ("", "-wal", "-shm"):
+            if os.path.exists(s4ldb + _ext):
+                os.remove(s4ldb + _ext)
+        s4lstore = top10_mod.Top10Store(s4ldb, now_fn=lambda: "2026-12-18 12:00:00")
+        s4l_rows = [
+            s4_row("600301.SH", "声甲", 900.0),
+            s4_row("600301.SH", "声乙", 800.0),
+            s4_row("600302.SH", "声丙", 700.0),
+        ]
+        s4lstore.ingest_period(
+            "floatholders", "2026-09-30", poster=s4_poster_of(s4l_rows),
+            page_limit=5, sleep_fn=s4_sleep,
+        )
+        _s4log_ok = list(_s4log_lines)
+        _s4log_lines.clear()
+
+        def s4l_cancel():
+            return True
+
+        try:
+            s4lstore.ingest_period(
+                "floatholders", "2026-06-30", poster=s4_poster_of(s4l_rows),
+                page_limit=5, sleep_fn=s4_sleep, should_cancel=s4l_cancel,
+            )
+        except top10_mod.Top10Cancelled:
+            pass
+        _s4log_cancel = list(_s4log_lines)
+        _s4log_lines.clear()
+
+        def s4l_boom(api, params):
+            raise RuntimeError("log-boom")
+
+        try:
+            s4lstore.ingest_period(
+                "floatholders", "2026-03-31", poster=s4l_boom,
+                page_limit=5, sleep_fn=s4_sleep,
+            )
+        except top10_mod.Top10Error:
+            pass
+        _s4log_fail = list(_s4log_lines)
+    finally:
+        top10_mod.log.removeHandler(_s4cap)
+    check("S4日志·成功回填含 开始/取数页/规范化/取数完成/完成（附耗时）",
+          (any(l.startswith("十大股东回填开始 · 十大流通股东 · floatholders · 期次=2026-09-30")
+               and "运行#" in l for l in _s4log_ok),
+           any(l.startswith("十大股东回填取数 · 期次=2026-09-30 · 第 1 页 · offset=0 · 返回 3 行")
+               and "has_more=" in l and "count=" in l for l in _s4log_ok),
+           any(l.startswith("十大股东回填规范化 · 2026-09-30 · 接口 3 行 → 去重 3 行 → 2 份公告"
+                            " → 规范 3 行 / 2 只股票") for l in _s4log_ok),
+           any(l.startswith("十大股东回填取数完成 · 2026-09-30 · 十大流通股东 · 共 1 页")
+               for l in _s4log_ok),
+           any(l.startswith("十大股东回填完成 · 2026-09-30 · 十大流通股东 · 回填完成 · 1 页")
+               and "取数 " in l and "规范化 " in l and "写库 " in l for l in _s4log_ok)),
+          (True, True, True, True, True))
+    check("S4日志·取消记录（取数取消 + 回填已取消）",
+          (any(l.startswith("十大股东回填取数取消 · 2026-06-30 · 第 1 页前") for l in _s4log_cancel),
+           any(l.startswith("十大股东回填已取消 · 2026-06-30 · 运行#") and "未写入本期" in l
+               for l in _s4log_cancel)),
+          (True, True))
+    check("S4日志·失败记录（取数失败 + 回填失败）",
+          (any(l.startswith("十大股东回填取数失败 · 2026-03-31 · 已取 0 页 / 0 行：log-boom")
+               for l in _s4log_fail),
+           any(l.startswith("十大股东回填失败 · 2026-03-31 · 运行#") and "Top10Error" in l
+               for l in _s4log_fail)),
+          (True, True))
+
+    # ==== 11.7) 十大股东 多股并排对比（docs/35 方案 B）：第三视角 + 动态列 + 并集行 + 筛选/排序/导出/明细 + 清单上限 ====
+    # 只读本地（0 请求）：复用 11.5 的 t10store（floatholders 4 期 × 600519/600000/600817/000002；
+    # holders 口径只有 600519 有 4 期）。不改 core / 明细弹窗 / 基类 / 主窗口副标题。
+    t10m = top10_page_mod.Top10Page(store=t10store)
+    app.processEvents()
+    check("多股·初始仍是单股视角（栈 0）", (t10m._view, t10m.stack_filters.currentIndex()), ("stock", 0))
+    check("多股·视角按钮（多股 / 50 / chip / 未选中 / 入组 / 提示三件事）",
+          (t10m.btn_view_multi.text(), t10m.btn_view_multi.width(), t10m.btn_view_multi.objectName(),
+           t10m.btn_view_multi.isChecked(), t10m.btn_view_multi.isCheckable(),
+           t10m.btn_view_multi in t10m.view_group.buttons(),
+           "2–6 只" in t10m.btn_view_multi.toolTip(),
+           "行=股东" in t10m.btn_view_multi.toolTip(),
+           "双击" in t10m.btn_view_multi.toolTip()),
+          ("多股", 50, "chip", False, True, True, True, True, True))
+
+    t10m.btn_view_multi.click()
+    app.processEvents()
+    check("多股·切到第三视角（栈 2）",
+          (t10m._view, t10m.stack_filters.currentIndex(), t10m.btn_view_multi.isChecked()),
+          ("multi", 2, True))
+    check("多股·单股/跨股专属控件全隐藏、读取本地可见可用",
+          (t10m.cb_stock.isHidden(), t10m.cb_scope.isHidden(), t10m.btn_fetch.isHidden(),
+           t10m.btn_backfill_cur.isHidden(), t10m.btn_backfill_prev.isHidden(),
+           t10m.btn_periods.isHidden(), t10m.btn_read.isHidden(), t10m.btn_read.isEnabled()),
+          (True, True, True, True, True, True, False, True))
+    check("多股·空清单退化 3 列（量词仍「名」）",
+          (t10m.model.columnCount(), t10m.COL_KEYS, t10m.status_payload()["unit"]),
+          (3, ["holder_name", "holder_type", "stock_count"], "名"))
+    check("多股·空清单文案（提示 / 计数 / 清单 / 统计）",
+          (t10m.lb_hint.text(), t10m.lb_multi_count.text(), t10m.lb_multi_list.text(),
+           t10m.lb_stat.text()),
+          ("请添加股票：手输代码（如 600519）或从【单股】视角点【加入多股】 · 最多 8 只",
+           "0 / 8 只", "未添加", "本地暂无数据 · 等待拉取或读库"))
+
+    # ---- 1 只票：列 4 / 并集 10 行 / 单元格「比例% + 符号」/ tooltip 两期数 ----
+    check("多股·加入 600519", (t10m._add_multi_code("600519"), t10m._multi_codes),
+          (True, ["600519"]))
+    app.processEvents()
+    _m1 = {r.holder_name: r for r in t10m._rows_all}
+    check("多股·1 只票 4 列 + 并集 10 行（默认不含退出行）",
+          (t10m.model.columnCount(), t10m.COL_KEYS, len(t10m._rows_all),
+           sorted({r.stock_count for r in t10m._rows_all}), t10m._cur_end, t10m._prev_end),
+          (4, ["holder_name", "holder_type", "s_600519", "stock_count"], 10, [1],
+           "2026-09-30", "2026-06-30"))
+    check("多股·1 只票提示含「只有 1 只」+ 计数 / 清单标签",
+          ("只有 1 只" in t10m.lb_hint.text(), t10m.lb_multi_count.text(), t10m.lb_multi_list.text()),
+          (True, "1 / 8 只", "600519 贵州茅台"))
+    t10m._recompute()
+    check("多股·单只票统计提示（前缀 + 并集名数）", t10m.lb_hint.text(),
+          "只有 1 只 · 再加 1 只可并排对比 · 单股详情请切【单股】 · "
+          "1 只票 · 2026-09-30 vs 2026-06-30 · 并集 10 名")
+    _m1 = {r.holder_name: r for r in t10m._rows_all}
+    _mi = t10m.model.index(t10m._rows_view.index(_m1["股东1"]), 2)   # 列 2 = s_600519
+    check("多股·单元格显示（增持 ▲ / 新进 ＋）+ tooltip 两期数",
+          (top10_page_mod.display_text(_m1["股东1"], "s_600519"),
+           top10_page_mod.display_text(_m1["新进股东"], "s_600519"),
+           _m1["股东1"].cell_tip("600519"),
+           _m1["新进股东"].cell_tip("600519")),
+          ("1.00 ▲", "1.00 ＋",
+           "本期 12,000,000 股（第 1 名）· 上期 9,999,000 股 · 增持 +2,001,000",
+           "新进前十 · 本期 4,000,000 股（第 8 名）"))
+    check("多股·模型三角色（显示 / 居右 / tooltip 走 cell_tip）",
+          (t10m.model.data(_mi, Qt.DisplayRole), t10m.model.data(_mi, Qt.TextAlignmentRole),
+           t10m.model.data(_mi, Qt.ToolTipRole)),
+          ("1.00 ▲", int(Qt.AlignRight | Qt.AlignVCenter),
+           "本期 12,000,000 股（第 1 名）· 上期 9,999,000 股 · 增持 +2,001,000"))
+
+    # ---- 2 只票：列 5 / 并集 12 名 / 缺票格 — ----
+    t10m._add_multi_code("600000")
+    app.processEvents()
+    _m2 = {r.holder_name: r for r in t10m._rows_all}
+    check("多股·加第 2 只：列 5 + 并集 12 名 + 股东1 两只在榜",
+          (t10m.model.columnCount(), t10m.COL_KEYS, len(t10m._rows_all),
+           _m2["股东1"].stock_count, _m2["股东1"].total_amount),
+          (5, ["holder_name", "holder_type", "s_600519", "s_600000", "stock_count"],
+           12, 2, 18000000.0))
+    check("多股·默认排序（只数降序）首行股东1",
+          (t10m._sort_key, t10m._sort_desc, t10m._rows_view[0].holder_name),
+          ("stock_count", True, "股东1"))
+    check("多股·未在该票榜 → — / 未在榜；另一只票新进 ＋",
+          (top10_page_mod.display_text(_m2["地方国企"], "s_600519"),
+           _m2["地方国企"].cell_tip("600519"),
+           top10_page_mod.display_text(_m2["新人"], "s_600000"),
+           _m2["新人"].cell_tip("600000")),
+          ("—", "未在榜", "1.00 ＋", "新进前十 · 本期 500,000 股（第 3 名）"))
+
+    # ---- 3 只票：列 6 / 并集 24 名（同名重复去重）/ 动态列排序 ----
+    t10m._add_multi_code("600817")
+    app.processEvents()
+    _m3 = {r.holder_name: r for r in t10m._rows_all}
+    check("多股·加第 3 只：列 6 + 并集 24 名（同名重复去重 1 行）",
+          (t10m.model.columnCount(), t10m.COL_KEYS, len(t10m._rows_all),
+           len([r for r in t10m._rows_all if r.holder_name == "重复人"])),
+          (6, ["holder_name", "holder_type", "s_600519", "s_600000", "s_600817", "stock_count"],
+           24, 1))
+    check("多股·同名重复取同名合计（重复人 2.00 ● / 不变 0）",
+          (top10_page_mod.display_text(_m3["重复人"], "s_600817"), _m3["重复人"].holder_type,
+           _m3["重复人"].cell_tip("600817")),
+          ("2.00 ●", "自然人", "本期 11,000,000 股（第 12 名）· 上期 11,000,000 股 · 不变 0"))
+    check("多股·动态列排序映射 + 行类契约（MultiStockRow 无 change_state）",
+          (t10m.SORT_ATTR["s_600519"], t10m.SORT_ATTR["s_600817"], t10m.DEFAULT_SORT,
+           isinstance(_m3["股东1"], top10_page_mod.MultiStockRow),
+           hasattr(_m3["股东1"], "change_state")),
+          ("ratio_600519", "ratio_600817", "stock_count", True, False))
+    check("多股·单元格着色（增持红 / 新进红 / 减持绿 / 未在榜灰）",
+          (top10_page_mod.foreground(_m3["股东1"], "s_600519") is top10_page_mod.RED,
+           top10_page_mod.foreground(_m3["新进股东"], "s_600519") is top10_page_mod.RED,
+           top10_page_mod.foreground(_m3["股东2"], "s_600519") is top10_page_mod.GREEN,
+           top10_page_mod.foreground(_m3["地方国企"], "s_600519") is top10_page_mod.MUTED),
+          (True, True, True, True))
+    check("多股·只数列 tooltip 用清单只数（3 只票）而非有格子的票数",
+          (t10m.model.data(t10m.model.index(t10m._rows_view.index(_m3["地方国企"]), 5),
+                           Qt.ToolTipRole),
+           t10m.model.data(t10m.model.index(t10m._rows_view.index(_m3["股东1"]), 5),
+                           Qt.ToolTipRole),
+           _m3["地方国企"].code_count, _m3["股东1"].code_count),
+          ("本期在 3 只票中在榜 1 只 · 合计持股 1,000,000 股",
+           "本期在 3 只票中在榜 2 只 · 合计持股 18,000,000 股", 3, 3))
+    t10m.cb_sort.setCurrentIndex(t10m.cb_sort.findData("s_600000"))
+    app.processEvents()
+    check("多股·按第 2 只票列降序（首行=该票最高 / 缺失置底）",
+          (t10m._sort_key, t10m._sort_desc, t10m._rows_view[0].holder_name,
+           t10m._rows_view[0].ratio_600000, t10m._rows_view[-1].ratio_600000),
+          ("s_600000", True, "股东1", 1.0, None))
+    t10m._on_header_clicked(t10m.COL_KEYS.index("s_600000"))
+    app.processEvents()
+    check("多股·表头再点切升序（缺失恒置底）",
+          (t10m._sort_desc, t10m._rows_view[-1].ratio_600000 is None), (False, True))
+    t10m.cb_order.setCurrentIndex(0)
+    t10m.cb_sort.setCurrentIndex(t10m.cb_sort.findData("stock_count"))
+    app.processEvents()
+
+    # ---- 筛选：关键词 / 类型 / 只数 / 任一票状态 / 重置（纯内存，不重读） ----
+    t10m.ed_kw_multi.setText("股东1")
+    app.processEvents()
+    check("多股·关键词「股东1」命中 2 名（股东1 / 股东10）",
+          (sorted(r.holder_name for r in t10m._rows_filtered), t10m.lb_hint.text()),
+          (["股东1", "股东10"], "3 只票 · 2026-09-30 vs 2026-06-30 · 并集 24 名 · 命中 2 名"))
+    t10m.reset_filters()
+    app.processEvents()
+    check("多股·重置回 24 名且不清清单",
+          (len(t10m._rows_filtered), t10m._multi_codes, t10m.lb_hint.text()),
+          (24, ["600519", "600000", "600817"], "条件已重置 · 共 24 名"))
+    t10m.cb_type_multi.setCurrentIndex(t10m.cb_type_multi.findData("自然人"))
+    app.processEvents()
+    check("多股·类型=自然人 命中 4 名（类型下拉现取）",
+          (sorted(r.holder_name for r in t10m._rows_filtered), t10m._criteria.label()),
+          (["张戈", "新人", "新进股东", "重复人"], "自然人"))
+    t10m.reset_filters()
+    app.processEvents()
+    t10m.cb_count_multi.setCurrentIndex(t10m.cb_count_multi.findData(2))
+    app.processEvents()
+    check("多股·只数 ≥2 命中 1 名（股东1）",
+          ([r.holder_name for r in t10m._rows_filtered], t10m._criteria.label()),
+          (["股东1"], "持股 ≥2 只"))
+    t10m.reset_filters()
+    app.processEvents()
+    t10m.cb_state_multi.setCurrentIndex(t10m.cb_state_multi.findData("新进前十"))
+    app.processEvents()
+    check("多股·任一票新进前十 命中 2 名",
+          (sorted(r.holder_name for r in t10m._rows_filtered), t10m._criteria.label()),
+          (["新人", "新进股东"], "任一票新进前十"))
+    t10m.reset_filters()
+    app.processEvents()
+
+    # ---- 含上期仅在榜：行集合重建（退出行只数 0 / 该票列 －） ----
+    t10m.chk_multi_exit.setChecked(True)
+    app.processEvents()
+    _mx = {r.holder_name: r for r in t10m._rows_all}
+    check("多股·含上期仅在榜 26 名（+股东9 / 退出股东）+ 条件标签",
+          (len(t10m._rows_all), sorted(r.holder_name for r in t10m._rows_all if r.prev_only),
+           t10m._criteria.label()),
+          (26, ["股东9", "退出股东"], "含上期仅在榜"))
+    check("多股·退出行只数 0 / 该票列 －（绿）/ 其它票列 — / tooltip 退出前十",
+          (_mx["股东9"].stock_count, _mx["股东9"].prev_only,
+           top10_page_mod.display_text(_mx["股东9"], "s_600519"),
+           _mx["股东9"].cell_tip("600519"),
+           top10_page_mod.display_text(_mx["股东9"], "s_600000"),
+           _mx["股东9"].cell_tip("600000"),
+           top10_page_mod.foreground(_mx["股东9"], "s_600519") is top10_page_mod.GREEN,
+           t10m.model.data(t10m.model.index(t10m._rows_view.index(_mx["股东9"]), 5),
+                           Qt.ToolTipRole)),
+          (0, True, "－", "退出前十 · 上期 9,991,000 股", "—", "未在榜", True,
+           "本期在 3 只票中在榜 0 只 · 本期各票均无持股数（合计 —）"))
+    t10m.chk_multi_exit.setChecked(False)
+    app.processEvents()
+    check("多股·取消含退回收 24 名", (len(t10m._rows_all), len(t10m._rows_filtered)), (24, 24))
+
+    # ---- 期次并集 + 缺票整列 —（切 holders：只有 600519 有 4 期） ----
+    t10m.cb_dataset.setCurrentIndex(t10m.cb_dataset.findData("holders"))
+    app.processEvents()
+    _mh = {r.holder_name: r for r in t10m._rows_all}
+    check("多股·holders 口径：列仍 6 / 期次并集 4 期 / 600519 有数、其它票列 —",
+          (t10m.model.columnCount(), t10m._multi_ends, t10m._cur_end, t10m._prev_end,
+           top10_page_mod.display_text(_mh["股东1"], "s_600519"),
+           top10_page_mod.display_text(_mh["股东1"], "s_600000"),
+           top10_page_mod.display_text(_mh["股东1"], "s_600817")),
+          (6, ["2026-09-30", "2026-06-30", "2026-03-31", "2025-12-31"], "2026-09-30", "2026-06-30",
+           "1.00 ▲", "—", "—"))
+    check("多股·缺票 tooltip 指向单股拉取 / 跨股回填",
+          (_mh["股东1"].cell_tip("600000"), _mh["股东1"].cell_tip("600817")),
+          ("本地无 600000 的 2026-09-30 榜 · 去单股拉取或跨股回填",
+           "本地无 600817 的 2026-09-30 榜 · 去单股拉取或跨股回填"))
+    _htip600000 = t10m.model.headerData(3, Qt.Horizontal, Qt.ToolTipRole) or ""
+    _htip600519 = t10m.model.headerData(2, Qt.Horizontal, Qt.ToolTipRole) or ""
+    check("多股·警示追加缺票（本期 2 只 + 对比期 2 只）+ 表头 tooltip 标缺",
+          ("2 只票本期本地无榜（600000、600817）" in t10m.lb_warn.text(),
+           "对比期缺 600000、600817" in t10m.lb_warn.text(),
+           "本期本地无榜" in _htip600000, "2026-09-30" in _htip600519,
+           "600519" in _htip600519),
+          (True, True, True, True, True))
+    t10m.cb_dataset.setCurrentIndex(t10m.cb_dataset.findData("floatholders"))
+    app.processEvents()
+    check("多股·切回 floatholders 恢复 24 名",
+          (len(t10m._rows_all), t10m._cur_end), (24, "2026-09-30"))
+
+    # ---- 导出 CSV：表头 = 股东名 / 类型 / 每票一列 / 只数；s_ 列纯数值 ----
+    out_csv_multi = _tmp("selfcheck_top10_multi.csv")
+    check("多股·导出路径返回", t10m.export_csv(out_csv_multi), out_csv_multi)
+    with open(out_csv_multi, "r", encoding="utf-8-sig") as _fh:
+        _mlines = _fh.read().splitlines()
+    check("多股·CSV 表头 + 行数（表头 + 当前视图行数）",
+          (_mlines[0], len(_mlines)),
+          ("股东名称,股东类型,600519,600000,600817,只数", len(t10m._rows_view) + 1))
+    check("多股·CSV 首行纯数值（无符号 / 缺失留空 / 无 ts_code 列）",
+          (_mlines[1],
+           any(("▲" in _ln or "＋" in _ln or "●" in _ln or "－" in _ln) for _ln in _mlines[1:]),
+           top10_page_mod.export_cell(t10m._rows_view[0], "s_600000"),
+           top10_page_mod.export_cell(t10m._rows_view[0], "s_600817")),
+          ("股东1,机构,1.00,1.00,,2", False, "1.00", ""))
+    _savemulti = QFileDialog.getSaveFileName
+    _seenmulti: list[str] = []
+
+    def _fake_save_multi(*_a, **_k):
+        _seenmulti.append(_a[2] if len(_a) > 2 else "")
+        return (out_csv_multi, "CSV 文件 (*.csv)")
+
+    QFileDialog.getSaveFileName = staticmethod(_fake_save_multi)
+    try:
+        t10m.export_csv()
+    finally:
+        QFileDialog.getSaveFileName = _savemulti
+    check("多股·默认文件名 多股对比_首只等N只_期次_今日 + 导出提示",
+          (_seenmulti, "已导出" in t10m.lb_hint.text()),
+          ([f"多股对比_600519等3只_2026-09-30_vs_2026-06-30_{time.strftime('%Y%m%d')}.csv"], True))
+    os.remove(out_csv_multi)
+
+    # ---- 双击明细：票列按票过滤（页面层）/ 其它列跨股全量 ----
+    _mdlg1 = t10m.build_detail_dialog("股东1", ts_code="600519")
+    _mdlg2 = t10m.build_detail_dialog("股东1")
+    check("多股·明细按票过滤（1 行 = 600519）/ 不传票 = 全量 2 行",
+          (len(_mdlg1._rows), [r.code for r in _mdlg1._rows],
+           len(_mdlg2._rows), sorted(r.code for r in _mdlg2._rows)),
+          (1, ["600519"], 2, ["600000", "600519"]))
+    _mdlg1.deleteLater()
+    _mdlg2.deleteLater()
+    app.processEvents()
+
+    # ---- 清单操作：单股【加入多股】/ 输入框加入 / 下拉移除 / 上限 8 / 非法拒绝 / 清空 ----
+    t10m._clear_multi_codes()
+    app.processEvents()
+    t10m.preset_code("600519")
+    app.processEvents()
+    check("多股·preset_code 从多股回落单股（列 / 行 / 按钮属性）",
+          (t10m._view, t10m._ts_code, t10m.model.columnCount(), len(t10m._rows_all),
+           t10m.btn_add_multi.text(), t10m.btn_add_multi.width()),
+          ("stock", "600519.SH", 10, 11, "加入多股", 80))
+    t10m._on_add_current_to_multi()
+    app.processEvents()
+    check("多股·单股【加入多股】→ 切多股 + 列 4",
+          (t10m._view, t10m._multi_codes, t10m.model.columnCount(), t10m.stack_filters.currentIndex()),
+          ("multi", ["600519"], 4, 2))
+    t10m.cb_multi_add.setEditText("600000")
+    t10m._on_multi_add()
+    app.processEvents()
+    check("多股·输入框回车加入第 2 只（加入后清空输入框）",
+          (t10m._multi_codes, t10m.cb_multi_add.currentText(), t10m.model.columnCount()),
+          (["600519", "600000"], "", 5))
+    t10m.cb_multi_remove.setCurrentIndex(t10m.cb_multi_remove.findData("600000"))
+    t10m._on_multi_remove()
+    app.processEvents()
+    _rm1 = (t10m._multi_codes, t10m.model.columnCount(), t10m.lb_hint.text())
+    t10m._on_multi_remove()
+    _rm2 = (t10m._multi_codes, t10m.lb_hint.text())
+    check("多股·下拉移除 600000（列减 1 / 提示）；未选项时给提示",
+          (_rm1, _rm2),
+          ((["600519"], 4, "已移除 600000 · 当前 1 / 8 只"), (["600519"], "先选择要移除的股票")))
+    for _mc in ("600000", "600817", "600001", "600002", "600003", "600004", "600005"):
+        t10m._add_multi_code(_mc)
+    app.processEvents()
+    check("多股·加到 8 只：列 11（2 + 8 + 1）+ 计数 8 / 8 只",
+          (t10m._multi_codes, t10m.model.columnCount(), t10m.lb_multi_count.text()),
+          (["600519", "600000", "600817", "600001", "600002", "600003", "600004", "600005"],
+           11, "8 / 8 只"))
+    check("多股·第 9 只拒绝（最多 8 只）",
+          (t10m._add_multi_code("600006"), len(t10m._multi_codes), t10m.lb_hint.text()),
+          (False, 8, "最多 8 只 · 先移除一只"))
+    _dup_m = (t10m._add_multi_code("600519"), t10m.lb_hint.text())
+    _bad_m = (t10m._add_multi_code("abc"), t10m._add_multi_code("830799"), len(t10m._multi_codes))
+    check("多股·重复 / 非法码 / 北交所 均拒绝（清单仍 8）",
+          (_dup_m, _bad_m), ((False, "600519 已在清单"), (False, False, 8)))
+    _bj_tips = [
+        (t10m._add_multi_code(_bc), t10m.lb_hint.text())
+        for _bc in ("830799", "830799.BJ", "920001", "430047")
+    ]
+    _bad_tips = [
+        (t10m._add_multi_code(_bc), t10m.lb_hint.text())
+        for _bc in ("abc", "60051", "600519.XX")
+    ]
+    check("多股·北交所给「不展示」提示，其它非法仍「代码无效」（均不入清单）",
+          (_bj_tips, _bad_tips, len(t10m._multi_codes)),
+          ([
+              (False, "北交所股票不展示 · 只支持沪深 A 股"),
+              (False, "北交所股票不展示 · 只支持沪深 A 股"),
+              (False, "北交所股票不展示 · 只支持沪深 A 股"),
+              (False, "北交所股票不展示 · 只支持沪深 A 股"),
+          ],
+           [
+              (False, "代码无效 · 输入 6 位代码或「代码 名称」"),
+              (False, "代码无效 · 输入 6 位代码或「代码 名称」"),
+              (False, "代码无效 · 输入 6 位代码或「代码 名称」"),
+           ],
+           8))
+    check("多股·8 只仍 24 名（新增 5 只本地无榜 → 整列 —）",
+          (len(t10m._rows_all), top10_page_mod.display_text(t10m._rows_view[0], "s_600001")),
+          (24, "—"))
+    t10m._remove_multi_code("600005")
+    app.processEvents()
+    check("多股·移除一只列减 1",
+          (len(t10m._multi_codes), t10m.model.columnCount(), t10m.lb_multi_count.text()),
+          (7, 10, "7 / 8 只"))
+    t10m._clear_multi_codes()
+    app.processEvents()
+    check("多股·清空回空态（3 列 / 0 只 / 未添加）",
+          (t10m._multi_codes, t10m.model.columnCount(), t10m.lb_multi_count.text(),
+           t10m.lb_multi_list.text(), t10m.lb_hint.text()),
+          ([], 3, "0 / 8 只", "未添加", "多股清单已清空"))
+
+    # ---- 单股 / 跨股回归：三视角切换不串列 / 不串排序 / 不串量词 ----
+    t10m.btn_view_stock.click()
+    app.processEvents()
+    _reg_stock = (t10m._view, t10m.COL_KEYS == top10_page_mod.STOCK_COL_KEYS,
+                  t10m.model.columnCount(), t10m._sort_key, t10m.ROW_UNIT)
+    t10m.btn_view_cross.click()
+    app.processEvents()
+    _reg_cross = (t10m._view, t10m.COL_KEYS == top10_page_mod.HOLDER_COL_KEYS,
+                  t10m.model.columnCount(), t10m._sort_key, t10m.ROW_UNIT)
+    check("多股·切回单股 / 跨股：列 / 排序 / 量词逐字复原",
+          (_reg_stock, _reg_cross),
+          (("stock", True, 10, "cur_amount", "名"), ("cross", True, 10, "total_amount", "位")))
+
+    # ---- 纯函数契约：multi_columns（列数 / 总宽）+ 常量 + 状态符号表 ----
+    check("多股·multi_columns 纯函数（0/2/6/8 只 → 列数与总宽）+ 常量 + 符号表",
+          ([(len(_c), sum(w for _k, _l, w in _c))
+            for _c in [top10_page_mod.multi_columns([f"60000{i}" for i in range(_n)])
+                       for _n in (0, 2, 6, 8)]],
+           top10_page_mod.multi_columns([]),
+           top10_page_mod.MULTI_MIN, top10_page_mod.MULTI_MAX,
+           top10_page_mod.STATE_SYMBOLS.get(top10_mod.STATE_ADD),
+           top10_page_mod.STATE_SYMBOLS.get(top10_mod.STATE_NEW),
+           top10_page_mod.STATE_SYMBOLS.get(top10_mod.STATE_EXIT),
+           top10_page_mod.STATE_SYMBOLS.get(top10_mod.STATE_NONE)),
+          ([(3, 364), (5, 548), (9, 916), (11, 1100)],
+           (("holder_name", "股东名称", 220), ("holder_type", "股东类型", 88),
+            ("stock_count", "只数", 56)),
+           2, 8, "▲", "＋", "－", ""))
+    t10m.deleteLater()
+    app.processEvents()
+
+    # 多页路由：侧栏八项各自惰性构造，状态栏「当前操作」跟着走
+    # 股东变化页同样注入临时库（自检绝不触碰 data/rating.db）
+    from core.holder_num import HolderNumStore as _HStoreRoute  # noqa: E402
+    import ui.holders_page as _hp_route  # noqa: E402
+    _tmp_hr = _tmp("selfcheck_holders_route.db")
+    for _ext in ("", "-wal", "-shm"):
+        if os.path.exists(_tmp_hr + _ext):
+            os.remove(_tmp_hr + _ext)
+    _hp_route.default_store = lambda: _HStoreRoute(_tmp_hr)
+    # 十大股东页同样注入临时库（空库：验证路由后的空态）
+    _tmp_t10 = _tmp("selfcheck_top10_route.db")
+    for _ext in ("", "-wal", "-shm"):
+        if os.path.exists(_tmp_t10 + _ext):
+            os.remove(_tmp_t10 + _ext)
+    top10_page_mod.default_store = lambda: top10_mod.Top10Store(_tmp_t10)
+    check("操作项数量", win.op_list.count(), 8)
     check("操作项顺序", [win.op_list.item(i).data(Qt.UserRole)
                         for i in range(win.op_list.count())],
-          ["rating", "swlive", "swquote", "screen", "tsdaily", "daily"])
+          ["rating", "swlive", "swquote", "screen", "tsdaily", "holders", "top10", "daily"])
     check("第二项名称", win.op_list.item(1).text(), "申万行业实时行情")
     check("第三项名称", win.op_list.item(2).text(), "全市场实时行情")
     check("第三项副标题", win.op_list.item(2).toolTip(), "5581 只 A 股 · 关键词 + 六维筛选 · 快照落库")
     check("第四项名称", win.op_list.item(3).text(), "股票筛选")
     check("第五项名称", win.op_list.item(4).text(), "每日指标")
-    check("第六项名称", win.op_list.item(5).text(), "历史日线")
-    check("第六项副标题", win.op_list.item(5).toolTip(), "单股时间序列 · 前复权 · 逐日全市场入库")
+    check("第六项名称", win.op_list.item(5).text(), "股东变化")
+    check("第六项副标题", win.op_list.item(5).toolTip(), "股东户数两期对比 · 报告期管理 · 修订留痕")
+    check("第七项名称", win.op_list.item(6).text(), "十大股东")
+    check("第七项副标题", win.op_list.item(6).toolTip(), "单股十大名单 · 两期变动 · 跨股大股东归集")
+    check("第八项名称", win.op_list.item(7).text(), "历史日线")
+    check("第八项副标题", win.op_list.item(7).toolTip(), "单股时间序列 · 前复权 · 逐日全市场入库")
     win.op_list.setCurrentRow(1)
     app.processEvents()
     check("切到实时行情页", win.stack.currentWidget() is win._pages.get("swlive"), True)
@@ -3078,6 +5238,28 @@ def main() -> int:
     check("涨跌额格式化", _sp.fmt_cell("diff", _demo), "-5.98")
     check("首次突破日格式化", _sp.fmt_cell("fbrk", _demo), "2026-11-30")
     check("涨跌幅排序走首次口径", _sp.SORT_ATTR["since"], "since_first")
+    # 导出首行即表头（不带 # 注释行），且可被策略筛选 parse_csv 直接回读
+    from core.strategy_filter import parse_csv as _sp_parse
+    _old_rv = spage._rows_view
+    spage._rows_view = [_Hit(code="600519", name="贵州茅台", price=1500.0)]
+    _exp_path = spage.export_csv(_tmp("screen_export.csv"))
+    _exp_raw = open(_exp_path, "rb").read()
+    _exp_first = _exp_raw.decode("utf-8-sig").splitlines()[0]
+    check("导出 CSV 首行不是 # 注释行", _exp_first.lstrip().startswith("#"), False)
+    check("导出 CSV 首行即表头", _exp_first.split(",")[0], "代码")
+    _exp_tb = _sp_parse(_exp_raw, has_header=True)
+    check("导出 CSV 回读列名/行数", (_exp_tb.columns[0], len(_exp_tb.rows)), ("代码", 1))
+    check("导出 CSV 回读注释行数为 0", _exp_tb.comment_lines, 0)
+    spage._rows_view = _old_rv
+    # 行头序号：纵向表头显示全量序号（含翻页偏移），与另三页一致
+    _old_m_rows = list(spage.model._rows)
+    _old_m_off = spage.model._offset
+    spage.model.set_rows([_demo, _Hit(code="600519")], offset=200)
+    check("筛选页行头首行序号带偏移", spage.model.headerData(0, Qt.Vertical), "201")
+    check("筛选页行头次行序号", spage.model.headerData(1, Qt.Vertical), "202")
+    check("筛选页行头序号居中", spage.model.headerData(0, Qt.Vertical, Qt.TextAlignmentRole),
+          int(Qt.AlignCenter))
+    spage.model.set_rows(_old_m_rows, _old_m_off)
     spage._on_column_toggled("diff", True)
     check("开启涨跌额列", spage.model.columnCount(), 13)
     check("涨跌额表头", spage.model.headerData(12, Qt.Horizontal), "至今涨跌额")
@@ -3337,6 +5519,25 @@ def main() -> int:
     check("切页后状态栏为主页空态", win.status.snap.text(), "无交易日")
     win.op_list.setCurrentRow(5)
     app.processEvents()
+    check("切到股东变化页", win.stack.currentWidget() is win._pages.get("holders"), True)
+    check("股东变化页动作名", win.status.op.text(), "当前操作：股东变化")
+    check("股东变化页空态状态栏", win.status.snap.text(), "无股东户数")
+    check("股东变化页空态标题", win._pages["holders"].lb_stat.text(), "本地暂无数据 · 等待拉取或读库")
+    win.op_list.setCurrentRow(6)
+    app.processEvents()
+    check("切到十大股东页", win.stack.currentWidget() is win._pages.get("top10"), True)
+    check("十大股东页动作名", win.status.op.text(), "当前操作：十大股东")
+    check("十大股东页空态状态栏", win.status.snap.text(), "无十大股东")
+    check("十大股东页空态标题", win._pages["top10"].lb_stat.text(), "本地暂无数据 · 等待拉取或读库")
+    check("十大股东页空态提示", win._pages["top10"].lb_hint.text(),
+          "请选择股票 · 输入代码（如 600519）或从下拉选择 · 再点【拉取数据】")
+    check("十大股东页路由后仍单股视角", win._pages["top10"]._view, "stock")
+    check("十大股东页列数 10", win._pages["top10"].model.columnCount(), 10)
+    check("十大股东页·单股视角回填按钮隐藏",
+          (win._pages["top10"].btn_backfill_cur.isHidden(),
+           win._pages["top10"].btn_periods.isHidden()), (True, True))
+    win.op_list.setCurrentRow(7)
+    app.processEvents()
     check("切到历史日线页", win.stack.currentWidget() is win._pages.get("daily"), True)
     check("日线页动作名", win.status.op.text(), "当前操作：历史日线")
     check("日线页空态状态栏", win.status.snap.text(), "无日线")
@@ -3344,6 +5545,7 @@ def main() -> int:
     app.processEvents()
     check("切回诊股评分页", win.stack.currentWidget() is win._pages.get("rating"), True)
     tpage.deleteLater()
+    win._pages["top10"].deleteLater()
     win._pages["daily"].deleteLater()
 
     # 12) 日志系统：分级、落盘、轮转参数、未捕获异常钩子
@@ -4212,6 +6414,23 @@ def main() -> int:
     check("CSV 无标题行样本值", _tbnh.sample_value(1), "茅台")
     check("CSV 自定义 Tab 分隔", _s_parse("a\tb\n1\t2\n".encode(), has_header=True, delimiter="\t").columns, ["a", "b"])
     check("CSV 自定义竖线分隔", _s_parse("a|b\n1|2\n".encode(), has_header=True, delimiter="|").rows, [["1", "2"]])
+    # 开头 # 注释行跳过（股票筛选页旧导出可直接导入）
+    _tbc = _s_parse(
+        "# 方向=突破60日新高; 判定日=2026-11-10~2026-12-08\n代码,名称\n600519,贵州茅台\n".encode("utf-8"),
+        has_header=True,
+    )
+    check("CSV 跳过开头 # 注释行 · 列名", _tbc.columns, ["代码", "名称"])
+    check("CSV 跳过开头 # 注释行 · 行数", len(_tbc.rows), 1)
+    check("CSV 跳过开头 # 注释行 · 计数", _tbc.comment_lines, 1)
+    check("CSV 注释行不干扰分隔符探测", _tbc.delimiter, ",")
+    _tbc2 = _s_parse(
+        "# 注释一\n\n# 注释二, 带逗号\n代码,名称\n600519,贵州茅台\n".encode("utf-8"),
+        has_header=True,
+    )
+    check("CSV 多行注释/空行", (_tbc2.comment_lines, _tbc2.empty_lines, _tbc2.columns[0]),
+          (2, 1, "代码"))
+    _tbc3 = _s_parse("# 注释\n600519,茅台\n000001,平安\n".encode("utf-8"), has_header=False)
+    check("CSV 无标题行也跳过开头注释", (len(_tbc3.rows), _tbc3.rows[0][0]), (2, "600519"))
     try:
         _s_parse(b"a,b\n", has_header=True, delimiter=",,")
         _bad_d = False
@@ -5270,7 +7489,203 @@ def main() -> int:
         if os.path.exists(_sw_ui + _ext):
             os.remove(_sw_ui + _ext)
 
-    _srating.deleteLater()
+    # 9) 股票筛选页接入策略筛选
+    from core.screen_query import ScreenMeta as _ScrMeta
+    _scr_hits = [
+        _Hit(code="600001", name="甲股", price=10.0, pct=1.2, brk_date="2026-12-01",
+             amp=2.0, ref=9.8, vol=123400.0, amount=1230000.0,
+             l1_code="710000", l1_name="计算机", l2_code="710100", l2_name="IT服务Ⅱ",
+             samples=60, sample_pct=100.0, brk_gap=1, first_brk_date="2026-12-01",
+             since_first=5.0, diff_first=0.48, day_hits=2, src="hist"),
+        _Hit(code="600002", name="乙股", price=20.0, pct=-1.0, brk_date="2026-12-02",
+             amp=1.0, ref=19.5, vol=80000.0, amount=500000.0,
+             l1_code="710000", l1_name="计算机", l2_code="710200", l2_name="软件开发Ⅱ",
+             samples=60, sample_pct=100.0, brk_gap=0, first_brk_date="2026-12-02",
+             since_first=-2.0, diff_first=-0.40, day_hits=1, src="hist"),
+        _Hit(code="600003", name="丙股", price=30.0, pct=2.5, brk_date="2026-12-01",
+             amp=3.0, ref=28.5, vol=20000.0, amount=100000.0,
+             l1_code="480000", l1_name="银行", l2_code="480100", l2_name="国有大型银行Ⅱ",
+             samples=60, sample_pct=100.0, brk_gap=1, first_brk_date="2026-12-01",
+             since_first=8.0, diff_first=2.20, day_hits=3, src="hist"),
+    ]
+    check("筛选页策略 · 适配器全 19 列", len(_sp.SCREEN_ADAPTER.fields), 19)
+    check("筛选页策略 · 字段顺序与导出列一致",
+          [f.key for f in _sp.SCREEN_ADAPTER.fields], _sp.SCREEN_FIELD_KEYS)
+    check("筛选页策略 · 字段标签与导出表头一致",
+          [f.label for f in _sp.SCREEN_ADAPTER.fields],
+          [("前N日最高收" if k == "ref" else _sp.COL_TITLE[k])
+           for k in _sp.SCREEN_FIELD_KEYS])
+    check("筛选页策略 · 数值列按导出字符串取值（收盘/现价）",
+          _sp.SCREEN_ADAPTER.field("price").value_of(_scr_hits[0]), "10.00")
+    check("筛选页策略 · 格式化列按导出字符串取值（涨跌幅）",
+          _sp.SCREEN_ADAPTER.field("pct").value_of(_scr_hits[0]), "+1.20%")
+    check("筛选页策略 · 成交量/额按导出格式取值",
+          (_sp.SCREEN_ADAPTER.field("vol").value_of(_scr_hits[0]),
+           _sp.SCREEN_ADAPTER.field("amount").value_of(_scr_hits[0])),
+          ("12.34万手", "12.30亿"))
+    check("筛选页策略 · 缺失值按导出破折号",
+          _sp.SCREEN_ADAPTER.field("l1").value_of(_Hit(code="000001")), "—")
+    check("筛选页策略 · TARGET_LABELS 含中文页名", _s_target_label("screen"), "股票筛选")
+
+    _sdir_scr = _tmp("selfcheck_strategy_screen")
+    shutil.rmtree(_sdir_scr, ignore_errors=True)
+    _sst_scr = _SStore(_sdir_scr, "screen")
+    _fs_scr_a = _tmp("selfcheck_screen_inc.csv")
+    with open(_fs_scr_a, "w", encoding="utf-8-sig") as _fh:
+        _fh.write("名称\n甲股\n丙股\n")
+    _i_scr_a = _sst_scr.import_csv(_fs_scr_a, name="保留名单.csv")
+    _fs_scr_b = _tmp("selfcheck_screen_ex.csv")
+    with open(_fs_scr_b, "w", encoding="utf-8-sig") as _fh:
+        _fh.write("名称\n丙股\n")
+    _i_scr_b = _sst_scr.import_csv(_fs_scr_b, name="排除名单.csv")
+    _sst_scr.save_chain("screen", {"enabled": True, "steps": [
+        {"op": "include", "csv_id": _i_scr_a["id"], "column_name": "名称",
+         "column_index": 0, "field": "name", "enabled": True},
+        {"op": "exclude", "csv_id": _i_scr_b["id"], "column_name": "名称",
+         "column_index": 0, "field": "name", "enabled": True},
+    ]})
+    _scrpage = _sp.ScreenPage()
+    _scrpage._strategy = _sst_scr
+    _scrpage._chain_result = None
+    _scrpage._update_strategy_ui()
+    check("筛选页策略 · ref 适配器标签随当前 N（前60日最高收）",
+          _scrpage._strategy_adapter.field_label("ref"), "前60日最高收")
+    _scrpage.sp_n.setValue(20)
+    check("筛选页策略 · ref 标签随 N 更新（前20日最高收）",
+          _scrpage._strategy_adapter.field_label("ref"), "前20日最高收")
+    _scrpage.cb_dir.setCurrentIndex(1)
+    check("筛选页策略 · ref 标签随方向更新（前20日最低收）",
+          _scrpage._strategy_adapter.field_label("ref"), "前20日最低收")
+    _scrpage.cb_dir.setCurrentIndex(0)
+    _scrpage.sp_n.setValue(60)
+    check("筛选页策略 · 空态也明示已保存链状态",
+          _scrpage.btn_strategy.text(), "策略筛选·2步生效")
+    check("筛选页策略 · 入口在顶部工具条（非底部提示行）",
+          (_scrpage.panel.isAncestorOf(_scrpage.btn_strategy),
+           _scrpage.panel.isAncestorOf(_scrpage.lb_strategy_state),
+           _scrpage.output.isAncestorOf(_scrpage.btn_strategy)),
+          (True, True, False))
+    _scr_cond = _sp.ScreenCondition(
+        direction=_sp.DIR_HIGH, m_days=10, n_days=60, include_live=False,
+        min_samples_pct=80,
+    )
+    _scr_meta = _ScrMeta(
+        data_start="2026-11-28", data_end="2026-12-02",
+        calendar=["2026-11-28", "2026-12-01", "2026-12-02"],
+        pool=3, judge_idx=[1, 2],
+    )
+    _scr_res = _sp.ScreenResult(
+        hits=list(_scr_hits), cond=_scr_cond, meta=_scr_meta, elapsed=1.2,
+        scanned_days=70, scanned_rows=200, small_count=0,
+    )
+    _scrpage._on_done(_scr_res)
+    app.processEvents()
+    check("筛选页策略 · 扫描完成后自动套用本页链",
+          [h.code for h in _scrpage._rows_filtered], ["600001"])
+    check("筛选页策略 · 基准行是链前结果", len(_scrpage._rows_base), 3)
+    check("筛选页策略 · 按钮带状态", _scrpage.btn_strategy.text(), "策略筛选·2步生效")
+    check("筛选页策略 · 状态标签明示",
+          (_scrpage.lb_strategy_state.text(), _scrpage.lb_strategy_state.isHidden()),
+          ("策略筛选：生效 2 步", False))
+    check("筛选页策略 · 状态栏 rows/hits",
+          (_scrpage.status_payload()["rows"], _scrpage.status_payload()["hits"]), (3, 1))
+    check("筛选页策略 · 状态栏 criteria 含链摘要",
+          "策略筛选 2 步" in _scrpage.status_payload()["criteria"], True)
+    check("筛选页策略 · 表标题含链摘要",
+          ("命中 1 / 3 只" in _scrpage.lb_stat.text()
+           and "策略筛选 2 步" in _scrpage.lb_stat.text()), True)
+    check("筛选页策略 · 摘要条含链摘要",
+          "策略筛选 2 步" in _scrpage.lb_summary.text(), True)
+    _scrpage._hint("扫描完成 · 命中 3 只")
+    check("筛选页策略 · 提示不覆盖状态标签",
+          (_scrpage.btn_strategy.text(), _scrpage.lb_strategy_state.isHidden()),
+          ("策略筛选·2步生效", False))
+    _scrpage.ed_kw.setText("乙")
+    _scrpage._apply_memory_filters()
+    app.processEvents()
+    check("筛选页策略 · 关键词与链叠加（基准 1 只）", len(_scrpage._rows_base), 1)
+    check("筛选页策略 · 链筛空保持表格空态（不改状态栈）",
+          _scrpage.stack.currentIndex(), 0)
+    check("筛选页策略 · 链筛空表标题文案",
+          ("命中 0 / 3 只" in _scrpage.lb_stat.text()
+           and "面板条件命中 1 只" in _scrpage.lb_stat.text()
+           and "策略筛选后为 0" in _scrpage.lb_stat.text()), True)
+    check("筛选页策略 · 链筛空状态栏 hits=0 rows=3",
+          (_scrpage.status_payload()["rows"], _scrpage.status_payload()["hits"]), (3, 0))
+    _scrpage.ed_kw.clear()
+    _scrpage._apply_memory_filters()
+    check("筛选页策略 · 关键词清空后恢复链结果",
+          [h.code for h in _scrpage._rows_filtered], ["600001"])
+
+    _scr_chain = _sst_scr.chain("screen")
+    _scr_snap1 = os.path.join(
+        _sdir_scr, "screen", "steps", _scr_chain["steps"][0]["id"] + ".json"
+    )
+    check("筛选页策略 · 列快照落在本页 steps 目录", os.path.isfile(_scr_snap1), True)
+    os.remove(_scr_snap1)
+    _scrpage._recompute()
+    check("筛选页策略 · 快照缺失降级",
+          (_scrpage._chain_result.state, _scrpage._chain_result.executed,
+           _scrpage._chain_result.invalid), ("degraded", 1, 1))
+    check("筛选页策略 · 降级标签用 warnHint",
+          (_scrpage.lb_strategy_state.objectName(),
+           "1 步失效已跳过" in _scrpage.lb_strategy_state.text()), ("warnHint", True))
+    check("筛选页策略 · 失效步骤跳过后继续排除",
+          [h.code for h in _scrpage._rows_filtered], ["600001", "600002"])
+    _sst_scr.save_chain("screen", {"enabled": True, "steps": _scr_chain["steps"]})
+    _scrpage._recompute()
+    check("筛选页策略 · 补建快照后恢复两步生效",
+          (_scrpage._chain_result.state, [h.code for h in _scrpage._rows_filtered]),
+          ("active", ["600001"]))
+    _scrpanel = _SPanel(None, "screen", "股票筛选", _scrpage._strategy_adapter, _sst_scr,
+                        base_rows=list(_scrpage._rows_base))
+    check("筛选页策略面板 · 标题含中文页名",
+          _scrpanel.windowTitle(), "策略筛选 — 股票筛选")
+    check("筛选页策略面板 · 载入本页 2 步", _scrpanel.tbl_steps.rowCount(), 2)
+    _scrpanel.deleteLater()
+
+    _fs_scr_pct = _tmp("selfcheck_screen_pct.csv")
+    with open(_fs_scr_pct, "w", encoding="utf-8-sig") as _fh:
+        _fh.write("涨跌幅\n+1.20%\n+2.50%\n")
+    _i_scr_pct = _sst_scr.import_csv(_fs_scr_pct, name="涨幅池.csv")
+    _sst_scr.save_chain("screen", {"enabled": True, "steps": [
+        {"op": "include", "csv_id": _i_scr_pct["id"], "column_name": "涨跌幅",
+         "column_index": 0, "field": "pct", "enabled": True},
+    ]})
+    _scrpage._recompute()
+    check("筛选页策略 · 格式化列按导出字符串命中（涨跌幅）",
+          [h.code for h in _scrpage._rows_filtered], ["600001", "600003"])
+    check("筛选页策略 · 链摘要（1 步 3→2）",
+          (_scrpage.btn_strategy.text(), _scrpage._chain_result.chain_text()),
+          ("策略筛选·1步生效", "策略筛选 1 步（3 → 2）"))
+    _scrpage._on_clear()
+    app.processEvents()
+    check("筛选页策略 · 清空条件把链置未生效",
+          _sst_scr.chain("screen")["enabled"], False)
+    check("筛选页策略 · 清空保留步骤", len(_sst_scr.chain("screen")["steps"]), 1)
+    check("筛选页策略 · 清空立即撤销链效果", len(_scrpage._rows_filtered), 3)
+    check("筛选页策略 · 清空后按钮明示未生效",
+          (_scrpage.btn_strategy.text(), "未生效" in _scrpage.lb_strategy_state.text()),
+          ("策略筛选·未生效", True))
+    check("筛选页策略 · 清空提示写明链已停用（步骤保留）",
+          ("条件已恢复默认" in _scrpage.lb_hint.text()
+           and "策略筛选已置为未生效（步骤保留）" in _scrpage.lb_hint.text()), True)
+    check("筛选页策略 · 清空后状态栏 criteria 不含链",
+          "策略筛选" in _scrpage.status_payload()["criteria"], False)
+    _sst_scr.set_chain_enabled("screen", True)
+    _scrpage._recompute()
+    check("筛选页策略 · 重新启用后恢复链效果",
+          (_scrpage._chain_result.state, [h.code for h in _scrpage._rows_filtered]),
+          ("active", ["600001", "600003"]))
+    _scrpage._rows_all = []
+    _scrpage._result = None
+    _scrpage._criteria = None
+    _scrpage._recompute()
+    check("筛选页策略 · 空数据求值不崩且按钮仍明示",
+          (_scrpage._rows_filtered, _scrpage.btn_strategy.text()),
+          ([], "策略筛选·1步生效"))
+    _scrpage.deleteLater()
+    shutil.rmtree(_sdir_scr, ignore_errors=True)
     _spanel.deleteLater()
     _spanel2.deleteLater()
     _spanel3.deleteLater()
@@ -5280,6 +7695,715 @@ def main() -> int:
     shutil.rmtree(_sdir, ignore_errors=True)
     shutil.rmtree(_sdir2, ignore_errors=True)
     shutil.rmtree(_sbad, ignore_errors=True)
+
+    # ================================================================
+    # 股东户数报告期规整 + 股东变化页（docs/31 / docs/32）：全部离线、临时库
+    # ================================================================
+    import csv as _csv  # noqa: E402
+
+    from core import report_period as _rp  # noqa: E402
+    from core.holder_num import (  # noqa: E402
+        HolderError as _HNumError,
+        HolderNumStore as _HStore,
+        FetchResult as _HFetchResult,
+        RawRecord as _HRaw,
+        fetch_period_raw as _h_fetch,
+        normalize_raw_records as _h_norm,
+        parse_holder_num as _h_parse,
+        resolve_records as _h_resolve,
+    )
+    import ui.holders_page as _hp_mod  # noqa: E402
+    from ui.holders_page import (  # noqa: E402
+        COLUMNS as _HCOL,
+        HolderCriteria as _HCrit,
+        HolderFetchWorker as _HFetchWorker,
+        HolderModel as _HModel,
+        HoldersPage as _HoldersPage,
+        fmt_int as _h_fmt_int,
+        fmt_pct as _h_fmt_pct,
+        fmt_signed as _h_fmt_signed,
+        holder_export_cell as _h_exp,
+        period_warning_text as _h_warn,
+    )
+    from ui.holder_period_dialog import (  # noqa: E402
+        PERIOD_COLUMNS as _HD_PERIOD_COL,
+        REVISION_COLUMNS as _HD_REV_COL,
+        HolderPeriodDialog as _HPeriodDialog,
+        RevisionDialog as _HRevisionDialog,
+        RevisionModel as _HRevisionModel,
+        period_cell as _hd_period_cell,
+    )
+
+    # ---- 报告期纯函数（core/report_period.py）
+    check(
+        "报告期·季末分类",
+        [_rp.kind_of(x) for x in ("20260331", "2026-06-30", "2026/09/30", "20261231", "2026-11-30", "2026-10-31")],
+        ["Q1", "H1", "Q3", "FY", "PARTIAL", "PARTIAL"],
+    )
+    check(
+        "报告期·法定披露截止",
+        [_rp.deadline_of(x) for x in ("2026-03-31", "2026-06-30", "2026-09-30", "2025-12-31", "2026-11-30")],
+        ["2026-04-30", "2026-08-31", "2026-10-31", "2026-04-30", ""],
+    )
+    check(
+        "报告期·日期规整",
+        (_rp.to_iso("20260930"), _rp.to_compact("2026-09-30"), _rp.add_days("2026-10-31", 30)),
+        ("2026-09-30", "20260930", "2026-11-30"),
+    )
+    try:
+        _rp.to_iso("not-a-date")
+        _bad_iso = ""
+    except ValueError:
+        _bad_iso = "ValueError"
+    check("报告期·非法日期抛 ValueError", _bad_iso, "ValueError")
+    check(
+        "报告期·季末序列（单年 4 个）",
+        _rp.quarter_ends(2016, 2016),
+        ["2016-03-31", "2016-06-30", "2016-09-30", "2016-12-31"],
+    )
+    check(
+        "报告期·截至日已完成季末",
+        _rp.completed_quarter_ends("2026-12-18", limit=2),
+        ["2026-09-30", "2026-06-30"],
+    )
+    check("报告期·日差", _rp.days_between("2026-09-01", "2026-11-15"), 75)
+
+    _ts = _rp.transition_state
+    _d1 = _ts(_rp.STATE_NOT_FETCHED, changed=True, streak=0, today="2026-12-18",
+              deadline="2026-10-31", has_rows=True)
+    check("状态机·历史期首次拉取直接稳定", (_d1.state, _d1.no_change_streak, _d1.stable_since),
+          ("stable", 1, "2026-12-18"))
+    _d2 = _ts(_rp.STATE_COLLECTING, changed=True, streak=5, today="2026-12-18",
+              deadline="2027-04-30", has_rows=True)
+    check("状态机·未过截止且有变更→采集中并清零", (_d2.state, _d2.no_change_streak), ("collecting", 0))
+    _d3 = _ts(_rp.STATE_COLLECTING, changed=False, streak=0, today="2026-12-18",
+              deadline="2026-10-31", has_rows=True)
+    check("状态机·过截止首次无变化仍采集", (_d3.state, _d3.no_change_streak), ("collecting", 1))
+    _d4 = _ts(_rp.STATE_COLLECTING, changed=False, streak=1, today="2026-12-18",
+              deadline="2026-10-31", has_rows=True)
+    check("状态机·连续 2 次无变化转稳定", (_d4.state, _d4.no_change_streak, _d4.stable_since),
+          ("stable", 2, "2026-12-18"))
+    _d5 = _ts(_rp.STATE_STABLE, changed=False, streak=1, today="2026-12-20",
+              deadline="2026-10-31", stable_since="2026-12-18", has_rows=True)
+    check("状态机·稳定未满 60 天不自动封存", (_d5.state, _d5.no_change_streak), ("stable", 2))
+    _d6 = _ts(_rp.STATE_STABLE, changed=False, streak=1, today="2027-02-25",
+              deadline="2026-10-31", stable_since="2026-12-01", has_rows=True)
+    check("状态机·稳定满 60 天自动封存", (_d6.state, _d6.stable_since), ("frozen", "2026-12-01"))
+    _d7 = _ts(_rp.STATE_FROZEN, changed=True, streak=2, today="2027-02-25",
+              deadline="2026-10-31", has_rows=True)
+    check("状态机·封存后保持封存", _d7.state, "frozen")
+    _d8 = _ts(_rp.STATE_COLLECTING, changed=True, streak=0, today="2027-02-10",
+              deadline="", has_rows=True)
+    check("状态机·非季末始终采集中", _d8.state, "collecting")
+    _d9 = _ts(_rp.STATE_NOT_FETCHED, changed=False, streak=0, today="2026-12-18",
+              deadline="2026-10-31", has_rows=False)
+    check("状态机·空期不标稳定", _d9.state, "not_fetched")
+
+    _pair_src = [
+        {"end_date": "2026-09-30", "kind": "Q3", "state": "stable", "valid_shsz": 5222},
+        {"end_date": "2026-06-30", "kind": "H1", "state": "stable", "valid_shsz": 5209},
+        {"end_date": "2026-11-30", "kind": "PARTIAL", "state": "stable", "valid_shsz": 1022},
+        {"end_date": "2026-03-31", "kind": "Q1", "state": "collecting", "valid_shsz": 5100},
+        {"end_date": "2025-12-31", "kind": "FY", "state": "frozen", "valid_shsz": 5000},
+        {"end_date": "2024-12-31", "kind": "FY", "state": "stable", "valid_shsz": 3000},
+    ]
+    check("默认对比对·季末+稳定/封存+覆盖率≥80%", _rp.default_pair(_pair_src, 5582),
+          ("2026-09-30", "2026-06-30"))
+    check("默认对比对·无映射池时以最大覆盖为基准", _rp.default_pair(_pair_src[:2], 0),
+          ("2026-09-30", "2026-06-30"))
+    check("默认对比对·仅部分披露期不入选",
+          _rp.default_pair([{"end_date": "2026-11-30", "kind": "PARTIAL", "state": "stable",
+                             "valid_shsz": 1022}], 5582), ("", ""))
+
+    # ---- 解析与规整纯函数（core/holder_num.py）
+    check(
+        "股东解析·空值/占位不填 0",
+        [_h_parse(v) for v in (None, "", "  ", "-", "--", "nan", "None", "null", True, False)],
+        [None] * 10,
+    )
+    check(
+        "股东解析·整数/浮点/千分位/0",
+        [_h_parse(v) for v in (406492, 406492.0, "406492", " 406,492 ", "0", 0)],
+        [406492, 406492, 406492, 406492, 0, 0],
+    )
+    _h_norm_src = [
+        _HRaw("000001.SZ", "20260930", "2026-10-20", 100),
+        _HRaw("000001.sz", "2026-09-30", "2026-10-20", 120),   # 同键后到者胜
+        _HRaw("000001.SZ", "2026-06-30", "2026-10-21", 130),   # 期次不匹配
+        _HRaw("", "2026-09-30", "2026-10-22", 140),            # 缺代码
+        _HRaw("000002.SZ", "2026-09-30", "", "150"),           # 缺公告日
+        _HRaw("000003.SZ", "2026-09-30", "2026-10-23", "1,000"),
+    ]
+    _h_norm_out = _h_norm(_h_norm_src, "2026-09-30")
+    check(
+        "原始行清洗·期次/缺键/同键去重/数值转换",
+        [(r.ts_code, r.end_date, r.ann_date, r.holder_num) for r in _h_norm_out],
+        [("000001.SZ", "2026-09-30", "2026-10-20", 120),
+         ("000003.SZ", "2026-09-30", "2026-10-23", 1000)],
+    )
+    _r1 = _h_resolve([
+        _HRaw("A", "2026-09-30", "2026-09-29", None),
+        _HRaw("A", "2026-09-30", "2026-10-30", 281998),
+    ])
+    check(
+        "值解析·先空后补取最新非空",
+        (_r1.ann_date, _r1.holder_num, _r1.status, _r1.versions, _r1.distinct_values, _r1.conflict),
+        ("2026-10-30", 281998, "ok", 2, 1, False),
+    )
+    _r2 = _h_resolve([_HRaw("A", "2026-09-30", "2026-09-29", None)])
+    check("值解析·只有空公告→status=null 且不填 0",
+          (_r2.status, _r2.holder_num, _r2.ann_date, _r2.distinct_values),
+          ("null", None, "2026-09-29", 0))
+    _r3 = _h_resolve([
+        _HRaw("A", "2026-09-30", "2026-06-30", 600160),
+        _HRaw("A", "2026-09-30", "2026-07-03", 635458),
+        _HRaw("A", "2026-09-30", "2026-07-08", 635458),
+        _HRaw("A", "2026-09-30", "2026-08-22", 635458),
+    ])
+    check(
+        "值解析·同值多次公告只算 1 个不同值（4 公告 2 值）",
+        (_r3.holder_num, _r3.ann_date, _r3.versions, _r3.distinct_values, _r3.conflict),
+        (635458, "2026-08-22", 4, 2, False),
+    )
+    _r4 = _h_resolve([
+        _HRaw("A", "2026-09-30", "2026-10-20", 100),
+        _HRaw("A", "2026-09-30", "2026-10-20", 120),
+    ])
+    check("值解析·同日不同值标冲突并取后到值", (_r4.conflict, _r4.holder_num, _r4.distinct_values),
+          (True, 120, 2))
+    _r5 = _h_resolve([
+        _HRaw("A", "2026-09-30", "2026-10-30", 200),
+        _HRaw("A", "2026-09-30", "2026-09-29", None),
+        _HRaw("A", "2026-09-30", "2026-10-28", 100),
+    ])
+    check("值解析·与输入顺序无关（按公告日排序）",
+          (_r5.holder_num, _r5.ann_date, _r5.versions, _r5.distinct_values),
+          (200, "2026-10-30", 3, 2))
+
+    # ---- 分页取数（stk_holdernumber 5500 上限必须翻页）
+    _h_calls = []
+
+    def _h_poster_paged(api_name, params):
+        _h_calls.append((api_name, dict(params)))
+        if not params.get("offset"):
+            items = [[f"{600000 + i:06d}.SH", "20261028", "20260930", 1000 + i] for i in range(5500)]
+        else:
+            items = [["605500.SH", "20261028", "20260930", 2000],
+                     ["605501.SH", "20261028", "20260930", None]]
+        return {"code": 0, "data": {"fields": ["ts_code", "ann_date", "end_date", "holder_num"],
+                                    "items": items}}
+
+    _h_res = _h_fetch("2026-09-30", poster=_h_poster_paged)
+    check("分页取数·满 5500 行续翻 offset", (len(_h_calls), _h_res.pages, len(_h_res.rows)),
+          (2, 2, 5502))
+    check("分页取数·首页不带 offset、次页 offset=5500",
+          (_h_calls[0][0], _h_calls[0][1], _h_calls[1][1].get("offset")),
+          ("stk_holdernumber", {"enddate": "20260930"}, 5500))
+    check("分页取数·尾页空值仍为 None", _h_res.rows[-1].holder_num, None)
+    _h_calls1 = []
+
+    def _h_poster_one(api_name, params):
+        _h_calls1.append(dict(params))
+        return {"code": 0, "data": {"fields": ["ts_code", "ann_date", "end_date", "holder_num"],
+                                    "items": [["000001.SZ", "20261028", "20260930", "406492"]]}}
+
+    _h_res1 = _h_fetch("2026-09-30", poster=_h_poster_one)
+    check("分页取数·不足上限只请求 1 次",
+          (len(_h_calls1), "offset" in _h_calls1[0], _h_res1.pages, _h_res1.rows[0].holder_num),
+          (1, False, 1, 406492))
+
+    # ---- 存储：入库幂等 / 修订审计 / 时点查询 / 封存重开
+    _tmp_h = _tmp("selfcheck_holders.db")
+    for _ext in ("", "-wal", "-shm"):
+        if os.path.exists(_tmp_h + _ext):
+            os.remove(_tmp_h + _ext)
+    _h_now = lambda: "2026-12-18 10:00:00"  # noqa: E731
+    _hs = _HStore(_tmp_h, now_fn=_h_now)
+    _hs.ensure_schema()
+    check("股东库·期次主数据按季末预置", len(_hs.list_periods()), len(_rp.quarter_ends()))
+    check("股东库·初始期次全为未拉取",
+          {p.state for p in _hs.list_periods()}, {"not_fetched"})
+    check("股东库·无数据时默认对为空", _hs.default_pair(5582), ("", ""))
+
+    _h_batch1 = [
+        _HRaw("000001.SZ", "2026-09-30", "2026-10-20", 450712),
+        _HRaw("000001.SZ", "2026-09-30", "2026-10-28", 406492),
+        _HRaw("000002.SZ", "2026-09-30", "2026-10-25", 500000),
+        _HRaw("000002.SZ", "2026-09-30", "2026-10-26", 500000),
+        _HRaw("001246.SZ", "2026-09-30", "2026-09-29", None),
+        _HRaw("001246.SZ", "2026-09-30", "2026-10-30", 281998),
+        _HRaw("600000.SH", "2026-09-30", "2026-10-15", 100000),
+        _HRaw("920001.BJ", "2026-09-30", "2026-10-15", 12345),
+        _HRaw("000003.SZ", "2026-09-30", "2026-10-15", None),
+    ]
+    _rq3 = _hs.ingest_period(
+        "20260930", fetcher=lambda _end: _HFetchResult(list(_h_batch1), 2)
+    )
+    check("股东库·首次入库计数",
+          (_rq3.rows_fetched, _rq3.rows_inserted, _rq3.raw_updated, _rq3.cur_changed,
+           _rq3.revisions_added, _rq3.pages),
+          (9, 9, 0, 6, 0, 2))
+    _pq3 = _rq3.period
+    check("股东库·期次统计（沪深/北交所/空值/多公告）",
+          (_pq3.raw_rows, _pq3.raw_codes, _pq3.valid_codes, _pq3.valid_shsz, _pq3.bj_codes,
+           _pq3.null_codes, _pq3.multi_codes, _pq3.revised_codes, _pq3.max_ann_date),
+          (9, 6, 5, 4, 1, 1, 3, 0, "2026-10-30"))
+    check("股东库·历史期首次拉取直接稳定",
+          (_pq3.kind, _pq3.deadline, _pq3.state, _pq3.no_change_streak, _pq3.stable_since),
+          ("Q3", "2026-10-31", "stable", 1, "2026-12-18"))
+
+    _as_of = _hs.as_of("2026-09-30", "2026-10-25")
+    check("时点查询·只用 ann_date≤as_of",
+          (_as_of.get("000001.SZ"), _as_of.get("000002.SZ"), _as_of.get("001246.SZ")),
+          ((450712, "2026-10-20"), (500000, "2026-10-25"), (None, "2026-09-29")))
+    check("时点查询·as_of 前无公告为空", _hs.as_of("2026-09-30", "2026-09-01"), {})
+    check("时点查询·as_of=最新等于当前口径",
+          _hs.as_of("2026-09-30", "2026-12-31").get("000001.SZ"), (406492, "2026-10-28"))
+    check("修订日志·首次入库不记修订", _hs.revisions("2026-09-30"), [])
+
+    _rq3_again = _hs.ingest_period(
+        "2026-09-30", fetcher=lambda _end: _HFetchResult(list(_h_batch1), 2)
+    )
+    check("幂等重拉·无新增/无修订/无变更",
+          (_rq3_again.rows_inserted, _rq3_again.raw_updated, _rq3_again.cur_changed,
+           _rq3_again.revisions_added, _rq3_again.period.raw_rows),
+          (0, 0, 0, 0, 9))
+    check("幂等重拉·稳定期无变化计数累加",
+          (_rq3_again.period.state, _rq3_again.period.no_change_streak), ("stable", 2))
+
+    _h_batch2 = list(_h_batch1) + [
+        _HRaw("000001.SZ", "2026-09-30", "2026-11-10", 410000),
+        _HRaw("000002.SZ", "2026-09-30", "2026-11-05", 500000),
+        _HRaw("001246.SZ", "2026-09-30", "2026-11-02", 281998),
+    ]
+    _rq3_rev = _hs.ingest_period(
+        "2026-09-30", fetcher=lambda _end: _HFetchResult(list(_h_batch2), 2)
+    )
+    check("修订批次·新增行与有效修订分离",
+          (_rq3_rev.rows_inserted, _rq3_rev.cur_changed, _rq3_rev.revisions_added),
+          (3, 3, 1))
+    check("修订批次·稳定期发现变更退回采集中",
+          (_rq3_rev.period.state, _rq3_rev.period.no_change_streak,
+           _rq3_rev.period.stable_since, _rq3_rev.period.revised_codes),
+          ("collecting", 0, "", 1))
+    _revs = _hs.revisions("2026-09-30")
+    check("修订日志·数值修订一条（旧→新）",
+          [(r.ts_code, r.old_ann_date, r.old_num, r.new_ann_date, r.new_num, r.kind)
+           for r in _revs],
+          [("000001.SZ", "2026-10-28", 406492, "2026-11-10", 410000, "revise")])
+    check("修订日志·中文类型", _revs[0].kind_label, "数值修订")
+    _hconn = sqlite3.connect(_tmp_h)
+    check(
+        "当前层·同值重复公告不记修订（000002）",
+        _hconn.execute(
+            "SELECT versions, distinct_values, revision_count, holder_num, ann_date "
+            "FROM cur_holder_num WHERE ts_code='000002.SZ' AND end_date='2026-09-30'"
+        ).fetchone(),
+        (3, 1, 0, 500000, "2026-11-05"),
+    )
+    check(
+        "当前层·首发空值后补非空不记修订（首次解析即取非空）",
+        _hconn.execute(
+            "SELECT versions, distinct_values, revision_count, holder_num, ann_date "
+            "FROM cur_holder_num WHERE ts_code='001246.SZ' AND end_date='2026-09-30'"
+        ).fetchone(),
+        (3, 1, 0, 281998, "2026-11-02"),
+    )
+    check(
+        "当前层·多值版本数与修订次数",
+        _hconn.execute(
+            "SELECT versions, distinct_values, revision_count, holder_num "
+            "FROM cur_holder_num WHERE ts_code='000001.SZ' AND end_date='2026-09-30'"
+        ).fetchone(),
+        (3, 3, 1, 410000),
+    )
+    _hconn.close()
+
+    def _h_boom(_end):
+        raise RuntimeError("boom")
+
+    try:
+        _hs.ingest_period("2026-09-30", fetcher=_h_boom)
+        _h_err = ""
+    except _HNumError as _exc:
+        _h_err = str(_exc)
+    check("拉取失败·包装为 HolderError 并保留原因", "boom" in _h_err, True)
+    _h_p_after_fail = _hs.get_period("2026-09-30")
+    _hconn = sqlite3.connect(_tmp_h)
+    _h_fail_runs = _hconn.execute(
+        "SELECT COUNT(*) FROM holder_ingest_run WHERE end_date='2026-09-30' AND status='failed'"
+    ).fetchone()[0]
+    _hconn.close()
+    check("拉取失败·不破坏已有数据与状态",
+          (_h_p_after_fail.raw_rows, _h_p_after_fail.state, _h_fail_runs),
+          (12, "collecting", 1))
+
+    check("封存·设置成功", _hs.set_frozen("2026-09-30", True), True)
+    check("封存·状态与标记", (_hs.get_period("2026-09-30").state,
+                              _hs.get_period("2026-09-30").frozen), ("frozen", 1))
+    _h_batch3 = list(_h_batch2) + [
+        _HRaw("000001.SZ", "2026-09-30", "2026-12-01", 420000),
+    ]
+    _rq3_frozen = _hs.ingest_period(
+        "2026-09-30", fetcher=lambda _end: _HFetchResult(list(_h_batch3), 2)
+    )
+    check("封存后刷新·保持封存并标记封存后新修订",
+          (_rq3_frozen.period.state, _rq3_frozen.period.frozen,
+           _rq3_frozen.period.new_after_freeze, _rq3_frozen.period.state_label),
+          ("frozen", 1, 1, "已封存·有修订"))
+    check("封存后刷新·修订照常记日志", (_rq3_frozen.revisions_added,
+                                        len(_hs.revisions("2026-09-30"))), (1, 2))
+    _rq3_frozen2 = _hs.ingest_period(
+        "2026-09-30", fetcher=lambda _end: _HFetchResult(list(_h_batch3), 2)
+    )
+    check("封存后重复刷新·无变化保留新修订标记",
+          (_rq3_frozen2.rows_inserted, _rq3_frozen2.revisions_added,
+           _rq3_frozen2.period.new_after_freeze),
+          (0, 0, 1))
+    check("重开·回到采集中并清理稳定计数",
+          (_hs.set_frozen("2026-09-30", False),
+           _hs.get_period("2026-09-30").state,
+           _hs.get_period("2026-09-30").frozen,
+           _hs.get_period("2026-09-30").new_after_freeze,
+           _hs.get_period("2026-09-30").no_change_streak,
+           _hs.get_period("2026-09-30").stable_since),
+          (True, "collecting", 0, 0, 0, ""))
+
+    # 先空后补（fill_null）与同值再公告（不记修订）
+    _hs.ingest_period(
+        "2026-06-30",
+        fetcher=lambda _end: _HFetchResult([_HRaw("000010.SZ", "2026-06-30", "2026-08-01", None)], 1),
+    )
+    _r6_fill = _hs.ingest_period(
+        "2026-06-30",
+        fetcher=lambda _end: _HFetchResult([
+            _HRaw("000010.SZ", "2026-06-30", "2026-08-01", None),
+            _HRaw("000010.SZ", "2026-06-30", "2026-08-20", 12345),
+        ], 1),
+    )
+    _rev6 = _hs.revisions("2026-06-30")
+    check("空值补数·旧空→新值记 fill_null",
+          (_r6_fill.revisions_added, [(r.old_ann_date, r.old_num, r.new_ann_date, r.new_num, r.kind)
+                                      for r in _rev6]),
+          (1, [("2026-08-01", None, "2026-08-20", 12345, "fill_null")]))
+    _r6_same = _hs.ingest_period(
+        "2026-06-30",
+        fetcher=lambda _end: _HFetchResult([
+            _HRaw("000010.SZ", "2026-06-30", "2026-08-01", None),
+            _HRaw("000010.SZ", "2026-06-30", "2026-08-20", 12345),
+            _HRaw("000010.SZ", "2026-06-30", "2026-09-01", 12345),
+        ], 1),
+    )
+    check("同值再公告·不新增修订但版本 +1",
+          (_r6_same.revisions_added, len(_hs.revisions("2026-06-30")),
+           _hs.as_of("2026-06-30", "2026-12-31").get("000010.SZ")),
+          (0, 1, (12345, "2026-09-01")))
+
+    # ---- 两期对比行 + 页面筛选（独立临时库，固定 2026-12-18）
+    _tmp_h2 = _tmp("selfcheck_holders_change.db")
+    for _ext in ("", "-wal", "-shm"):
+        if os.path.exists(_tmp_h2 + _ext):
+            os.remove(_tmp_h2 + _ext)
+    _hs2 = _HStore(_tmp_h2, now_fn=_h_now)
+    _hs2.ingest_period(
+        "2026-06-30",
+        fetcher=lambda _end: _HFetchResult([
+            _HRaw("000001.SZ", "2026-06-30", "2026-08-10", 500),
+            _HRaw("000002.SZ", "2026-06-30", "2026-08-10", 500),
+            _HRaw("000004.SZ", "2026-06-30", "2026-08-10", 50),
+            _HRaw("000005.SZ", "2026-06-30", "2026-08-10", 100),
+            _HRaw("920001.BJ", "2026-06-30", "2026-08-10", 100),
+        ], 1),
+    )
+    _hs2.ingest_period(
+        "2026-09-30",
+        fetcher=lambda _end: _HFetchResult([
+            _HRaw("000001.SZ", "2026-09-30", "2026-10-20", 400),
+            _HRaw("000002.SZ", "2026-09-30", "2026-10-20", 500),
+            _HRaw("000003.SZ", "2026-09-30", "2026-10-20", 300),
+            _HRaw("000004.SZ", "2026-09-30", "2026-10-20", 150),
+            _HRaw("000005.SZ", "2026-09-30", "2026-10-20", None),
+            _HRaw("920001.BJ", "2026-09-30", "2026-10-20", 120),
+        ], 1),
+    )
+    _hrows = _hs2.build_change_rows("2026-09-30", "2026-06-30", include_bj=False, with_industry=False)
+    _hby = {r.code: r for r in _hrows}
+    check("对比行·默认剔除北交所", sorted(_hby), ["000001", "000002", "000003", "000004", "000005"])
+    check("对比行·减少（-20%）不标异常",
+          (_hby["000001"].cur_num, _hby["000001"].prev_num, _hby["000001"].change_num,
+           _hby["000001"].pct, _hby["000001"].abnormal, _hby["000001"].note),
+          (400, 500, -100, -20.0, False, ""))
+    check("对比行·持平（0%）不标异常",
+          (_hby["000002"].change_num, _hby["000002"].pct, _hby["000002"].abnormal), (0, 0.0, False))
+    check("对比行·上期缺失标异常",
+          (_hby["000003"].change_num, _hby["000003"].pct, _hby["000003"].abnormal,
+           _hby["000003"].note),
+          (None, None, True, "异常：上期缺失"))
+    check("对比行·上期<100 户与 |变化率|>100% 双标记",
+          (_hby["000004"].change_num, _hby["000004"].pct, _hby["000004"].note),
+          (100, 200.0, "异常：上期<100户 · |变化率|>100%"))
+    check("对比行·本期缺失标异常",
+          (_hby["000005"].cur_num, _hby["000005"].change_num, _hby["000005"].abnormal,
+           _hby["000005"].note),
+          (None, None, True, "异常：本期缺失"))
+    check("对比行·日期与公告日溯源",
+          (_hby["000001"].end_date, _hby["000001"].prev_end_date,
+           _hby["000001"].cur_ann_date, _hby["000001"].prev_ann_date),
+          ("2026-09-30", "2026-06-30", "2026-10-20", "2026-08-10"))
+    _hrows_bj = _hs2.build_change_rows("2026-09-30", "2026-06-30", include_bj=True, with_industry=False)
+    check("对比行·含北交所时多 1 只", (len(_hrows_bj), any(r.code == "920001" for r in _hrows_bj)),
+          (6, True))
+    _hrows_ind = _hs2.build_change_rows("2026-09-30", "2026-06-30", with_industry=True)
+    _hind = next(r for r in _hrows_ind if r.code == "000001")
+    check("对比行·申万名称与行业来自本地映射", (bool(_hind.name), bool(_hind.l1_name)), (True, True))
+
+    check("股东页·列数 11 且总宽 ≤1006", (len(_HCOL), sum(w for _k, _t, w in _HCOL) <= 1006),
+          (11, True))
+    check("股东页·展示格式（千分位/符号/百分号）",
+          (_h_fmt_int(1234567), _h_fmt_int(None), _h_fmt_signed(1234), _h_fmt_signed(-1234),
+           _h_fmt_signed(0), _h_fmt_pct(12.34), _h_fmt_pct(-9.806), _h_fmt_pct(0), _h_fmt_pct(None)),
+          ("1,234,567", "—", "+1,234", "-1,234", "0", "+12.34%", "-9.81%", "0.00%", "—"))
+    check("股东页·导出数值列不带千分位/百分号",
+          (_h_exp(_hby["000001"], "cur_num"), _h_exp(_hby["000001"], "change_num"),
+           _h_exp(_hby["000001"], "pct"), _h_exp(_hby["000003"], "prev_num"),
+           _h_exp(_hby["000004"], "note")),
+          ("400", "-100", "-20.00", "", "异常：上期<100户 · |变化率|>100%"))
+    _hc = _HCrit(exclude_abnormal=True)
+    check("股东条件·默认无附加条件", (_hc.is_noop(), _hc.label()), (True, ""))
+    check("股东条件·默认排除异常与变化率闭区间边界",
+          (_hc.match(_hby["000004"]) is False,
+           _HCrit(pct_min=-20.0, pct_max=-20.0, exclude_abnormal=False).match(_hby["000001"]),
+           _HCrit(pct_min=-20.0, pct_max=-20.0, exclude_abnormal=False).match(_hby["000002"])),
+          (True, True, False))
+    check("股东条件方向·减少/增加/持平/缺失",
+          (_HCrit(direction="down", exclude_abnormal=False).match(_hby["000001"]),
+           _HCrit(direction="up", exclude_abnormal=False).match(_hby["000004"]),
+           _HCrit(direction="flat", exclude_abnormal=False).match(_hby["000002"]),
+           _HCrit(direction="flat", exclude_abnormal=False).match(_hby["000003"])),
+          (True, True, True, False))
+    _hp_type = type(_hs2.get_period("2026-09-30"))
+    check("股东警示·采集中/部分披露/封存有新修订/稳定无警示",
+          ("披露中，对比结果暂不稳定" in _h_warn(
+              _hp_type("2026-09-30", "Q3", 2026, "2026-10-31", raw_rows=10, valid_shsz=5,
+                       state="collecting"), None),
+           "部分披露，不建议横向对比" in _h_warn(
+               None, _hp_type("2026-11-30", "PARTIAL", 2026, "", raw_rows=10, valid_shsz=5,
+                               state="collecting")),
+           "新修订" in _h_warn(
+               _hp_type("2026-09-30", "Q3", 2026, "2026-10-31", raw_rows=10, valid_shsz=5,
+                        state="frozen", frozen=1, new_after_freeze=1), None),
+           _h_warn(_hs2.get_period("2026-09-30"), None)),
+          (True, True, True, ""))
+
+    # ---- 股东变化页（注入临时库；默认不联网）
+    _orig_default_store = _hp_mod.default_store
+    _hp_mod.default_store = lambda: _hs2
+    _hpage = _HoldersPage()
+    check("股东页·默认选中最近两期（默认对不可用时回退）",
+          (_hpage._cur_end, _hpage._prev_end), ("2026-09-30", "2026-06-30"))
+    check("股东页·期次下拉文案含类型/状态/覆盖",
+          _hpage.cb_cur.currentText(), "2026-09-30 · 三季报 · 已稳定 · 沪深 4 只")
+    check("股东页·默认排除异常值（命中 2 / 5）",
+          (len(_hpage._rows_all), len(_hpage._rows_filtered),
+           [r.code for r in _hpage._rows_view]),
+          (5, 2, ["000001", "000002"]))
+    check("股东页·提示行统计（命中/日期/减少/增加/持平）", _hpage.lb_hint.text(),
+          "命中 2 / 5 只 · 2026-09-30 vs 2026-06-30 · 减少 1 / 增加 0 / 持平 1")
+    check("股东页·表标题与状态栏",
+          (_hpage.lb_stat.text(), _hpage.status_payload()),
+          ("命中 2 / 5 只",
+           {"label": "股东户数", "snap_at": "2026-09-30 vs 2026-06-30",
+            "rows": 5, "hits": 2, "criteria": ""}))
+    check("股东页·稳定期无警示（warnHint 隐藏）",
+          (_hpage.lb_warn.objectName(), _hpage.lb_warn.isHidden()), ("warnHint", True))
+    check("股东页·表格模型展示与行序号",
+          (_hpage.model.rowCount(), _hpage.model.headerData(0, Qt.Vertical, Qt.DisplayRole),
+           _hpage.model.data(_hpage.model.index(0, 2), Qt.DisplayRole),
+           _hpage.model.data(_hpage.model.index(0, 4), Qt.DisplayRole),
+           _hpage.model.data(_hpage.model.index(0, 5), Qt.DisplayRole)),
+          (2, "1", "400", "-100", "-20.00%"))
+    check("股东页·颜色：减少红 / 持平灰",
+          (_hpage.model.data(_hpage.model.index(0, 5), Qt.ForegroundRole).name(),
+           _hpage.model.data(_hpage.model.index(1, 5), Qt.ForegroundRole).name()),
+          ("#c62828", "#5f6368"))
+    _hm2 = _HModel()
+    _hm2.set_rows(_hrows[:2], offset=200)
+    check("股东页·分页偏移行序号从 201 起", _hm2.headerData(0, Qt.Vertical, Qt.DisplayRole), "201")
+
+    _hpage.chk_excl.setChecked(False)
+    check("股东页·取消排除异常值后 5 只全显",
+          ([r.code for r in _hpage._rows_filtered], _hpage._criteria.label(),
+           _hpage.status_payload()["criteria"]),
+          (["000001", "000002", "000003", "000004", "000005"], "含异常值", "含异常值"))
+    check("股东页·取消排除后统计（减少/增加/持平）", _hpage.lb_hint.text(),
+          "命中 5 / 5 只 · 2026-09-30 vs 2026-06-30 · 减少 1 / 增加 1 / 持平 1")
+
+    for _val, _expect_codes in (("down", ["000001"]), ("up", ["000004"]), ("flat", ["000002"])):
+        _hpage.cb_dir.setCurrentIndex(_hpage.cb_dir.findData(_val))
+        check(f"股东页·户数变化方向 {_val}", [r.code for r in _hpage._rows_filtered], _expect_codes)
+    _hpage.cb_dir.setCurrentIndex(0)
+
+    _hpage.ed_pct_min.setText("-20")
+    _hpage.ed_pct_max.setText("-20")
+    check("股东页·变化率闭区间边界 (-20, -20)",
+          [r.code for r in _hpage._rows_filtered], ["000001"])
+    _hpage.ed_pct_min.clear()
+    _hpage.ed_pct_max.clear()
+
+    _hpage.ed_kw.setText("000002")
+    check("股东页·关键词匹配代码", [r.code for r in _hpage._rows_filtered], ["000002"])
+    _hname = next((r.name for r in _hpage._rows_all if r.name), "")
+    if _hname:
+        _hpage.ed_kw.setText(_hname[:2])
+        check("股东页·关键词匹配名称", any(r.name == _hname for r in _hpage._rows_filtered), True)
+    _hpage.ed_kw.clear()
+
+    _hpage.btn_reset.click()
+    check("股东页·重置恢复默认条件",
+          (len(_hpage._rows_filtered), _hpage._criteria.label(), _hpage.chk_excl.isChecked(),
+           _hpage.cb_l1.currentIndex(), _hpage.cb_dir.currentIndex(), _hpage.ed_kw.text(),
+           _hpage.lb_hint.text()),
+          (2, "", True, 0, 0, "", "条件已重置 · 共 5 只"))
+
+    _hl1_row = next((r for r in _hpage._rows_all if r.l1_code and not r.abnormal), None)
+    if _hl1_row is not None:
+        _hl1_idx = _hpage.cb_l1.findData(_hl1_row.l1_code)
+        _hpage.cb_l1.setCurrentIndex(_hl1_idx)
+        _hl2_n = len(get_map().l2_options(_hl1_row.l1_code, with_count=False))
+        _hl1_expect = {r.code for r in _hpage._rows_all
+                       if r.l1_code == _hl1_row.l1_code and not r.abnormal}
+        check("股东页·一级行业筛选与二级联动收敛",
+              (_hpage.cb_l2.count() == _hl2_n + 1,
+               {r.code for r in _hpage._rows_filtered} == _hl1_expect,
+               _hl1_row.l1_name in _hpage._criteria.label()),
+              (True, True, True))
+        _hpage.btn_reset.click()
+    check("股东页·重置后二级恢复全量",
+          _hpage.cb_l2.count() == len(get_map().l2_options("", with_count=False)) + 1, True)
+
+    _hpage._on_header_clicked(5)   # 变化率列：当前升序 → 切降序
+    check("股东页·表头点击切换降序", [r.code for r in _hpage._rows_view], ["000002", "000001"])
+    _hpage._on_header_clicked(5)   # 切回升序（默认）
+    check("股东页·表头再点回升序", [r.code for r in _hpage._rows_view], ["000001", "000002"])
+
+    _exp_h = _tmp("selfcheck_holders.csv")
+    _h_out = _hpage.export_csv(_exp_h)
+    with open(_exp_h, "r", encoding="utf-8-sig", newline="") as _fh:
+        _h_csv = list(_csv.reader(_fh))
+    check("股东页·CSV 导出路径与 BOM", (_h_out == _exp_h, Path(_exp_h).read_bytes()[:3]),
+          (True, b"\xef\xbb\xbf"))
+    check("股东页·CSV 表头为 11 列中文标题",
+          _h_csv[0], [label for _key, label, _w in _HCOL])
+    check("股东页·CSV 行数与排序一致",
+          [r[0] for r in _h_csv[1:]], ["000001", "000002"])
+    check("股东页·CSV 数值列为纯数字/空",
+          (_h_csv[1][2], _h_csv[1][3], _h_csv[1][4], _h_csv[1][5], _h_csv[1][6], _h_csv[1][7],
+           _h_csv[1][10]),
+          ("400", "500", "-100", "-20.00", "2026-09-30", "2026-10-20", ""))
+
+    _hpage.cb_cur.setCurrentIndex(_hpage.cb_cur.findData("2026-06-30"))
+    check("股东页·切换报告期自动让开对比期",
+          (_hpage._cur_end, _hpage._prev_end), ("2026-06-30", "2026-09-30"))
+    check("股东页·切换后按新两期重建对比行",
+          (len(_hpage._rows_all), {r.code for r in _hpage._rows_all}),
+          (4, {"000001", "000002", "000004", "000005"}))
+    _hpage.cb_cur.setCurrentIndex(_hpage.cb_cur.findData("2026-09-30"))
+    check("股东页·切回默认对比对",
+          (_hpage._cur_end, _hpage._prev_end, len(_hpage._rows_all)),
+          ("2026-09-30", "2026-06-30", 5))
+    _hpage.read_local()
+    check("股东页·读取本地零请求提示",
+          (_hpage.lb_hint.text().startswith("已读取本地"), len(_hpage._rows_filtered)),
+          (True, 2))
+
+    # 空库页面：空态引导 + 占位期次下拉
+    _tmp_he = _tmp("selfcheck_holders_empty.db")
+    for _ext in ("", "-wal", "-shm"):
+        if os.path.exists(_tmp_he + _ext):
+            os.remove(_tmp_he + _ext)
+    _he = _HStore(_tmp_he, now_fn=_h_now)
+    _he.ensure_schema()
+    _hp_mod.default_store = lambda: _he
+    _hempty = _HoldersPage()
+    check("股东页·空库空态与拉取引导",
+          (len(_hempty._rows_all), _hempty.lb_stat.text(),
+           "尚未拉取" in _hempty.lb_hint.text(), "拉取数据" in _hempty.lb_hint.text()),
+          (0, _HoldersPage.EMPTY_STAT, True, True))
+    check("股东页·空库期次下拉仍有近期季末占位",
+          (_hempty.cb_cur.count() >= 2, _hempty.cb_prev.count() >= 2, _hempty._cur_end != ""),
+          (True, True, True))
+    check("股东页·空库状态栏 rows=0 且无警示",
+          (_hempty.status_payload()["rows"], _hempty.lb_warn.isHidden()), (0, True))
+    _hempty.deleteLater()
+    _hp_mod.default_store = _orig_default_store
+
+    # 后台拉取线程（注入 fake fetcher，逐期入库）
+    _tmp_hw = _tmp("selfcheck_holders_worker.db")
+    for _ext in ("", "-wal", "-shm"):
+        if os.path.exists(_tmp_hw + _ext):
+            os.remove(_tmp_hw + _ext)
+    _hw_res = []
+    _hworker = _HFetchWorker(
+        _tmp_hw, ["2026-06-30", "2026-09-30"],
+        fetcher=lambda end: _HFetchResult([_HRaw("000001.SZ", end, "2026-10-20", 400)], 1),
+    )
+    _hworker.done.connect(lambda r: _hw_res.append(r))
+    _hworker.run()
+    _hw_store = _HStore(_tmp_hw, now_fn=_h_now)
+    check("股东拉取线程·逐期入库并外发结果",
+          ([r.end_date for r in _hw_res[0]] if _hw_res else [],
+           len(_hw_store.list_periods(only_fetched=True))),
+          (["2026-06-30", "2026-09-30"], 2))
+
+    # ---- 报告期管理对话框与修订日志
+    _hdlg = _HPeriodDialog(_hs)
+    check("报告期对话框·期次表列数/行数",
+          (_hdlg.model.columnCount(), _hdlg.model.rowCount()),
+          (len(_HD_PERIOD_COL), len(_hs.list_periods())))
+    check("报告期对话框·默认停在最近已拉取期",
+          (_hdlg._selected() is not None, _hdlg._selected().end_date if _hdlg._selected() else ""),
+          (True, "2026-09-30"))
+    _hd_row = next(i for i, p in enumerate(_hdlg._periods) if p.end_date == "2026-09-30")
+    _hdlg._select_row(_hd_row)
+    _hdlg._sync_buttons()
+    check("报告期对话框·选中已拉取期的按钮文案",
+          (_hdlg._selected().end_date, _hdlg.btn_freeze.text(), _hdlg.btn_fetch.text()),
+          ("2026-09-30", "封存", "刷新该期"))
+    _hd_unfetched = next(p for p in _hdlg._periods if p.raw_rows == 0)
+    check("报告期对话框·未拉取期单元格",
+          (_hd_period_cell(_hd_unfetched, "state"), _hd_period_cell(_hd_unfetched, "coverage"),
+           _hd_period_cell(_hd_unfetched, "multi")),
+          ("未拉取", "—", "—"))
+    _hd_sig = []
+    _hdlg.periods_changed.connect(lambda: _hd_sig.append(1))
+    _hdlg._on_toggle_freeze()
+    check("报告期对话框·封存生效并外发信号",
+          (_hs.get_period("2026-09-30").state, _hdlg.btn_freeze.text(), len(_hd_sig),
+           "已封存" in _hdlg.lb_hint.text()),
+          ("frozen", "重开", 1, True))
+    _hdlg._on_toggle_freeze()
+    _hd_row = next(i for i, p in enumerate(_hdlg._periods) if p.end_date == "2026-09-30")
+    check("报告期对话框·重开回采集并刷新期次表",
+          (_hs.get_period("2026-09-30").state, _hdlg.btn_freeze.text(), len(_hd_sig),
+           _hdlg.model.data(_hdlg.model.index(_hd_row, 3), Qt.DisplayRole),
+           _hdlg.model.data(_hdlg.model.index(_hd_row, 4), Qt.DisplayRole)),
+          ("collecting", "封存", 2, "采集中", "沪深 4 只"))
+    _hd_revs = _hs.revisions("2026-09-30")
+    _hrev_model = _HRevisionModel(_hd_revs)
+    check("修订模型·列数/行数/最新在前",
+          (_hrev_model.columnCount(), _hrev_model.rowCount(), _hd_revs[0].new_num),
+          (len(_HD_REV_COL), 2, 420000))
+    check("修订模型·类型中文与数值千分位",
+          (_hrev_model.data(_hrev_model.index(0, 6), Qt.DisplayRole),
+           _hrev_model.data(_hrev_model.index(0, 5), Qt.DisplayRole),
+           _hrev_model.data(_hrev_model.index(0, 4), Qt.DisplayRole)),
+          ("数值修订", "420,000", "2026-12-01"))
+    _hrev_dlg = _HRevisionDialog("2026-09-30", _hd_revs)
+    check("修订日志对话框·表行数与标题",
+          (_hrev_dlg.model.rowCount(), "2026-09-30" in _hrev_dlg.windowTitle()), (2, True))
+    _hrev_dlg.deleteLater()
+    _hdlg.deleteLater()
+    _hpage.deleteLater()
 
     for ext in ("", "-wal", "-shm"):
         if os.path.exists(tmp_old + ext):

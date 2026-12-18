@@ -61,6 +61,7 @@ TARGET_LABELS: dict[str, str] = {
     "rating": "诊股评分",
     "tsdaily": "每日指标",
     "swquote": "全市场实时行情",
+    "screen": "股票筛选",
 }
 
 
