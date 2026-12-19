@@ -3228,6 +3228,8 @@ def main() -> int:
           (len(_cmp_dup), [r.change_state for r in _cmp_dup], [r.change_amount for r in _cmp_dup]),
           (2, ["增持", "增持"], [10.0, 10.0]))
     check("十大股东·未合并同名两行备注", [r.note for r in _cmp_dup], ["同名重复", "同名重复"])
+    check("十大股东·compare_boards 回填 prev_rank（同名合并行同取上期名次）",
+          [r.prev_rank for r in _cmp_dup], [1, 1])
     _folded = top10_mod.merge_board_rows(_cur_dup.rows, {"同名"})
     check("十大股东·手工合并折叠为一行",
           (len(_folded), _folded[0].hold_amount, _folded[0].merged_rows, _folded[0].holder_type),
@@ -3401,18 +3403,27 @@ def main() -> int:
     t10p = top10_page_mod.Top10Page(store=t10store)
     t10p._last_activate = 0.0
     check("十大股东页·初始视角为单股", t10p._view, "stock")
-    check("十大股东页·单股 10 列", t10p.model.columnCount(), 10)
+    check("十大股东页·单股 12 列", t10p.model.columnCount(), 12)
     check("十大股东页·单股列键", t10p.COL_KEYS, top10_page_mod.STOCK_COL_KEYS)
-    check("十大股东页·单股列宽合计 994",
-          sum(t10p.table.columnWidth(i) for i in range(10)), 994)
+    check("十大股东页·单股列键顺序（排名/名次变化/名称/类型/本期/上期/变动/变动比例%/持股比例%/流通% /状态/备注）",
+          tuple(t10p.COL_KEYS),
+          ("rank", "rank_change", "holder_name", "holder_type", "cur_amount", "prev_amount",
+           "change_amount", "change_pct", "hold_ratio", "hold_float_ratio",
+           "change_state", "note"))
+    check("十大股东页·单股列宽合计 1004 ≤ 面板内宽 1006",
+          sum(t10p.table.columnWidth(i) for i in range(12)), 1004)
+    check("十大股东页·单股初始档案条=未选股提示 / KPI 空 / 均可见",
+          (t10p.lb_profile.text(), t10p.lb_kpi.text(),
+           t10p.lb_profile.isHidden(), t10p.lb_kpi.isHidden()),
+          (top10_page_mod.NO_STOCK_TEXT, "", False, False))
     check("十大股东页·初始空态提示", t10p.lb_hint.text(), top10_page_mod.NO_STOCK_TEXT)
     check("十大股东页·初始空态标题", t10p.lb_stat.text(), "本地暂无数据 · 等待拉取或读库")
     check("十大股东页·初始状态载荷",
           (t10p.status_payload()["label"], t10p.status_payload()["unit"],
            t10p.status_payload()["rows"], t10p.status_payload()["hits"],
            t10p.status_payload()["criteria"]), ("十大股东", "名", 0, 0, ""))
-    check("十大股东页·排序下拉 10 项且默认本期持股", (t10p.cb_sort.count(), t10p.cb_sort.currentData()),
-          (10, "cur_amount"))
+    check("十大股东页·排序下拉 12 项且默认本期持股", (t10p.cb_sort.count(), t10p.cb_sort.currentData()),
+          (12, "cur_amount"))
     check("十大股东页·默认筛选栈为单股", t10p.stack_filters.currentIndex(), 0)
     # S4 起回填有真实行为：三枚按钮只在跨股视角出现（单股隐藏）
     check("十大股东页·单股视角回填按钮隐藏（S4：仅跨股可见）",
@@ -3469,6 +3480,40 @@ def main() -> int:
            _by_name["股东9"].prev_amount), ("退出前十", None, None, 9991000.0))
     check("十大股东页·同额并列备注", (_by_name["股东2"].note, _by_name["股东3"].note),
           ("名次并列", "名次并列"))
+    # P1：prev_rank 回填 + 名次变化 / 变动比例派生
+    check("十大股东页·prev_rank 回填（股东1=1 / 新进=None / 退出股东=9）",
+          (_by_name["股东1"].prev_rank, _by_name["新进股东"].prev_rank,
+           _by_name["股东9"].prev_rank), (1, None, 9))
+    check("十大股东页·名次变化（持平 / 新进 / 退出 / ↓1）",
+          (_by_name["股东1"].rank_change, _by_name["新进股东"].rank_change,
+           _by_name["股东9"].rank_change, _by_name["股东8"].rank_change),
+          ("持平", "新进", "退出", "↓1"))
+    check("十大股东页·名次变化显示 / 导出（缺失导出留空）",
+          (top10_page_mod.display_text(_by_name["股东8"], "rank_change"),
+           top10_page_mod.export_cell(_by_name["股东8"], "rank_change"),
+           top10_page_mod.export_cell(_by_name["股东9"], "rank_change"),
+           top10_page_mod.export_cell(_by_name["新进股东"], "change_pct")),
+          ("↓1", "↓1", "退出", ""))
+    check("十大股东页·变动比例%（+20.01 / -9.98 / 新进— / 退出—）",
+          (top10_page_mod.display_text(_by_name["股东1"], "change_pct"),
+           top10_page_mod.display_text(_by_name["股东2"], "change_pct"),
+           top10_page_mod.display_text(_by_name["新进股东"], "change_pct"),
+           top10_page_mod.display_text(_by_name["股东9"], "change_pct")),
+          ("+20.01%", "-9.98%", "—", "—"))
+    check("十大股东页·变动比例导出两位小数值（无 % 无 +）",
+          (top10_page_mod.export_cell(_by_name["股东1"], "change_pct"),
+           top10_page_mod.export_cell(_by_name["股东2"], "change_pct")),
+          ("20.01", "-9.98"))
+    check("十大股东页·名次变化着色（↓1 绿 / 新进 红 / 退出 绿）",
+          (top10_page_mod.foreground(_by_name["股东8"], "rank_change") is top10_page_mod.GREEN,
+           top10_page_mod.foreground(_by_name["新进股东"], "rank_change") is top10_page_mod.RED,
+           top10_page_mod.foreground(_by_name["股东9"], "rank_change") is top10_page_mod.GREEN),
+          (True, True, True))
+    check("十大股东页·变动比例着色（增持红 / 减持绿 / 新进缺失浅灰）",
+          (top10_page_mod.foreground(_by_name["股东1"], "change_pct") is top10_page_mod.RED,
+           top10_page_mod.foreground(_by_name["股东2"], "change_pct") is top10_page_mod.GREEN,
+           top10_page_mod.foreground(_by_name["新进股东"], "change_pct") is top10_page_mod.MUTED),
+          (True, True, True))
     check("十大股东页·单股无多公告警示", t10p.lb_warn.isHidden(), True)
     check("十大股东页·默认排序本期持股降序",
           (t10p._sort_key, t10p._sort_desc, t10p.cb_sort.currentData()), ("cur_amount", True, "cur_amount"))
@@ -3499,8 +3544,91 @@ def main() -> int:
     check("十大股东页·着色：备注琥珀/缺失浅灰",
           (top10_page_mod.foreground(_by_name["股东2"], "note") is top10_page_mod.WARN,
            top10_page_mod.foreground(_by_name["股东9"], "cur_amount") is top10_page_mod.MUTED), (True, True))
-    check("十大股东页·显示文本透传模型", t10p.model.data(t10p.model.index(0, 3), Qt.DisplayRole), "12,000,000")
-    check("十大股东页·模型表头", t10p.model.headerData(3, Qt.Horizontal), "本期持股(股)")
+    _COL_CUR = t10p.COL_KEYS.index("cur_amount")
+    check("十大股东页·显示文本透传模型", t10p.model.data(t10p.model.index(0, _COL_CUR), Qt.DisplayRole), "12,000,000")
+    check("十大股东页·模型表头", t10p.model.headerData(_COL_CUR, Qt.Horizontal), "本期持股(股)")
+
+    # ---- P0：单股档案条 / KPI 摘要条 / 表头与全列 tooltip ----
+    _prof_exp = (
+        "600519 贵州茅台 · 行业 食品饮料 / 白酒Ⅱ · 十大流通股东 · "
+        "本期 2026-09-30（公告 2026-10-30） vs 对比期 2026-06-30（公告 2026-07-30） · "
+        "本地 4 期 · 本期覆盖 样本 3 只"
+    )
+    check("单股档案条·股名/行业/口径/两期+公告日/本地期数/覆盖",
+          t10p.lb_profile.text(), _prof_exp)
+    check("单股档案条·tooltip 与文本一致", t10p.lb_profile.toolTip(), _prof_exp)
+    _kpi_exp = (
+        "本期合计 64,000,000 股 · 占比合计 10.00% · 流通合计 5.00% · "
+        "较上期 -35,945,000（-35.96%） · 集中度 前3 3.00% / 前5 5.00% · "
+        "新进 1 / 增持 1 / 减持 8 / 不变 0 / 退出 1"
+    )
+    check("单股 KPI 摘要条·合计/较上期/集中度/状态计数", t10p.lb_kpi.text(), _kpi_exp)
+    check("单股 KPI·tooltip 含口径声明（不受筛选影响）",
+          "不受关键词 / 类型 / 状态筛选影响" in t10p.lb_kpi.toolTip(), True)
+    t10p.ed_kw.setText("新进")
+    app.processEvents()
+    check("单股 KPI·筛选后仍按全榜计算", t10p.lb_kpi.text(), _kpi_exp)
+    t10p.ed_kw.setText("")
+    app.processEvents()
+    _tip_pct = t10p.model.headerData(
+        t10p.COL_KEYS.index("change_pct"), Qt.Horizontal, Qt.ToolTipRole) or ""
+    _tip_rc = t10p.model.headerData(
+        t10p.COL_KEYS.index("rank_change"), Qt.Horizontal, Qt.ToolTipRole) or ""
+    _tip_note = t10p.model.headerData(
+        t10p.COL_KEYS.index("note"), Qt.Horizontal, Qt.ToolTipRole) or ""
+    check("单股表头 tooltip·12 列全有且含口径关键（变动比例∩上期∩±100% / 名次变化∩对比期 / 备注∩标注）",
+          ([bool(t10p.model.headerData(_c, Qt.Horizontal, Qt.ToolTipRole)) for _c in range(12)],
+           "上期" in _tip_pct, "±100%" in _tip_pct, "对比期" in _tip_rc, "名次并列" in _tip_note),
+          ([True] * 12, True, True, True, True))
+    _tip0 = t10p.model.data(t10p.model.index(0, 0), Qt.ToolTipRole) or ""
+    check("单股行 tooltip·全列非空且含名次/两期变动/公告日/比例",
+          ([bool(t10p.model.data(t10p.model.index(0, _c), Qt.ToolTipRole)) for _c in range(12)],
+           "本期第 1 名" in _tip0, "对比期第 1 名" in _tip0, "持平" in _tip0,
+           "本期公告 2026-10-30" in _tip0, "对比期公告 2026-07-30" in _tip0,
+           "较上期 +2,001,000（+20.01%）" in _tip0),
+          ([True] * 12, True, True, True, True, True, True))
+    check("单股行 tooltip·新进行无名次变化比例 / 退出行标退出",
+          ("新进" in (t10p.model.data(t10p.model.index(
+              next(_i for _i, _r in enumerate(t10p._rows_view)
+                   if _r.holder_name == "新进股东"), 0), Qt.ToolTipRole) or ""),
+           "退出" in (t10p.model.data(t10p.model.index(
+               next(_i for _i, _r in enumerate(t10p._rows_view)
+                    if _r.holder_name == "股东9"), 0), Qt.ToolTipRole) or "")),
+          (True, True))
+    # KPI / 派生字段边界（合成行）
+    _syn_up = top10_mod.StockCompareRow(
+        holder_name="上移", rank=2, prev_rank=5, cur_amount=120.0, prev_amount=100.0,
+        change_amount=20.0, change_state="增持")
+    _syn_np = top10_mod.StockCompareRow(
+        holder_name="无对比", rank=3, cur_amount=50.0, change_state="未对比")
+    _syn_zero = top10_mod.StockCompareRow(
+        holder_name="上期零", rank=4, prev_rank=4, cur_amount=10.0, prev_amount=0.0,
+        change_amount=10.0, change_state="增持")
+    check("StockCompareRow·名次上升 ↑3 / 未对比 — / 零基数不算比例",
+          (_syn_up.rank_change, _syn_up.change_pct, _syn_np.rank_change,
+           _syn_np.change_pct, _syn_zero.rank_change, _syn_zero.change_pct),
+          ("↑3", 20.0, "—", None, "持平", None))
+    _kpi_np = top10_page_mod.stock_kpi([_syn_np])
+    _kpi_np_txt = top10_page_mod.stock_kpi_text(_kpi_np)
+    check("单股 KPI·未对比：较上期 — / 无比例 / 计数未对比 1",
+          (_kpi_np.change_total, _kpi_np.change_pct, _kpi_np.none_count,
+           "较上期 —" in _kpi_np_txt, "未对比 1" in _kpi_np_txt),
+          (None, None, 1, True, True))
+    check("单股 KPI·空榜零值 / 文案空串",
+          (top10_page_mod.stock_kpi([]).names,
+           top10_page_mod.stock_kpi_text(top10_page_mod.stock_kpi([]))), (0, ""))
+    _kpi_dup = top10_page_mod.stock_kpi([
+        top10_mod.StockCompareRow(holder_name="同名", cur_amount=100.0, hold_ratio=1.0,
+                                  prev_amount=90.0, change_amount=10.0, change_state="增持"),
+        top10_mod.StockCompareRow(holder_name="同名", cur_amount=100.0, hold_ratio=1.0,
+                                  prev_amount=90.0, change_amount=10.0, change_state="增持"),
+        top10_mod.StockCompareRow(holder_name="乙", cur_amount=50.0, hold_ratio=0.5,
+                                  prev_amount=50.0, change_amount=0.0, change_state="不变"),
+    ])
+    check("单股 KPI·同名重复行只计一次（合计 150 非 250 / 计数仍按行）",
+          (_kpi_dup.names, _kpi_dup.cur_total, _kpi_dup.ratio_total,
+           _kpi_dup.add_count, _kpi_dup.flat_count, _kpi_dup.change_pct),
+          (2, 150.0, 1.5, 2, 1, 10.0 / 140.0 * 100.0))
 
     # 排序切换
     t10p.cb_sort.setCurrentIndex(t10p.cb_sort.findData("prev_amount"))
@@ -3510,6 +3638,13 @@ def main() -> int:
     check("十大股东页·点表头名称列默认升序", (t10p._sort_key, t10p._sort_desc), ("holder_name", False))
     t10p._on_header_clicked(t10p.COL_KEYS.index("holder_name"))
     check("十大股东页·再点同列翻转降序", (t10p._sort_key, t10p._sort_desc), ("holder_name", True))
+    t10p._on_header_clicked(t10p.COL_KEYS.index("change_pct"))
+    check("十大股东页·点变动比例列默认降序", (t10p._sort_key, t10p._sort_desc), ("change_pct", True))
+    check("十大股东页·按变动比例排序缺失置底",
+          (t10p._rows_view[0].holder_name, t10p._rows_view[-1].change_pct is None),
+          ("股东1", True))
+    t10p._on_header_clicked(t10p.COL_KEYS.index("rank_change"))
+    check("十大股东页·点名次变化列默认降序", (t10p._sort_key, t10p._sort_desc), ("rank_change", True))
     t10p._on_header_clicked(t10p.COL_KEYS.index("cur_amount"))
     check("十大股东页·点金额列回默认降序", (t10p._sort_key, t10p._sort_desc), ("cur_amount", True))
 
@@ -3619,9 +3754,16 @@ def main() -> int:
     with open(t10csv, "r", encoding="utf-8-sig") as _fh:
         _t10lines = _fh.read().splitlines()
     check("十大股东页·单股 CSV 行数（表头 + 11）", len(_t10lines), 12)
-    check("十大股东页·单股 CSV 表头",
-          _t10lines[0], "ts_code,排名,股东名称,股东类型,本期持股(股),上期持股(股),持股比例%,流通持股%,较上期变动(股),变动状态,备注")
-    check("十大股东页·单股 CSV 首行", _t10lines[1].startswith("600519.SH,1,股东1,机构,12000000,9999000,1.00,0.50,2001000,增持"), True)
+    check("十大股东页·单股 CSV 表头（自包含 8 列 + 12 列）",
+          _t10lines[0],
+          "ts_code,stock_name,industry,dataset,cur_end,prev_end,cur_ann_date,prev_ann_date,"
+          "排名,名次变化,股东名称,股东类型,本期持股(股),上期持股(股),较上期变动(股),"
+          "变动比例%,持股比例%,流通持股%,变动状态,备注")
+    check("十大股东页·单股 CSV 首行（自包含元信息 + 名次变化/两期/变动比例/状态）",
+          _t10lines[1].startswith(
+              "600519.SH,贵州茅台,食品饮料 / 白酒Ⅱ,十大流通股东,2026-09-30,2026-06-30,"
+              "2026-10-30,2026-07-30,1,持平,股东1,机构,12000000,9999000,2001000,20.01,"
+              "1.00,0.50,增持"), True)
     check("十大股东页·导出提示", "已导出 11 行" in t10p.lb_hint.text(), True)
     t10p.ed_kw.setText("新进")
     app.processEvents()
@@ -4963,13 +5105,13 @@ def main() -> int:
     app.processEvents()
     check("多股页·初始仍是单股视角（栈 0）",
           (t10m._view, t10m.stack_filters.currentIndex()), ("stock", 0))
-    check("多股页·视角按钮（多股 / 50 / chip / 入组 / tooltip 全市场·按期·双击·行=股票×股东）",
+    check("多股页·视角按钮（多股 / 50 / chip / 入组 / tooltip 全市场·按期·无「双击」·行=股票×股东）",
           (t10m.btn_view_multi.text(), t10m.btn_view_multi.width(),
            t10m.btn_view_multi.objectName(),
            t10m.btn_view_multi in t10m.view_group.buttons(),
            "全市场" in t10m.btn_view_multi.toolTip(),
            "按期" in t10m.btn_view_multi.toolTip(),
-           "双击" in t10m.btn_view_multi.toolTip(),
+           "双击" not in t10m.btn_view_multi.toolTip(),
            "行=股票×股东" in t10m.btn_view_multi.toolTip()),
           ("多股", 50, "chip", True, True, True, True, True))
     check("多股页·矩阵遗留全下线（btn_add_multi / 清单控件 / 计数 / 退出勾选）",
@@ -4983,14 +5125,16 @@ def main() -> int:
     check("多股页·切到多股视角（栈 2 / 选中）",
           (t10m._view, t10m.stack_filters.currentIndex(),
            t10m.btn_view_multi.isChecked()), ("multi", 2, True))
-    check("多股页·列 = MULTI_COLUMNS 10 列（总宽 946）+ 量词「行」",
+    check("多股页·列 = MULTI_COLUMNS 11 列（含行业，总宽 990 ≤ 内宽 1006）+ 量词「行」",
           (t10m.model.columnCount(), t10m.COL_KEYS == top10_page_mod.MULTI_COL_KEYS,
            t10m.COL_KEYS, sum(w for _k, _l, w in t10m.model._columns),
+           sum(w for _k, _l, w in t10m.model._columns) <= 1006,
            t10m.ROW_UNIT, t10m.status_payload()["unit"]),
-          (10, True,
-           ["stock_code", "stock_name", "holder_name", "holder_type", "hold_amount",
-            "hold_ratio", "hold_float_ratio", "hold_change", "rank", "ann_date"],
-           946, "行", "行"))
+          (11, True,
+           ["stock_code", "stock_name", "holder_name", "holder_type", "industry",
+            "hold_amount", "hold_ratio", "hold_float_ratio", "hold_change", "rank",
+            "ann_date"],
+           990, True, "行", "行"))
     check("多股页·分页选项 50–1000 无「全部」且默认 100",
           ([t10m.cb_page.itemText(i) for i in range(t10m.cb_page.count())],
            t10m.cb_page.currentText()),
@@ -5033,6 +5177,124 @@ def main() -> int:
           (sum(1 for r in t10m._rows_all
                if r.stock_code == "600817" and r.holder_name == "重复人"),
            _m7dup.dup_name, _m7dup.merged_rows), (2, True, 0))
+
+    # ---- 行业列（docs/37 方案 A2）：本地 SwMap 的申万一级 / 二级 → 「一级 / 二级」----
+    _m7sw = get_map()
+    _m7ind: dict[str, tuple[str, str]] = {}
+    for _r in t10m._rows_all:
+        _m7ind.setdefault(_r.stock_code, (_r.l1_name, _r.l2_name))
+    _m7ind_exp: dict[str, tuple[str, str]] = {}
+    for _c in ("000002", "600000", "600519", "600817"):
+        _e = _m7sw.get(_c)
+        _m7ind_exp[_c] = ((_e.l1_name or "", _e.l2_name or "") if _e else ("", ""))
+    check("多股行业·夹具 4 票行业取本地 SwMap（一级 / 二级，零请求，与映射表一致）",
+          (_m7ind, all(v[0] and v[1] for v in _m7ind.values())),
+          (_m7ind_exp, all(v[0] and v[1] for v in _m7ind_exp.values())))
+    # P2-4：字面锚点 —— 上面的期望值是从同一 get_map() 现取的（同源），若实现整列拿空/错位
+    # 两边会一起错；这里钉死本地映射表的已知字面值，防止「期望与实现同源」的 tautology。
+    check("多股行业·字面锚点（600000 银行 / 股份制银行Ⅱ；000002 房地产 / 房地产开发）",
+          (_m7ind["600000"][0], _m7ind["600000"][1],
+           _m7ind["000002"][0], _m7ind["000002"][1]),
+          ("银行", "股份制银行Ⅱ", "房地产", "房地产开发"))
+    _m7i_row = next(r for r in t10m._rows_all if r.stock_code == "600000")
+    _m7i_exp = f"{_m7ind_exp['600000'][0]} / {_m7ind_exp['600000'][1]}"
+    _m7i_tip = top10_page_mod._period_tip(_m7i_row, "stock_code")
+    check("多股行业·合并串「一级 / 二级」（行属性 / 显示 / 导出同串）+ 只映射到一侧也可展示",
+          (_m7i_row.industry,
+           top10_page_mod.display_text(_m7i_row, "industry"),
+           top10_page_mod.export_cell(_m7i_row, "industry"),
+           top10_page_mod.PeriodBoardRow(
+               ts_code="600000.SH", stock_code="600000",
+               l1_name=_m7ind_exp["600000"][0]).industry,
+           top10_page_mod.PeriodBoardRow(
+               ts_code="600000.SH", stock_code="600000",
+               l2_name=_m7ind_exp["600000"][1]).industry),
+          (_m7i_exp, _m7i_exp, _m7i_exp,
+           _m7ind_exp["600000"][0], _m7ind_exp["600000"][1]))
+    check("多股行业·行 tooltip 追加「行业 一级 / 二级」（缺失不加 / 原有信息不丢）",
+          (" · 行业 " + _m7i_exp in _m7i_tip,
+           f"公告日 {_m7i_row.ann_date} · 行业 {_m7i_exp}" in _m7i_tip,
+           "第 1 名 · 持股 " in _m7i_tip,
+           "行业" in top10_page_mod._period_tip(
+               top10_page_mod.PeriodBoardRow(
+                   ts_code="600003.SH", stock_code="600003", ann_date="2026-10-30",
+                   rank=1, holder_name="H1", holder_type="机构",
+                   hold_amount=1.0),
+               "stock_code")),
+          (True, True, True, False))
+    # 条件门（P2-4 说明）：600003 在本地映射表里当前无记录 → 仅在「确无映射」时验证缺映射
+    # 行为；若将来映射表补上 600003，本分支跳过而不是报错（缺映射路径另有合成行用例覆盖）。
+    if _m7sw.get("600003") is None:
+        _m7ni_row = top10_page_mod.PeriodBoardRow(
+            ts_code="600003.SH", stock_code="600003", stock_name="",
+            end_date="2026-09-30", ann_date="2026-10-30", rank=1,
+            holder_name="H1", holder_type="机构", hold_amount=1.0)
+        check("多股行业·缺映射：属性空串 / 显示 — / 着色灰 / 导出留空 / 映射有值不着灰",
+              (_m7ni_row.industry,
+               top10_page_mod.display_text(_m7ni_row, "industry"),
+               top10_page_mod.export_cell(_m7ni_row, "industry"),
+               top10_page_mod.foreground(_m7ni_row, "industry") is top10_page_mod.MUTED,
+               top10_page_mod.foreground(_m7i_row, "industry") is None),
+              ("", "—", "", True, True))
+
+    # ---- P2-3：名称缓存随 get_map() 快照失效 + 名称/行业同源（同一 SwMap 快照）----
+    import core.swmap as _m7_swmod
+    _m7sw_orig = _m7_swmod._INSTANCE
+
+    class _M7FakeEntry:
+        def __init__(self, name, l1, l2):
+            self.name, self.l1_name, self.l2_name = name, l1, l2
+
+    class _M7FakeSwMap:
+        def __init__(self, data):
+            self._data = data
+
+        def stock_options(self):
+            return [(c, e.name) for c, e in self._data.items()]
+
+        def get(self, code):
+            return self._data.get(code)
+
+    _m7fake = _M7FakeSwMap({
+        c: _M7FakeEntry(f"新名{c}", f"新一级{c}", f"新二级{c}")
+        for c in ("000002", "600000", "600519", "600817")
+    })
+    _m7base_rows = [(r.stock_code, r.stock_name, r.industry) for r in t10m._rows_all]
+    _m7base_names = t10m._stock_names()
+    check("名称缓存·绑定当前 SwMap 快照（_stock_names_map is get_map()，重复调用复用同 dict）",
+          (t10m._stock_names_map is get_map(), t10m._stock_names() is _m7base_names),
+          (True, True))
+    _m7_swmod._INSTANCE = _m7fake   # type: ignore[attr-defined]
+    try:
+        t10m._reload_from_local(cur="2026-09-30", prev="")
+        app.processEvents()
+        _m7new_names = t10m._stock_names()
+        _m7r0n = t10m._rows_all[0]
+        check("名称缓存·换快照后 _stock_names 自动重建（旧缓存不复用 / 二次调用复用新 dict）",
+              (_m7new_names is not _m7base_names,
+               _m7new_names.get("000002"), t10m._stock_names() is _m7new_names,
+               t10m._stock_names_map is _m7fake),
+              (True, "新名000002", True, True))
+        check("名称/行业同源·_reload_multi 行名称与行业取自同一快照（首行 000002）",
+              (_m7r0n.stock_code, _m7r0n.stock_name, _m7r0n.l1_name, _m7r0n.l2_name,
+               _m7r0n.industry,
+               all(r.stock_name == f"新名{r.stock_code}"
+                   and r.industry == f"新一级{r.stock_code} / 新二级{r.stock_code}"
+                   for r in t10m._rows_all)),
+              ("000002", "新名000002", "新一级000002", "新二级000002",
+               "新一级000002 / 新二级000002", True))
+    finally:
+        _m7_swmod._INSTANCE = _m7sw_orig   # type: ignore[attr-defined]
+        t10m._reload_from_local(cur="2026-09-30", prev="")
+        app.processEvents()
+    _m7restored_rows = [(r.stock_code, r.stock_name, r.industry) for r in t10m._rows_all]
+    _m7restored_names = t10m._stock_names()   # 惰性重建：再次调用按当前快照还原
+    check("名称/行业同源·恢复旧快照后行内容与缓存同步还原",
+          (_m7restored_rows == _m7base_rows,
+           _m7restored_names is not _m7new_names,
+           t10m._stock_names_map is _m7sw_orig,
+           t10m._stock_names() is _m7restored_names),
+          (True, True, True, True))
 
     # 显示 / 模型 / tooltip / 导出单元格（真实行 + 合成行）
     _m7p_row = top10_page_mod.PeriodBoardRow(
@@ -5096,16 +5358,18 @@ def main() -> int:
            "同名重复 · 原样保留" in _m7tip),
           (True, True, True, True, True, True))
     _m7m0 = t10m.model
-    check("多股模型·显示对齐（代码居中 / 名称左 / 持股右 / 比例右 / 名次右 / 公告日居中）",
+    check("多股模型·显示对齐（代码居中 / 名称左 / 行业左 / 持股右 / 比例右 / 名次右 / 公告日居中）",
           (_m7m0.data(_m7m0.index(0, 0), Qt.DisplayRole),
            _m7m0.data(_m7m0.index(0, 0), Qt.TextAlignmentRole),
            _m7m0.data(_m7m0.index(0, 1), Qt.TextAlignmentRole),
            _m7m0.data(_m7m0.index(0, 4), Qt.TextAlignmentRole),
            _m7m0.data(_m7m0.index(0, 5), Qt.TextAlignmentRole),
-           _m7m0.data(_m7m0.index(0, 8), Qt.TextAlignmentRole),
-           _m7m0.data(_m7m0.index(0, 9), Qt.TextAlignmentRole)),
+           _m7m0.data(_m7m0.index(0, 6), Qt.TextAlignmentRole),
+           _m7m0.data(_m7m0.index(0, 9), Qt.TextAlignmentRole),
+           _m7m0.data(_m7m0.index(0, 10), Qt.TextAlignmentRole)),
           ("000002",
            int(Qt.AlignCenter),
+           int(Qt.AlignLeft | Qt.AlignVCenter),
            int(Qt.AlignLeft | Qt.AlignVCenter),
            int(Qt.AlignRight | Qt.AlignVCenter),
            int(Qt.AlignRight | Qt.AlignVCenter),
@@ -5118,21 +5382,38 @@ def main() -> int:
            "第 1 名 · 持股 3,000,000 股 · 占比 1.00% · 流通 0.50% · 变动 0 · 公告日 2026-10-30"
            in _m7tip2),
           (True, True, True))
+    check("多股模型·行业列显示 + 该行 tooltip 带行业（000002 = 房地产 / 房地产开发）",
+          (_m7m0.data(_m7m0.index(0, 4), Qt.DisplayRole),
+           f"行业 {_m7ind_exp['000002'][0]} / {_m7ind_exp['000002'][1]}" in _m7tip2),
+          (f"{_m7ind_exp['000002'][0]} / {_m7ind_exp['000002'][1]}", True))
     _m7dup_tip = _m7m0.data(
         _m7m0.index(t10m._rows_view.index(_m7dup), 2), Qt.ToolTipRole) or ""
     check("多股模型·同名重复行的 tooltip 标「同名重复 · 原样保留」",
           "同名重复 · 原样保留" in _m7dup_tip, True)
-    check("多股模型·表头 tooltip（变动列口径说明 / 比例列期次口径 / 非空）",
-          ("hold_change" in (_m7m0.headerData(7, Qt.Horizontal, Qt.ToolTipRole) or ""),
-           "正=增持" in (_m7m0.headerData(7, Qt.Horizontal, Qt.ToolTipRole) or ""),
+    check("多股模型·表头 tooltip（变动列口径说明 / 比例列期次口径 / 行业列本地映射 / 非空）",
+          ("hold_change" in (_m7m0.headerData(8, Qt.Horizontal, Qt.ToolTipRole) or ""),
+           "正=增持" in (_m7m0.headerData(8, Qt.Horizontal, Qt.ToolTipRole) or ""),
            "期次 · 口径 · 全市场/样本"
-           in (_m7m0.headerData(5, Qt.Horizontal, Qt.ToolTipRole) or ""),
-           bool(_m7m0.headerData(6, Qt.Horizontal, Qt.ToolTipRole)),
-           bool(_m7m0.headerData(8, Qt.Horizontal, Qt.ToolTipRole))),
-          (True, True, True, True, True))
-    check("多股模型·五类列都返回 tooltip（不崩不为 None）",
-          [bool(_m7m0.data(_m7m0.index(0, _c), Qt.ToolTipRole)) for _c in range(10)],
-          [True] * 10)
+           in (_m7m0.headerData(6, Qt.Horizontal, Qt.ToolTipRole) or ""),
+           bool(_m7m0.headerData(7, Qt.Horizontal, Qt.ToolTipRole)),
+           "申万一级 / 二级" in (_m7m0.headerData(4, Qt.Horizontal, Qt.ToolTipRole) or ""),
+           bool(_m7m0.headerData(9, Qt.Horizontal, Qt.ToolTipRole))),
+          (True, True, True, True, True, True))
+    # P2-2：11 个列键都要有表头 tooltip（此前股东名称 / 持股数列为空 → 悬停只有列名）
+    check("多股模型·表头 tooltip 补全（股东名称列 / 持股数列：原值说明 + 手工合并口径）",
+          ("股东名称" in (_m7m0.headerData(2, Qt.Horizontal, Qt.ToolTipRole) or ""),
+           "原值" in (_m7m0.headerData(2, Qt.Horizontal, Qt.ToolTipRole) or ""),
+           "合并" in (_m7m0.headerData(2, Qt.Horizontal, Qt.ToolTipRole) or ""),
+           "持股数" in (_m7m0.headerData(5, Qt.Horizontal, Qt.ToolTipRole) or ""),
+           "原值" in (_m7m0.headerData(5, Qt.Horizontal, Qt.ToolTipRole) or ""),
+           "合并" in (_m7m0.headerData(5, Qt.Horizontal, Qt.ToolTipRole) or "")),
+          (True, True, True, True, True, True))
+    check("多股模型·11 列表头都有 tooltip（与行 tooltip 补齐后无空列）",
+          [bool(_m7m0.headerData(_c, Qt.Horizontal, Qt.ToolTipRole)) for _c in range(11)],
+          [True] * 11)
+    check("多股模型·11 列都返回 tooltip（不崩不为 None）",
+          [bool(_m7m0.data(_m7m0.index(0, _c), Qt.ToolTipRole)) for _c in range(11)],
+          [True] * 11)
     check("多股导出单元格·真实行（无千分位 / 无 + 号 / 比例两位 / 代码字符串）",
           [top10_page_mod.export_cell(_m7c0, _k) for _k in
            ("stock_code", "stock_name", "holder_name", "holder_type", "hold_amount",
@@ -5275,7 +5556,7 @@ def main() -> int:
     # ---- 双击 / 明细（新行类）----
     _m7dlg1 = t10m.build_detail_dialog("股东1", ts_code="600519")
     _m7dlg2 = t10m.build_detail_dialog("股东1")
-    check("多股明细·按 ts_code 过滤（600519 1 行）/ 不传票 = 跨股全量 2 行",
+    check("按票明细能力保留（跨股 / 复用）：ts_code 过滤 600519 1 行 / 不传票 = 全量 2 行",
           (len(_m7dlg1._rows), [r.code for r in _m7dlg1._rows],
            len(_m7dlg2._rows), sorted(r.code for r in _m7dlg2._rows)),
           (1, ["600519"], 2, ["600000", "600519"]))
@@ -5283,19 +5564,100 @@ def main() -> int:
     _m7dlg2.deleteLater()
     app.processEvents()
     _m7act: list[tuple] = []
-    _m7orig_open = t10m._open_detail_for
+    _m7orig_detail0 = t10m._open_detail
+    _m7orig_build0 = t10m.build_detail_dialog
 
-    def _m7cap(h, code=None):
-        _m7act.append((h, code))
+    def _m7rec(*a, **k):
+        _m7act.append((a, k))
 
-    t10m._open_detail_for = _m7cap
+    t10m._open_detail = _m7rec
+    t10m.build_detail_dialog = _m7rec
     try:
         t10m._last_activate = 0.0
         t10m._activate_row(t10m.model.index(0, 2))
+        app.processEvents()
     finally:
-        t10m._open_detail_for = _m7orig_open
-    check("多股明细·双击行激活传 (holder_name, ts_code)（首行 000002.SZ 平安股东3）",
-          _m7act, [("平安股东3", "000002.SZ")])
+        t10m._open_detail = _m7orig_detail0
+        t10m.build_detail_dialog = _m7orig_build0
+    check("多股双击·不再弹窗（无 _open_detail_for / 不调 _open_detail 与 build_detail_dialog）",
+          (t10m._view, hasattr(t10m, "_open_detail_for"), _m7act),
+          ("multi", False, []))
+    check("多股视角·表格 tooltip 不再提「双击」（多股行 = 悬停看行业 / 完整代码 / 比例 / 公告）",
+          ("多股视角：行 = 股票 × 股东" in t10m.table.toolTip(),
+           "悬停" in t10m.table.toolTip(),
+           "多股视角：双击" not in t10m.table.toolTip(),
+           "双击股东行 → 打开该股东的持仓明细" in t10m.table.toolTip()),
+          (True, True, True, True))
+
+    # 跨股双击只开一次窗（doubleClicked + activated 同轮先后到达 → 延迟一拍 + 0.25s 去抖）
+    t10m.btn_view_cross.click()
+    app.processEvents()
+    _m7cact: list[str] = []
+    _m7orig_detail1 = t10m._open_detail
+
+    def _m7rec_cross(row):
+        _m7cact.append(str(getattr(row, "holder_name", "")))
+
+    t10m._open_detail = _m7rec_cross
+    try:
+        t10m._last_activate = 0.0
+        _m7cm = t10m.model
+        t10m._on_table_double_clicked(_m7cm.index(0, 0))
+        t10m._on_table_activated(_m7cm.index(0, 0))
+        app.processEvents()
+    finally:
+        t10m._open_detail = _m7orig_detail1
+    _m7c_rows = len(t10m._rows_view)
+    check("跨股双击·doubleClicked + activated 同轮只调一次 _open_detail（延迟一拍 + 去抖）",
+          (t10m._view, _m7c_rows > 0, len(_m7cact)),
+          ("cross", True, 1))
+    t10m.btn_view_multi.click()
+    app.processEvents()
+    check("跨股双击回归·切回多股 29 行 / 默认排序代码升序",
+          (t10m._view, t10m._cur_end, len(t10m._rows_view), t10m._sort_key, t10m._sort_desc),
+          ("multi", "2026-09-30", 29, "stock_code", False))
+
+    # P2-1：单股双击 → 跨股冷缓存重载慢（> 0.25s）时，Qt 在本槽返回后补发的 activated
+    # 会按跨股同序号行误开明细；跳转结束时刷新 _last_activate，把补发信号挡在去抖窗口内。
+    t10m.btn_view_stock.click()
+    app.processEvents()
+    t10m.preset_code("600519")
+    app.processEvents()
+    _m7p1_idx = t10m.model.index(0, 0)
+    _m7p1_orig_reload = t10m._reload_from_local
+    _m7p1_orig_open = t10m._open_detail
+    _m7p1_opened: list[str] = []
+
+    def _m7p1_slow_reload(*a, **k):
+        time.sleep(0.30)
+        return _m7p1_orig_reload(*a, **k)
+
+    def _m7p1_rec(row, *a, **k):
+        _m7p1_opened.append(str(getattr(row, "holder_name", "")))
+
+    t10m._reload_from_local = _m7p1_slow_reload
+    t10m._open_detail = _m7p1_rec
+    try:
+        t10m._last_activate = 0.0
+        t10m._on_table_double_clicked(_m7p1_idx)
+        t10m._on_table_activated(_m7p1_idx)
+        app.processEvents()
+        _m7p1_after_fix = (t10m._view, len(t10m._rows_view), len(_m7p1_opened))
+        # 反证：若跳转结束不刷新去抖（旧实现），同序号补发的 activated 会按跨股第 1 行开窗
+        t10m._last_activate = 0.0
+        t10m._on_table_activated(_m7p1_idx)
+        app.processEvents()
+        _m7p1_after_old = len(_m7p1_opened)
+    finally:
+        t10m._reload_from_local = _m7p1_orig_reload
+        t10m._open_detail = _m7p1_orig_open
+    check("单股双击跳转·慢重载后补发 activated 不误开明细（P2-1），旧行为反证会开 1 次",
+          (_m7p1_after_fix[0], _m7p1_after_fix[1] > 0, _m7p1_after_fix[2], _m7p1_after_old),
+          ("cross", True, 0, 1))
+    t10m.btn_view_multi.click()
+    app.processEvents()
+    check("P2-1 回归·切回多股 29 行",
+          (t10m._view, len(t10m._rows_view)), ("multi", 29))
 
     # ---- 档期状态标签（四态）+ 期次池（未回填带标记）+ 运行中 ----
     _m7pool_dates = [p.end_date for p in t10m._multi_periods]
@@ -5494,14 +5856,24 @@ def main() -> int:
     check("多股导出·导出路径返回", t10mpg.export_csv(_m7csv), _m7csv)
     with open(_m7csv, "r", encoding="utf-8-sig") as _fh:
         _m7lines = _fh.read().splitlines()
-    check("多股导出·表头 11 列（ts_code + 10 列）+ 全量 60 行",
+    check("多股导出·表头 12 列（ts_code + 11 列，含行业）+ 全量 60 行",
           (_m7lines[0], len(_m7lines)),
-          ("ts_code,股票代码,股票名称,股东名称,股东类型,持股数(股),持股比例%,流通比例%,"
+          ("ts_code,股票代码,股票名称,股东名称,股东类型,行业,持股数(股),持股比例%,流通比例%,"
            "变动(股),名次,公告日", 61))
-    check("多股导出·首行（完整 ts_code / 前导零代码 / 名称 / 数值无千分位 / 公告日）",
-          _m7lines[1],
-          f"000001.SZ,000001,{_m7bn.get('000001', '')},H1,机构,100000,1.00,0.50,1000,1,"
-          "2026-10-30")
+    _m7pgind = _m7bn.get("000001", "")
+    _m7sw1 = get_map().get("000001")
+    _m7pgexp_ind = ((_m7sw1.l1_name + " / " + _m7sw1.l2_name) if _m7sw1 else "")
+    check("多股导出·首行（完整 ts_code / 前导零代码 / 名称 / 行业与屏显同串 / 数值无千分位 / 公告日）",
+          (_m7lines[1],
+           _m7lines[1].split(",")[5] ==
+           top10_page_mod.export_cell(t10mpg._rows_view[0], "industry")),
+          (f"000001.SZ,000001,{_m7pgind},H1,机构,{_m7pgexp_ind},100000,1.00,0.50,1000,1,"
+           "2026-10-30", True))
+    # 条件门（P2-4 说明）：同 11.7 行业段 —— 仅当本地映射表确无 600003 时验证缺映射行留空。
+    if get_map().get("600003") is None:
+        _m7no_ind = [ln.split(",")[5] for ln in _m7lines[1:] if ln.split(",")[1] == "600003"]
+        check("多股导出·缺映射行行业留空（600003 无 SwMap 记录 → 10 行第 6 列均空串）",
+              (_m7no_ind, len(_m7no_ind)), ([""] * 10, 10))
     _m7save = QFileDialog.getSaveFileName
     _m7seen: list[str] = []
 
@@ -5562,11 +5934,11 @@ def main() -> int:
            t10mpg._default_desc("rank"), t10mpg._default_desc("stock_code"),
            t10mpg._default_desc("holder_name"), t10mpg._default_desc("ann_date")),
           (True, True, True, True, True, False, False, False))
-    t10mpg._on_header_clicked(4)     # 列 4 = 持股数 → 数值列首次点=降序
+    t10mpg._on_header_clicked(5)     # 列 5 = 持股数 → 数值列首次点=降序
     app.processEvents()
     _m7s1 = (t10mpg._sort_key, t10mpg._sort_desc, t10mpg._rows_view[0].hold_amount,
              t10mpg._rows_view[-1].hold_amount, t10mpg.cb_order.currentIndex())
-    t10mpg._on_header_clicked(4)     # 再点切升序
+    t10mpg._on_header_clicked(5)     # 再点切升序
     app.processEvents()
     _m7s2 = (t10mpg._sort_desc, t10mpg._rows_view[0].hold_amount,
              t10mpg._rows_view[-1].hold_amount, t10mpg.cb_order.currentIndex())
@@ -5574,12 +5946,12 @@ def main() -> int:
           (_m7s1, _m7s2),
           (("hold_amount", True, 100500.0, 10000.0, 0),
            (False, 10000.0, 100500.0, 1)))
-    t10mpg._on_header_clicked(5)     # 持股比例（含 1 行缺失）
+    t10mpg._on_header_clicked(6)     # 列 6 = 持股比例（含 1 行缺失）
     app.processEvents()
     _m7s3 = (t10mpg._sort_key, t10mpg._sort_desc, t10mpg._rows_view[0].hold_ratio,
              t10mpg._rows_view[-1].hold_ratio, t10mpg._rows_view[-1].holder_name,
              t10mpg._rows_view[-1].stock_code)
-    t10mpg._on_header_clicked(5)     # 升序：缺失仍置底
+    t10mpg._on_header_clicked(6)     # 升序：缺失仍置底
     app.processEvents()
     _m7s4 = (t10mpg._sort_desc, t10mpg._rows_view[-1].hold_ratio,
              t10mpg._rows_view[-1].holder_name)
@@ -5600,6 +5972,16 @@ def main() -> int:
     check("多股排序·排序下拉切列 + 方向下拉（名次降序首行名次 10）",
           (t10mpg._sort_key, t10mpg._sort_desc, t10mpg._rows_view[0].rank),
           ("rank", True, 10))
+    t10mpg._on_header_clicked(4)     # 列 4 = 行业（文本列首次点=升序，缺映射置底）
+    app.processEvents()
+    _m7s5 = (t10mpg._sort_key, t10mpg._sort_desc, t10mpg._rows_view[0].stock_code,
+             t10mpg._rows_view[9].stock_code, t10mpg._rows_view[10].stock_code,
+             t10mpg._rows_view[-1].industry, t10mpg._rows_view[-1].stock_code,
+             t10mpg.cb_order.currentIndex())
+    check("多股排序·行业列文本升序（600004 交通运输 10 行 / 000001 银行 10 行 / 缺映射 40 行置底）",
+          _m7s5, ("industry", False, "600004", "600004", "000001", "", "600005", 1))
+    t10mpg._on_header_clicked(0)     # 回到代码升序
+    app.processEvents()
 
     # 全市场态（universe=6）：状态绿 + 警示清空 + 按钮刷新本期
     t10mpg._universe = 6
@@ -5624,6 +6006,8 @@ def main() -> int:
     # ---- D. 三视角切换回归：列 / 排序 / 量词 / 分页选项逐字复原 ----
     t10m.btn_view_stock.click()
     app.processEvents()
+    check("单股档案条/KPI·切回单股可见", (t10m.lb_profile.isHidden(), t10m.lb_kpi.isHidden()),
+          (False, False))
     _m7reg_stock = (t10m._view, t10m.COL_KEYS == top10_page_mod.STOCK_COL_KEYS,
                     t10m.model.columnCount(), t10m._sort_key, t10m._sort_desc,
                     t10m.ROW_UNIT, t10m.status_payload()["unit"],
@@ -5633,6 +6017,8 @@ def main() -> int:
                     t10m.btn_backfill_cur.isHidden(), t10m.btn_periods.isHidden())
     t10m.btn_view_cross.click()
     app.processEvents()
+    check("单股档案条/KPI·跨股隐藏", (t10m.lb_profile.isHidden(), t10m.lb_kpi.isHidden()),
+          (True, True))
     _m7reg_cross = (t10m._view, t10m.COL_KEYS == top10_page_mod.HOLDER_COL_KEYS,
                     t10m.model.columnCount(), t10m._sort_key, t10m._sort_desc,
                     t10m.ROW_UNIT, t10m.status_payload()["unit"],
@@ -5640,6 +6026,8 @@ def main() -> int:
                     t10m.btn_backfill_cur.isHidden(), t10m.btn_periods.isHidden())
     t10m.btn_view_multi.click()
     app.processEvents()
+    check("单股档案条/KPI·多股隐藏", (t10m.lb_profile.isHidden(), t10m.lb_kpi.isHidden()),
+          (True, True))
     _m7reg_multi = (t10m._view, t10m.COL_KEYS == top10_page_mod.MULTI_COL_KEYS,
                     t10m.model.columnCount(), t10m._sort_key, t10m._sort_desc,
                     t10m.ROW_UNIT, t10m.status_payload()["unit"],
@@ -5648,7 +6036,7 @@ def main() -> int:
                     t10m.lb_state_multi.text())
     check("多股回归·单股：列/排序/量词「名」/分页含全部/回填按钮隐藏",
           _m7reg_stock,
-          ("stock", True, 10, "cur_amount", True, "名", "名", "100",
+          ("stock", True, 12, "cur_amount", True, "名", "名", "100",
            ["50", "100", "200", "500", "全部"], False, False, True, True))
     check("多股回归·跨股：列/排序/量词「位」/分页含全部/对比期与回填按钮可见",
           _m7reg_cross,
@@ -5656,7 +6044,7 @@ def main() -> int:
            False, False))
     check("多股回归·回多股：列/排序代码升序/量词「行」/分页 50–1000/无对比期/29 行",
           _m7reg_multi,
-          ("multi", True, 10, "stock_code", False, "行", "行", "100",
+          ("multi", True, 11, "stock_code", False, "行", "行", "100",
            "2026-09-30", "", 29, True, "样本 · 2026-09-30 · 仅 4 只"))
 
     # ---- E. 纯函数 / 常量契约 ----
@@ -5684,19 +6072,24 @@ def main() -> int:
            _mc(holder_type="机构").match(_mc_row),
            _mc(holder_type="自然人").match(_mc_row)),
           (True, True, True, True, True, True, False, True, False))
-    check("多股常量·MULTI_COLUMNS 10 列顺序 + 总宽 946 + SORT_ATTR_MULTI 同名映射",
+    check("多股常量·MULTI_COLUMNS 11 列顺序（含行业）+ 总宽 990 ≤ 1006 + SORT_ATTR_MULTI 同名映射",
           ([k for k, _l, _w in top10_page_mod.MULTI_COLUMNS],
            sum(w for _k, _l, w in top10_page_mod.MULTI_COLUMNS),
+           sum(w for _k, _l, w in top10_page_mod.MULTI_COLUMNS) <= 1006,
            top10_page_mod.MULTI_COL_KEYS,
            list(top10_page_mod.SORT_ATTR_MULTI.keys()) == top10_page_mod.MULTI_COL_KEYS,
            top10_page_mod.SORT_ATTR_MULTI["stock_code"],
-           top10_page_mod.SORT_ATTR_MULTI["hold_change"]),
-          (["stock_code", "stock_name", "holder_name", "holder_type", "hold_amount",
-            "hold_ratio", "hold_float_ratio", "hold_change", "rank", "ann_date"],
-           946,
-           ["stock_code", "stock_name", "holder_name", "holder_type", "hold_amount",
-            "hold_ratio", "hold_float_ratio", "hold_change", "rank", "ann_date"],
-           True, "stock_code", "hold_change"))
+           top10_page_mod.SORT_ATTR_MULTI["industry"],
+           top10_page_mod.SORT_ATTR_MULTI["hold_change"],
+           "industry" in top10_page_mod._NUM_MULTI_KEYS),
+          (["stock_code", "stock_name", "holder_name", "holder_type", "industry",
+            "hold_amount", "hold_ratio", "hold_float_ratio", "hold_change", "rank",
+            "ann_date"],
+           990, True,
+           ["stock_code", "stock_name", "holder_name", "holder_type", "industry",
+            "hold_amount", "hold_ratio", "hold_float_ratio", "hold_change", "rank",
+            "ann_date"],
+           True, "stock_code", "industry", "hold_change", False))
     check("多股常量·MULTI_PAGE_SIZES 5 档且无「全部」",
           (top10_page_mod.MULTI_PAGE_SIZES,
            "全部" in top10_page_mod.MULTI_PAGE_SIZES),
@@ -6098,7 +6491,7 @@ def main() -> int:
     check("十大股东页空态提示", win._pages["top10"].lb_hint.text(),
           "请选择股票 · 输入代码（如 600519）或从下拉选择 · 再点【拉取数据】")
     check("十大股东页路由后仍单股视角", win._pages["top10"]._view, "stock")
-    check("十大股东页列数 10", win._pages["top10"].model.columnCount(), 10)
+    check("十大股东页列数 12", win._pages["top10"].model.columnCount(), 12)
     check("十大股东页·单股视角回填按钮隐藏",
           (win._pages["top10"].btn_backfill_cur.isHidden(),
            win._pages["top10"].btn_periods.isHidden()), (True, True))

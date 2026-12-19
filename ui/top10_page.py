@@ -1,12 +1,13 @@
 """十大股东页（docs/33 + docs/36 方案 A）：一页三视角。
 
-* **单股视角**：这只股票谁在持——两期十大股东 / 十大流通股东对比、同名重复、
-  手工合并；可点【拉取数据】按「近 4 期 / 全部历史」幂等入库（仅此一个联网入口）。
+* **单股视角**：这只股票谁在持——两期十大股东 / 十大流通股东对比（12 列：名次变化 /
+  变动比例%、档案条 + KPI 摘要条、全列 tooltip）；同名重复、手工合并；可点【拉取数据】按「近 4 期 / 全部历史」幂等入库（仅此一个联网入口）。
 * **跨股视角**：这个股东还持哪些股——把本地缓存按股东名称跨股票归集，给出
   持股只数 / 合计持股 / 四类变动只数；双击行打开「股东持仓明细」弹窗。
 * **多股视角**（docs/36 方案 A）：按期看全市场十大股东明细——行 = 股票 × 股东，
-  含股票代码 + 股票名称 + 股东信息；按期回填（可多次刷新幂等）、档期状态标签、
-  每页 50–1000 条内存分页；双击行看该股东在该票的逐期明细。
+  含股票代码 + 股票名称 + 股东信息 + 申万行业（`一级 / 二级`，本地 SwMap 映射表）；
+  按期回填（可多次刷新幂等）、档期状态标签、
+  每页 50–1000 条内存分页；行业取本地申万映射；双击不弹窗。
 
 同一类 `Top10Page(TablePage)` 承载三个视角：切视角时把「列定义 + 排序映射 +
 默认排序 + 量词」写到实例属性上（遮蔽类属性），不改 `ui/table_page.py`。
@@ -19,7 +20,7 @@ import time
 from dataclasses import dataclass
 from typing import Any
 
-from PySide6.QtCore import QAbstractTableModel, QModelIndex, QObject, Qt, Signal
+from PySide6.QtCore import QAbstractTableModel, QModelIndex, QObject, Qt, QTimer, Signal
 from PySide6.QtGui import QColor
 from PySide6.QtWidgets import (
     QApplication,
@@ -82,18 +83,20 @@ NO_MATCH_STOCK_TEXT = "无匹配股东 · 放宽条件或点【重置】"
 NO_LOCAL_AGG_TEXT = "本地暂无十大股东数据 · 先到【单股】视角拉取（1 请求/股，入库后可跨股归集）"
 NO_MATCH_AGG_TEXT = "无匹配股东 · 放宽条件或点【重置】"
 
-#: 单股视角列：(键, 标题, 宽度)。合计 994px
+#: 单股视角列：(键, 标题, 宽度)。合计 1004px ≤ 面板内宽 1006
 STOCK_COLUMNS: tuple[tuple[str, str, int], ...] = (
-    ("rank", "排名", 44),
-    ("holder_name", "股东名称", 210),
-    ("holder_type", "股东类型", 88),
-    ("cur_amount", "本期持股(股)", 104),
-    ("prev_amount", "上期持股(股)", 104),
-    ("hold_ratio", "持股比例%", 80),
-    ("hold_float_ratio", "流通持股%", 88),
-    ("change_amount", "较上期变动(股)", 104),
-    ("change_state", "变动状态", 88),
-    ("note", "备注", 84),
+    ("rank", "排名", 42),
+    ("rank_change", "名次变化", 60),
+    ("holder_name", "股东名称", 176),
+    ("holder_type", "股东类型", 68),
+    ("cur_amount", "本期持股(股)", 96),
+    ("prev_amount", "上期持股(股)", 96),
+    ("change_amount", "较上期变动(股)", 92),
+    ("change_pct", "变动比例%", 72),
+    ("hold_ratio", "持股比例%", 72),
+    ("hold_float_ratio", "流通持股%", 72),
+    ("change_state", "变动状态", 72),
+    ("note", "备注", 86),
 )
 #: 跨股视角列：(键, 标题, 宽度)。合计 960px
 HOLDER_COLUMNS: tuple[tuple[str, str, int], ...] = (
@@ -111,18 +114,19 @@ HOLDER_COLUMNS: tuple[tuple[str, str, int], ...] = (
 STOCK_COL_KEYS = [c[0] for c in STOCK_COLUMNS]
 HOLDER_COL_KEYS = [c[0] for c in HOLDER_COLUMNS]
 
-#: 多股视角列（docs/36 §5.4）：(键, 标题, 宽度)。合计 946px ≤ 面板内宽 1006
+#: 多股视角列（docs/36 §5.4 + docs/37 方案 A2）：(键, 标题, 宽度)。合计 990px ≤ 面板内宽 1006
 MULTI_COLUMNS: tuple[tuple[str, str, int], ...] = (
-    ("stock_code", "股票代码", 76),
-    ("stock_name", "股票名称", 96),
-    ("holder_name", "股东名称", 210),
-    ("holder_type", "股东类型", 84),
-    ("hold_amount", "持股数(股)", 100),
-    ("hold_ratio", "持股比例%", 78),
-    ("hold_float_ratio", "流通比例%", 78),
-    ("hold_change", "变动(股)", 96),
-    ("rank", "名次", 44),
-    ("ann_date", "公告日", 84),
+    ("stock_code", "股票代码", 70),
+    ("stock_name", "股票名称", 88),
+    ("holder_name", "股东名称", 180),
+    ("holder_type", "股东类型", 76),
+    ("industry", "行业", 130),
+    ("hold_amount", "持股数(股)", 96),
+    ("hold_ratio", "持股比例%", 72),
+    ("hold_float_ratio", "流通比例%", 72),
+    ("hold_change", "变动(股)", 88),
+    ("rank", "名次", 40),
+    ("ann_date", "公告日", 78),
 )
 MULTI_COL_KEYS = [c[0] for c in MULTI_COLUMNS]
 
@@ -130,7 +134,10 @@ MULTI_COL_KEYS = [c[0] for c in MULTI_COLUMNS]
 MULTI_COLUMN_TIPS: dict[str, str] = {
     "stock_code": "6 位股票代码（完整 ts_code 见单元格 tooltip）· 默认按代码升序、同票名次升序",
     "stock_name": "股票名称来自本地申万映射表（SwMap，零请求）；缺名显示 —",
+    "holder_name": "股东名称（接口原值；同名多行原样保留，可在单股视角手工合并）",
     "holder_type": "股东类型（接口原值）",
+    "industry": "申万一级 / 二级行业（本地 SwMap 映射表，零请求；缺映射显示 —）",
+    "hold_amount": "持股数（股；接口原值；手工合并行已是合并后合计）",
     "hold_ratio": "持股比例%（接口原值两位小数，不 ×100）· 期次 · 口径 · 全市场/样本",
     "hold_float_ratio": "流通持股比例%（接口原值两位小数，不 ×100）",
     "hold_change": (
@@ -141,13 +148,61 @@ MULTI_COLUMN_TIPS: dict[str, str] = {
     "ann_date": "该榜最新公告日（多公告时取最新整榜）",
 }
 
+#: 单股表头 tooltip（列键 → 文本）：口径 / 两期对比 / 缺失处理写在这里
+STOCK_COLUMN_TIPS: dict[str, str] = {
+    "rank": "本期名次 = 该票本期榜单内按持股数降序派生（1..10；同名多行取最小名次）",
+    "rank_change": (
+        "名次变化 = 对比期名次 − 本期名次：↑上升 / ↓下降 / 持平 / 新进 / 退出；"
+        "未选对比期或无名次可比显示 —"
+    ),
+    "holder_name": "股东名称（接口原值；同名多行逐行保留，可选中后用【合并同名】折叠）",
+    "holder_type": "股东类型（接口原值；缺失显示 — 并在备注标「类型缺失」）",
+    "cur_amount": "本期持股数（股；同名合计；手工合并后为合并合计）",
+    "prev_amount": "对比期持股数（股；同名合计）；无对比期或上期不在榜显示 —",
+    "change_amount": (
+        "较上期变动（股）= 本期 − 上期（同名合计）；"
+        "新进 / 退出 / 未对比不写 0，显示 —"
+    ),
+    "change_pct": (
+        "变动比例% = 较上期变动 ÷ 上期持股 × 100（保留两位）；"
+        "上期缺失或 ≤0 显示 —；新进 / 退出不写 ±100%"
+    ),
+    "hold_ratio": "持股比例%（接口原值两位小数，不 ×100；同名合计）",
+    "hold_float_ratio": "流通持股比例%（接口原值两位小数，不 ×100；同名合计）",
+    "change_state": "与对比期同名合计持股数比较；无对比期或持股数缺失时显示「未对比」",
+    "note": "标注：名次并列 / 同名重复 / 手工合并（k 行） / 比例缺失 / 类型缺失 / 接口变动不一致",
+}
+
+
+def _stock_tip(row: "StockCompareRow", key: str) -> str:
+    """单股明细单元格 tooltip（全列统一）：名次变化 / 两期持股 / 变动比例 / 公告日 / 备注。"""
+    rank_txt = "—" if row.rank is None else str(row.rank)
+    prev_rank = getattr(row, "prev_rank", None)
+    prev_rank_txt = "—" if prev_rank is None else str(prev_rank)
+    rc = getattr(row, "rank_change", "—")
+    pct = getattr(row, "change_pct", None)
+    pct_txt = fmt_signed_pct(pct) if pct is not None else "—"
+    lines = [
+        f"{row.holder_name} · {row.holder_type or '类型缺失'} · "
+        f"本期第 {rank_txt} 名（对比期第 {prev_rank_txt} 名 · {rc}）",
+        f"本期 {fmt_int(row.cur_amount)} 股 · 占比 {fmt_pct(row.hold_ratio)}% · "
+        f"流通 {fmt_pct(row.hold_float_ratio)}%",
+        f"上期 {fmt_int(row.prev_amount)} 股 · 较上期 {fmt_signed(row.change_amount)}"
+        f"（{pct_txt}） · {row.change_state}",
+        f"本期公告 {row.cur_ann_date or '—'} · 对比期公告 {row.prev_ann_date or '—'}",
+    ]
+    if row.note:
+        lines.append(f"备注：{row.note}")
+    return "\n".join(lines)
+
 
 def _period_tip(row: "PeriodBoardRow", key: str) -> str:
-    """多股明细单元格 tooltip：完整代码 / 名称 / 期次 / 名次 / 持股数 / 比例 / 标注。"""
+    """多股明细单元格 tooltip：完整代码 / 名称 / 期次 / 名次 / 持股数 / 比例 / 行业 / 标注。"""
     detail = (
         f"第 {row.rank} 名 · 持股 {fmt_int(row.hold_amount)} 股 · "
         f"占比 {fmt_pct(row.hold_ratio)}% · 流通 {fmt_pct(row.hold_float_ratio)}% · "
         f"变动 {fmt_signed(row.hold_change)} · 公告日 {row.ann_date or '—'}"
+        + (f" · 行业 {row.industry}" if row.industry else "")
     )
     extras: list[str] = []
     if row.merged_rows > 1:
@@ -165,10 +220,12 @@ def _period_tip(row: "PeriodBoardRow", key: str) -> str:
 
 
 SORT_ATTR_STOCK = {
-    "rank": "rank", "holder_name": "holder_name", "holder_type": "holder_type",
+    "rank": "rank", "rank_change": "rank_delta", "holder_name": "holder_name",
+    "holder_type": "holder_type",
     "cur_amount": "cur_amount", "prev_amount": "prev_amount",
+    "change_amount": "change_amount", "change_pct": "change_pct",
     "hold_ratio": "hold_ratio", "hold_float_ratio": "hold_float_ratio",
-    "change_amount": "change_amount", "change_state": "change_state", "note": "note",
+    "change_state": "change_state", "note": "note",
 }
 SORT_ATTR_HOLDER = {
     "holder_name": "holder_name", "holder_type": "holder_type",
@@ -193,7 +250,10 @@ FLAT = QColor(FLAT_HEX)
 MUTED = QColor(MUTED_HEX)
 WARN = QColor(WARN_HEX)
 
-_NUM_STOCK_KEYS = {"rank", "cur_amount", "prev_amount", "hold_ratio", "hold_float_ratio", "change_amount"}
+_NUM_STOCK_KEYS = {
+    "rank", "cur_amount", "prev_amount", "hold_ratio", "hold_float_ratio",
+    "change_amount", "change_pct",
+}
 _NUM_HOLDER_KEYS = {
     "stock_count", "total_amount", "total_change",
     "new_count", "add_count", "cut_count", "exit_count",
@@ -205,10 +265,12 @@ _NUM_MULTI_KEYS = {"hold_amount", "hold_ratio", "hold_float_ratio", "hold_change
 # ---------------------------------------------------------------- 多股明细行（docs/36 方案 A）
 @dataclass
 class PeriodBoardRow:
-    """多股视角一行：某只票在某期的一名股东（= ``PeriodHolderRow`` + 股票名称）。
+    """多股视角一行：某只票在某期的一名股东（= ``PeriodHolderRow`` + 股票名称 + 行业）。
 
-    * ``stock_code``：6 位代码（保前导零）；``ts_code``：完整代码（导出首列 / 双击明细）；
+    * ``stock_code``：6 位代码（保前导零）；``ts_code``：完整代码（导出首列）；
     * ``stock_name``：本地 SwMap 映射名（缺名空串，显示 ``—``）；
+    * ``l1_name / l2_name``：申万一级 / 二级行业（本地 SwMap 映射表；缺映射空串）；
+      展示用只读属性 ``industry`` 合并为 ``一级 / 二级``；
     * ``rank``：名次（= 数据层 ``rank_no``；手工合并后已重排）；
     * ``merged_rows > 1``：该行是读取层手工合并折叠出的行；
     * ``versions > 1``：该票本期多公告（取最新整榜）；``dup_name``：同名重复原样保留。
@@ -230,6 +292,13 @@ class PeriodBoardRow:
     tie: bool = False
     merged_rows: int = 0
     versions: int = 1
+    l1_name: str = ""
+    l2_name: str = ""
+
+    @property
+    def industry(self) -> str:
+        """申万一级 / 二级（合并展示）：两者都有 → '一级 / 二级'；只有一个 → 显示那一个；都缺 → ''。"""
+        return " / ".join(x for x in (self.l1_name, self.l2_name) if x)
 
     def tip(self, key: str) -> str:
         """某列单元格的 tooltip（转发纯函数 ``_period_tip``）。"""
@@ -252,10 +321,123 @@ def fmt_pct(value: float | None) -> str:
     return "—" if value is None else f"{value:.2f}"
 
 
+def fmt_signed_pct(value: float | None) -> str:
+    """百分比带符号两位小数：正数带 +，0 不加号，缺失 ``—``。"""
+    if value is None:
+        return "—"
+    return f"+{value:.2f}%" if value > 0 else f"{value:.2f}%"
+
+
+# ---------------------------------------------------------------- 单股 KPI 摘要（纯函数）
+@dataclass(frozen=True)
+class StockKpi:
+    """单股视角 KPI 摘要（按当前股当前期全榜计算，不受筛选影响）。
+
+    * 合计：``cur_total`` 本期合计持股 / ``ratio_total`` 持股比例合计 /
+      ``float_total`` 流通比例合计；同名多行只计一次（按股东名去重）。
+    * 较上期：``prev_total`` 对比期合计（仅非空值参与）；两期都有才算
+      ``change_total`` / ``change_pct``（上期 ≤0 不算比例）。
+    * 集中度：按本期持股数降序取前 3 / 前 5 名，合计其持股比例。
+    * 计数：按行计数（与提示行 / 状态筛选口径一致，同名重复逐行计）。
+    """
+
+    names: int = 0
+    cur_total: float | None = None
+    ratio_total: float | None = None
+    float_total: float | None = None
+    prev_total: float | None = None
+    change_total: float | None = None
+    change_pct: float | None = None
+    top3_ratio: float | None = None
+    top5_ratio: float | None = None
+    new_count: int = 0
+    add_count: int = 0
+    cut_count: int = 0
+    flat_count: int = 0
+    exit_count: int = 0
+    none_count: int = 0
+
+
+def _sum_opt(values: list[float]) -> float | None:
+    return float(sum(values)) if values else None
+
+
+def stock_kpi(rows: list[Any]) -> StockKpi:
+    """单股视角行 → ``StockKpi``（空列表返回全『无』的零值）。"""
+    if not rows:
+        return StockKpi()
+    uniq: dict[str, Any] = {}
+    for r in rows:
+        if r.holder_name not in uniq:
+            uniq[r.holder_name] = r
+    names = list(uniq.values())
+    cur_total = _sum_opt([r.cur_amount for r in names if r.cur_amount is not None])
+    prev_total = _sum_opt([r.prev_amount for r in names if r.prev_amount is not None])
+    change_total = None
+    change_pct = None
+    if cur_total is not None and prev_total is not None:
+        change_total = cur_total - prev_total
+        if prev_total > 0:
+            change_pct = change_total / prev_total * 100.0
+    ranked = sorted(
+        [r for r in names if r.cur_amount is not None],
+        key=lambda r: (-r.cur_amount, r.rank if r.rank is not None else 0, r.holder_name),
+    )
+
+    def conc(n: int) -> float | None:
+        return _sum_opt([r.hold_ratio for r in ranked[:n] if r.hold_ratio is not None])
+
+    states = [getattr(r, "change_state", "") for r in rows]
+    return StockKpi(
+        names=len(names),
+        cur_total=cur_total,
+        ratio_total=_sum_opt([r.hold_ratio for r in names if r.hold_ratio is not None]),
+        float_total=_sum_opt(
+            [r.hold_float_ratio for r in names if r.hold_float_ratio is not None]
+        ),
+        prev_total=prev_total,
+        change_total=change_total,
+        change_pct=change_pct,
+        top3_ratio=conc(3),
+        top5_ratio=conc(5),
+        new_count=states.count(STATE_NEW),
+        add_count=states.count(STATE_ADD),
+        cut_count=states.count(STATE_CUT),
+        flat_count=states.count(STATE_FLAT),
+        exit_count=states.count(STATE_EXIT),
+        none_count=states.count(STATE_NONE),
+    )
+
+
+def stock_kpi_text(k: StockKpi) -> str:
+    """KPI 摘要条文案；空榜返回空串。"""
+    if k.names <= 0:
+        return ""
+    bits = [
+        f"本期合计 {fmt_int(k.cur_total)} 股",
+        f"占比合计 {fmt_pct(k.ratio_total)}%",
+        f"流通合计 {fmt_pct(k.float_total)}%",
+    ]
+    if k.change_total is None:
+        bits.append("较上期 —")
+    else:
+        pct = "" if k.change_pct is None else f"（{fmt_signed_pct(k.change_pct)}）"
+        bits.append(f"较上期 {fmt_signed(k.change_total)}{pct}")
+    bits.append(f"集中度 前3 {fmt_pct(k.top3_ratio)}% / 前5 {fmt_pct(k.top5_ratio)}%")
+    counts = [
+        f"新进 {k.new_count}", f"增持 {k.add_count}", f"减持 {k.cut_count}",
+        f"不变 {k.flat_count}", f"退出 {k.exit_count}",
+    ]
+    if k.none_count:
+        counts.append(f"未对比 {k.none_count}")
+    bits.append(" / ".join(counts))
+    return " · ".join(bits)
+
+
 def display_text(row: Any, key: str) -> str:
     """表格显示：缺失统一 ``—``；持股数千分位；变动带 +/−；比例两位小数。
 
-    多股明细行（``PeriodBoardRow``）：股票代码 / 名称 / 股东名 / 类型缺失均 ``—``；
+    多股明细行（``PeriodBoardRow``）：股票代码 / 名称 / 股东名 / 类型 / 行业缺失均 ``—``；
     持股数走 ``fmt_int``、变动走 ``fmt_signed``（正数带 +）、比例走 ``fmt_pct``。
     """
     if isinstance(row, PeriodBoardRow):
@@ -265,6 +447,8 @@ def display_text(row: Any, key: str) -> str:
             return row.stock_name or "—"
         if key == "holder_name":
             return row.holder_name or "—"
+        if key == "industry":
+            return row.industry or "—"
         if key == "ann_date":
             return row.ann_date or "—"
         if key == "hold_amount":
@@ -280,6 +464,8 @@ def display_text(row: Any, key: str) -> str:
         return row.holder_type or "—"
     if key == "rank":
         return "—" if row.rank is None else str(row.rank)
+    if key == "rank_change":
+        return getattr(row, "rank_change", "") or "—"
     if key == "change_state":
         return getattr(row, "change_state", "") or "—"
     if key == "note":
@@ -290,6 +476,8 @@ def display_text(row: Any, key: str) -> str:
         return fmt_int(row.prev_amount)
     if key == "change_amount":
         return fmt_signed(row.change_amount)
+    if key == "change_pct":
+        return fmt_signed_pct(getattr(row, "change_pct", None))
     if key == "hold_ratio":
         return fmt_pct(row.hold_ratio)
     if key == "hold_float_ratio":
@@ -309,15 +497,23 @@ def export_cell(row: Any, key: str) -> str:
     """CSV 导出单元格：无千分位、无 %、无 + 号、缺失留空（便于回读）。
 
     多股明细行（``PeriodBoardRow``）：``stock_code`` 原样保前导零（不转 int）、
-    ``ann_date`` 原样、数值列写整数、缺失留空。
+    ``industry`` 写合并串（与屏显同串，缺映射留空）、``ann_date`` 原样、数值列写整数、缺失留空。
     """
     if isinstance(row, PeriodBoardRow):
         if key == "stock_code":
             return str(row.stock_code or "")
         if key == "stock_name":
             return str(row.stock_name or "")
+        if key == "industry":
+            return str(row.industry or "")
         if key == "ann_date":
             return str(row.ann_date or "")
+    if key == "change_pct":
+        v = getattr(row, "change_pct", None)
+        return "" if v is None else f"{float(v):.2f}"
+    if key == "rank_change":
+        v = getattr(row, "rank_change", "")
+        return "" if v in ("", "—") else str(v)
     val = getattr(row, key, None)
     if key in {"holder_name", "holder_type", "change_state", "note"}:
         return str(val or "")
@@ -343,7 +539,7 @@ def foreground(row: Any, key: str) -> QColor | None:
             if v > 0:
                 return RED
             return GREEN
-        if key in {"holder_name", "holder_type", "stock_name", "ann_date"}:
+        if key in {"holder_name", "holder_type", "stock_name", "ann_date", "industry"}:
             if not getattr(row, key, ""):
                 return MUTED
         return None
@@ -360,6 +556,31 @@ def foreground(row: Any, key: str) -> QColor | None:
             if state == STATE_FLAT:
                 return FLAT
             return MUTED
+        if key == "change_pct":
+            if getattr(row, "change_pct", None) is None:
+                return MUTED
+            state = row.change_state
+            if state == STATE_ADD:
+                return RED
+            if state == STATE_CUT:
+                return GREEN
+            if state == STATE_FLAT:
+                return FLAT
+            return MUTED
+        if key == "rank_change":
+            delta = getattr(row, "rank_delta", None)
+            if delta is None:
+                state = row.change_state
+                if state == STATE_NEW:
+                    return RED
+                if state == STATE_EXIT:
+                    return GREEN
+                return MUTED
+            if delta > 0:
+                return RED
+            if delta < 0:
+                return GREEN
+            return FLAT
         if key in {"cur_amount", "prev_amount", "hold_ratio", "hold_float_ratio", "change_amount"}:
             if getattr(row, key, None) is None:
                 return MUTED
@@ -452,7 +673,7 @@ class Top10Model(QAbstractTableModel):
         if role == Qt.TextAlignmentRole:
             if key in _NUM_STOCK_KEYS or key in _NUM_HOLDER_KEYS or key in _NUM_MULTI_KEYS:
                 return int(Qt.AlignRight | Qt.AlignVCenter)
-            if key == "change_state":
+            if key in {"change_state", "rank_change"}:
                 return int(Qt.AlignCenter)
             if key in {"stock_code", "ann_date"}:
                 return int(Qt.AlignCenter)
@@ -462,6 +683,8 @@ class Top10Model(QAbstractTableModel):
         if role == Qt.ToolTipRole:
             if isinstance(row, PeriodBoardRow):
                 return _period_tip(row, key)
+            if isinstance(row, StockCompareRow):
+                return _stock_tip(row, key)
             if key == "holder_name":
                 return row.holder_name
             if key == "rank":
@@ -709,6 +932,7 @@ class Top10Page(TablePage):
         self._cur_end = ""
         self._prev_end = ""
         self._stock_periods: list[StockBoard] = []
+        self._stock_cov: dict[str, PeriodCoverage] = {}
         self._periods: list[PeriodCoverage] = []
         self._period_map: dict[str, PeriodCoverage] = {}
         self._cur_board: StockBoard | None = None
@@ -727,6 +951,7 @@ class Top10Page(TablePage):
         # 多股视角（docs/36 方案 A）：期次池（period_catalog ∪ 本地已有数据期）
         self._multi_periods: list[PeriodCoverage] = []
         self._stock_names_cache: dict[str, str] | None = None
+        self._stock_names_map: Any = None   # 名称缓存对应的 SwMap 单例（reload_map() 换快照后重建）
         self._criteria: Any = StockCriteria()
 
         self.split = PageSplitter(self)
@@ -798,7 +1023,7 @@ class Top10Page(TablePage):
                 self.btn_view_multi,
                 "多股：按期看全市场十大股东明细（行=股票×股东，含代码 / 名称 / 股东信息）\n"
                 "按期回填、档期状态管理、可多次刷新（幂等）\n"
-                "双击行 → 看该股东在该票的逐期明细",
+                "行业取本地申万映射 · 悬停看完整代码 / 比例 / 公告 / 合并标注",
             ),
         ):
             btn.setObjectName("chip")
@@ -1147,6 +1372,21 @@ class Top10Page(TablePage):
         head.addWidget(self.btn_next)
         layout.addLayout(head)
 
+        # 单股档案条 + KPI 摘要条（仅单股视角可见；跨股 / 多股隐藏）
+        self.lb_profile = QLabel("")
+        self.lb_profile.setObjectName("hint")
+        self.lb_profile.setSizePolicy(QSizePolicy.Ignored, QSizePolicy.Preferred)
+        self.lb_profile.setMinimumWidth(1)
+        self.lb_profile.setWordWrap(False)
+        layout.addWidget(self.lb_profile)
+        self.lb_kpi = QLabel("")
+        self.lb_kpi.setObjectName("hint")
+        self.lb_kpi.setStyleSheet("font-weight: 600;")
+        self.lb_kpi.setSizePolicy(QSizePolicy.Ignored, QSizePolicy.Preferred)
+        self.lb_kpi.setMinimumWidth(1)
+        self.lb_kpi.setWordWrap(False)
+        layout.addWidget(self.lb_kpi)
+
         self.model = Top10Model(STOCK_COLUMNS)
         self.table = self._make_table(self.model)
         self.table.setWordWrap(False)
@@ -1154,7 +1394,7 @@ class Top10Page(TablePage):
         self.table.setToolTip(
             "单股视角：双击股东行 → 跳到跨股看该股东还持哪些股\n"
             "跨股视角：双击股东行 → 打开该股东的持仓明细\n"
-            "多股视角：双击行 → 看该股东在该票的逐期明细"
+            "多股视角：行 = 股票 × 股东；行业 / 完整代码 / 比例 / 公告 / 合并标注见单元格悬停提示"
         )
         for i, (_key, _label_, width) in enumerate(STOCK_COLUMNS):
             self.table.setColumnWidth(i, width)
@@ -1206,6 +1446,9 @@ class Top10Page(TablePage):
         self.btn_backfill_prev.setVisible(is_cross and bool(self._prev_end))
         self.btn_periods.setVisible(show_backfill)
         self.stack_filters.setCurrentIndex(0 if is_stock else (1 if is_cross else 2))
+        # 档案条 / KPI 摘要条只属于单股视角
+        self.lb_profile.setVisible(is_stock)
+        self.lb_kpi.setVisible(is_stock)
         self._sync_backfill_controls()
 
     def _running_backfill_end(self) -> str:
@@ -1282,7 +1525,7 @@ class Top10Page(TablePage):
             sort_attr: dict[str, str] = SORT_ATTR_STOCK
             default = "cur_amount"
             unit = "名"
-            col_tips: dict[str, str] = {}
+            col_tips: dict[str, str] = STOCK_COLUMN_TIPS
             default_desc = True
         elif self._view == "cross":
             cols = HOLDER_COLUMNS
@@ -1340,14 +1583,55 @@ class Top10Page(TablePage):
         self.cb_stock.blockSignals(False)
 
     def _stock_names(self) -> dict[str, str]:
-        """6 位码 → 名称（本地申万映射表，零请求；拿不到返回空 dict）。"""
-        if self._stock_names_cache is None:
+        """6 位码 → 名称（本地申万映射表，零请求；拿不到返回空 dict）。
+
+        缓存与 ``get_map()`` 当前快照绑定：运行中刷新申万数据（``reload_map()`` 换单例）后
+        再次调用自动重建，避免页面名称停在旧快照、行业却是新快照（两源不一致）。
+        """
+        try:
+            mp = get_map()
+        except Exception as exc:  # noqa: BLE001 —— 映射表缺失不阻断页面
+            log.warning("股票名称缓存失败：%s", exc)
+            # 瞬时失败保留已有缓存（不要把名称清空）；下次成功时再按快照判断是否重建
+            return self._stock_names_cache or {}
+        if self._stock_names_cache is None or self._stock_names_map is not mp:
             try:
-                self._stock_names_cache = {c: n for c, n in get_map().stock_options()}
+                self._stock_names_cache = (
+                    {c: n for c, n in mp.stock_options()} if mp is not None else {}
+                )
             except Exception as exc:  # noqa: BLE001 —— 映射表缺失不阻断页面
                 log.warning("股票名称缓存失败：%s", exc)
                 self._stock_names_cache = {}
+            self._stock_names_map = mp
         return self._stock_names_cache
+
+    def _stock_identity(self, code: str) -> tuple[str, str]:
+        """6 位码 → (股票名称, 申万一级 / 二级行业)；本地 SwMap 映射，零请求；缺失返回空串。"""
+        try:
+            mp = get_map()
+        except Exception as exc:  # noqa: BLE001 —— 映射表缺失不阻断页面
+            log.warning("股票档案读取失败：%s", exc)
+            return "", ""
+        if mp is None:
+            return "", ""
+        entry = None
+        try:
+            entry = mp.get(code)
+        except Exception:  # noqa: BLE001
+            entry = None
+        name = (getattr(entry, "name", "") or "") if entry is not None else ""
+        industry = " / ".join(
+            x for x in (
+                (getattr(entry, "l1_name", "") or "") if entry is not None else "",
+                (getattr(entry, "l2_name", "") or "") if entry is not None else "",
+            ) if x
+        )
+        if not name:
+            try:
+                name = self._stock_names().get(code, "")
+            except Exception:  # noqa: BLE001
+                name = ""
+        return name, industry
 
     def _current_stock_code(self) -> str:
         """当前输入 → 6 位码（无效返回空串）。"""
@@ -1635,6 +1919,15 @@ class Top10Page(TablePage):
         ts = self._ts_code
         periods = self._store.stock_periods(ds, ts) if ts else []
         self._stock_periods = periods
+        # 档案条里的「本期覆盖（全市场 / 样本 N 只）」：全口径期次覆盖统计（零请求）
+        if ts:
+            try:
+                self._stock_cov = {p.end_date: p for p in self._store.list_periods(ds)}
+            except Exception as exc:  # noqa: BLE001 —— 覆盖统计失败不阻断单股读取
+                log.warning("单股期次覆盖读取失败：%s", exc)
+                self._stock_cov = {}
+        else:
+            self._stock_cov = {}
         ends = [b.end_date for b in periods]
         want_cur = self._cur_end if cur is None else cur
         want_prev = self._prev_end if prev is None else prev
@@ -1718,7 +2011,8 @@ class Top10Page(TablePage):
         * 期次池 = ``period_catalog``（最近 8 个季末）+ 本地已有数据期（降序）；
         * 当前期无数据（未回填）→ ``_rows_all = []``，状态标签「未回填」+ 提示点【回填本期】；
         * 行 = ``Top10Store.period_holders``（已套手工合并口径、按代码+名次升序）；
-          股票名称由页面用本地 SwMap 映射（缺名空串 → 显示 —）；
+          股票名称由页面用本地 SwMap 映射（缺名空串 → 显示 —）；申万一级 / 二级行业
+          同取该映射（``SwMap.get(6 位码)``，零请求；缺映射空串 → 显示 —，导出留空）；
         * 单期明细，无对比期（``_prev_end`` 恒为空）。
         """
         ds = self._dataset
@@ -1737,7 +2031,15 @@ class Top10Page(TablePage):
         self._sync_multi_period_combos()
         cov = self._period_map.get(want) if want else None
         if want and cov is not None and cov.boards > 0:
-            names = self._stock_names()
+            mp = None
+            try:
+                mp = get_map()
+            except Exception as exc:  # noqa: BLE001 —— 映射表缺失不阻断页面（名称/行业留空）
+                log.warning("多股映射加载失败：%s", exc)
+            # 名称与行业统一取自同一次 get_map() 快照（docs/37 §8.4 P2-3）：避免刷新申万数据后
+            # 名称是旧快照、行业是新快照；mp 缺失时才退回名称缓存（行业留空）。
+            names = self._stock_names() if mp is None else {}
+            meta_cache: dict[str, tuple[str, str, str]] = {}
             app = QApplication.instance()
             if app is not None:
                 QApplication.setOverrideCursor(Qt.WaitCursor)
@@ -1746,11 +2048,23 @@ class Top10Page(TablePage):
                 rows: list[PeriodBoardRow] = []
                 for r in raw_rows:
                     c6 = r.ts_code.split(".")[0]
+                    if mp is not None:
+                        meta = meta_cache.get(c6)
+                        if meta is None:
+                            entry = mp.get(c6)
+                            meta = (
+                                (entry.name or "", entry.l1_name or "", entry.l2_name or "")
+                                if entry is not None else ("", "", "")
+                            )
+                            meta_cache[c6] = meta
+                        sname, l1, l2 = meta
+                    else:
+                        sname, l1, l2 = names.get(c6, ""), "", ""
                     rows.append(
                         PeriodBoardRow(
                             ts_code=r.ts_code,
                             stock_code=c6,
-                            stock_name=names.get(c6, ""),
+                            stock_name=sname,
                             end_date=r.end_date,
                             ann_date=r.ann_date,
                             rank=r.rank_no,
@@ -1764,6 +2078,8 @@ class Top10Page(TablePage):
                             tie=r.tie,
                             merged_rows=r.merged_rows,
                             versions=r.versions,
+                            l1_name=l1,
+                            l2_name=l2,
                         )
                     )
             finally:
@@ -2189,7 +2505,61 @@ class Top10Page(TablePage):
         else:
             self._update_multi_hint()
 
+    def _update_stock_profile(self) -> None:
+        """单股档案条 + KPI 摘要条（只读当前已加载数据，零请求）。"""
+        if not self._ts_code:
+            self.lb_profile.setText(NO_STOCK_TEXT)
+            self.lb_profile.setToolTip(NO_STOCK_TEXT)
+            self.lb_kpi.setText("")
+            self.lb_kpi.setToolTip("")
+            return
+        code = self._ts_code.split(".")[0]
+        name, industry = self._stock_identity(code)
+        ds_label = DATASET_LABELS.get(self._dataset, self._dataset)
+        cur_b, prev_b = self._cur_board, self._prev_board
+
+        def _board_txt(b: StockBoard | None, end: str) -> str:
+            if b is None:
+                return f"{end}（无数据）"
+            ann = b.ann_date or "—"
+            extra = f" · {b.versions} 份公告" if b.versions > 1 else ""
+            return f"{end}（公告 {ann}{extra}）"
+
+        if not self._cur_end:
+            period_txt = "本地暂无数据"
+        elif self._prev_end:
+            period_txt = (
+                f"本期 {_board_txt(cur_b, self._cur_end)} vs "
+                f"对比期 {_board_txt(prev_b, self._prev_end)}"
+            )
+        else:
+            period_txt = f"本期 {_board_txt(cur_b, self._cur_end)} · 不对比"
+        cov = self._stock_cov.get(self._cur_end) if self._cur_end else None
+        cov_txt = ""
+        if cov is not None:
+            cov_txt = (
+                "本期覆盖 全市场" if cov.is_full_market(self._universe)
+                else f"本期覆盖 样本 {cov.shsz_stocks} 只"
+            )
+        bits = [f"{code} {name or '（本地映射表无名称）'}"]
+        if industry:
+            bits.append(f"行业 {industry}")
+        bits += [ds_label, period_txt, f"本地 {len(self._stock_periods)} 期"]
+        if cov_txt:
+            bits.append(cov_txt)
+        text = " · ".join(bits)
+        self.lb_profile.setText(text)
+        self.lb_profile.setToolTip(text)
+        k = stock_kpi(self._rows_all)
+        ktxt = stock_kpi_text(k) if self._rows_all else ""
+        self.lb_kpi.setText(ktxt)
+        self.lb_kpi.setToolTip(
+            (ktxt + "\n（按当前股票当前期全榜计算，不受关键词 / 类型 / 状态筛选影响）")
+            if ktxt else "本期榜单为空 · 无 KPI"
+        )
+
     def _update_stock_hint(self) -> None:
+        self._update_stock_profile()
         rows_all = self._rows_all
         rows = self._rows_filtered
         if not rows_all:
@@ -2412,7 +2782,7 @@ class Top10Page(TablePage):
         if self._view == "stock":
             return key in {
                 "cur_amount", "prev_amount", "hold_ratio", "hold_float_ratio",
-                "change_amount", "rank",
+                "change_amount", "change_pct", "rank_change", "rank",
             }
         if self._view == "cross":
             return key in {
@@ -2460,9 +2830,22 @@ class Top10Page(TablePage):
             if not path:
                 return ""
         if self._view == "stock":
-            headers = ["ts_code"] + [label for _k, label, _w in cols]
+            code6 = self._ts_code.split(".")[0] if self._ts_code else ""
+            s_name, s_ind = self._stock_identity(code6) if code6 else ("", "")
+            ds_label = DATASET_LABELS.get(self._dataset, self._dataset)
+            cur_ann = self._cur_board.ann_date if self._cur_board is not None else ""
+            prev_ann = self._prev_board.ann_date if self._prev_board is not None else ""
+            meta_headers = [
+                "ts_code", "stock_name", "industry", "dataset",
+                "cur_end", "prev_end", "cur_ann_date", "prev_ann_date",
+            ]
+            meta_vals = [
+                self._ts_code, s_name, s_ind, ds_label,
+                self._cur_end, self._prev_end, cur_ann, prev_ann,
+            ]
+            headers = meta_headers + [label for _k, label, _w in cols]
             rows = [
-                [self._ts_code] + [export_cell(r, k) for k, _l, _w in cols]
+                meta_vals + [export_cell(r, k) for k, _l, _w in cols]
                 for r in self._rows_view
             ]
         elif self._view == "multi":
@@ -2588,11 +2971,14 @@ class Top10Page(TablePage):
                 self._jump_to_holder(row.holder_name)
         elif self._view == "cross":
             if isinstance(row, HolderAggRow):
-                self._open_detail(row)
-        else:
-            if isinstance(row, PeriodBoardRow):
-                # 多股明细：双击行 → 该股东在该票的逐期明细（ts_code 过滤）
-                self._open_detail_for(row.holder_name, row.ts_code)
+                # 延迟到事件循环下一拍再开窗：同一次双击里 Qt 先发 doubleClicked、槽返回后
+                # 同步再发 activated；若在槽内模态 exec() 阻塞，activated 会被推迟到关窗后
+                # （超过去抖窗口）→ 弹两次。singleShot 在槽返回后只触发一次，第二个信号
+                # 仍落在 0.25s 去抖窗口内被挡住。
+                QTimer.singleShot(0, lambda r=row: self._open_detail(r))
+        elif self._view == "multi":
+            # 多股视角：双击无动作（行业 / 比例 / 公告 / 合并标注已在列表列 + 单元格悬停提示里）
+            return
 
     def _jump_to_holder(self, name: str) -> None:
         """单股双击股东 → 切跨股视角，关键词预填、放开 ≥2、期次/口径保留。"""
@@ -2620,12 +3006,16 @@ class Top10Page(TablePage):
         n = self._agg.stocks_cur if self._agg is not None else 0
         self._jump_note = f"来自单股 {source} 的跳转 · 当前样本 {n} 只"
         self._update_cross_hint()
+        # 冷缓存同步重载 > 0.25s 时，Qt 在本槽返回后补发的 activated 会穿过去抖，按跨股同序号行
+        # 误开明细（docs/37 §8.4 P2-1）。跳转结束时刷新去抖时间戳，把补发的信号挡在窗口内。
+        self._last_activate = time.monotonic()
 
     def build_detail_dialog(self, holder_name: str, ts_code: str | None = None) -> Any:
         """构造明细弹窗（不 exec；自检直接调用它检查内容）。
 
         ``ts_code`` 非空时在**页面层**按票过滤（``holder_detail`` 返回该股东两期在榜的
-        全部股票，不按票筛选）：多股视角双击某只票的单元格只看这一只，0 数据层改动。
+        全部股票，不按票筛选）：跨股 / 按票明细复用保留该能力，0 数据层改动。
+        （多股视角双击已取消弹窗，行业等信息见列表「行业」列与单元格悬停提示。）
         """
         from ui.top10_detail_dialog import HolderDetailDialog
         rows = self._store.holder_detail(
@@ -2652,11 +3042,4 @@ class Top10Page(TablePage):
         if not self._cur_end:
             return
         dlg = self.build_detail_dialog(row.holder_name)
-        dlg.exec()
-
-    def _open_detail_for(self, holder_name: str, code: str | None = None) -> None:
-        """多股视角双击：``code``（完整 ``ts_code``）非空 → 该票明细；为空 → 跨股全量明细。"""
-        if not holder_name or not self._cur_end:
-            return
-        dlg = self.build_detail_dialog(holder_name, ts_code=code)
         dlg.exec()

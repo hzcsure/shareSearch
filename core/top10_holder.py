@@ -301,11 +301,18 @@ class StockBoard:
 
 @dataclass(frozen=True)
 class StockCompareRow:
-    """视角 A 一行（页面 / 导出）。"""
+    """视角 A 一行（页面 / 导出）。
+
+    ``prev_rank``：对比期同名合计后的名次（无对比期 / 上期不在榜为 None）；
+    派生属性 ``rank_delta``（上期名次 − 本期名次，正=名次上升）、``rank_change``
+    （↑N / ↓N / 持平 / 新进 / 退出 / —）、``change_pct``（较上期变动 ÷ 上期持股 × 100，
+    仅在「两期持股数都有且上期 > 0」时计算；新进 / 退出 / 未对比为 None，不写 ±100%）。
+    """
 
     holder_name: str
     holder_type: str = ""
     rank: int | None = None
+    prev_rank: int | None = None
     cur_amount: float | None = None
     prev_amount: float | None = None
     change_amount: float | None = None
@@ -315,6 +322,42 @@ class StockCompareRow:
     cur_ann_date: str = ""
     prev_ann_date: str = ""
     note: str = ""
+
+    @property
+    def rank_delta(self) -> int | None:
+        """名次变化值 = 上期名次 − 本期名次（正=上升，负=下降）；缺一侧名次为 None。"""
+        if self.rank is None or self.prev_rank is None:
+            return None
+        return self.prev_rank - self.rank
+
+    @property
+    def rank_change(self) -> str:
+        """名次变化展示：``↑N`` / ``↓N`` / ``持平`` / ``新进`` / ``退出`` / ``—``。"""
+        if self.rank is None and self.prev_rank is None:
+            return "—"
+        if self.rank is None:
+            return "退出"
+        if self.prev_rank is None:
+            # 有本期无名次：只有「新进前十」才写新进；未对比（无对比期）显示 —
+            return "新进" if self.change_state == STATE_NEW else "—"
+        delta = self.prev_rank - self.rank
+        if delta > 0:
+            return f"↑{delta}"
+        if delta < 0:
+            return f"↓{-delta}"
+        return "持平"
+
+    @property
+    def change_pct(self) -> float | None:
+        """变动比例%（较上期变动 ÷ 上期持股 × 100）；缺失 / 上期 ≤0 返回 None。"""
+        if (
+            self.change_amount is None
+            or self.cur_amount is None
+            or self.prev_amount is None
+            or self.prev_amount <= 0
+        ):
+            return None
+        return self.change_amount / self.prev_amount * 100.0
 
 
 @dataclass(frozen=True)
@@ -867,6 +910,7 @@ def compare_boards(
                         holder_name=name,
                         holder_type=row.holder_type,
                         rank=row.rank_no,
+                        prev_rank=prev_g.rank if prev_g is not None else None,
                         cur_amount=cur_g.amount,
                         prev_amount=prev_amt,
                         change_amount=change,
@@ -889,6 +933,7 @@ def compare_boards(
                     holder_name=name,
                     holder_type=prev_g.holder_type,
                     rank=None,
+                    prev_rank=prev_g.rank,
                     cur_amount=None,
                     prev_amount=prev_amt,
                     change_amount=None,
