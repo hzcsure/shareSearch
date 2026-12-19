@@ -1,27 +1,28 @@
-"""十大股东页（docs/33 + docs/35）：一页三视角。
+"""十大股东页（docs/33 + docs/36 方案 A）：一页三视角。
 
 * **单股视角**：这只股票谁在持——两期十大股东 / 十大流通股东对比、同名重复、
   手工合并；可点【拉取数据】按「近 4 期 / 全部历史」幂等入库（仅此一个联网入口）。
 * **跨股视角**：这个股东还持哪些股——把本地缓存按股东名称跨股票归集，给出
   持股只数 / 合计持股 / 四类变动只数；双击行打开「股东持仓明细」弹窗。
-* **多股视角**（docs/35 方案 B）：这几只票里都有谁——行 = 股东（各票并集）、
-  列 = 股东名 + 每票一列（比例% + 状态符号）+ 只数；只读本地、0 请求；
-  双击票列单元格看该票明细、双击其它列看跨股明细。
+* **多股视角**（docs/36 方案 A）：按期看全市场十大股东明细——行 = 股票 × 股东，
+  含股票代码 + 股票名称 + 股东信息；按期回填（可多次刷新幂等）、档期状态标签、
+  每页 50–1000 条内存分页；双击行看该股东在该票的逐期明细。
 
 同一类 `Top10Page(TablePage)` 承载三个视角：切视角时把「列定义 + 排序映射 +
 默认排序 + 量词」写到实例属性上（遮蔽类属性），不改 `ui/table_page.py`。
-打开页面只读本地库（0 请求）；跨股视角的【回填本期】/【回填对比期】/【报告期管理】
-是唯一的按期全市场回填入口（S4 回填包）。
+打开页面只读本地库（0 请求）；【回填本期】/【报告期管理】在跨股与多股视角
+共享显示（S4 回填包），是唯一的按期全市场回填入口。
 """
 from __future__ import annotations
 
 import time
-from dataclasses import dataclass, field
+from dataclasses import dataclass
 from typing import Any
 
 from PySide6.QtCore import QAbstractTableModel, QModelIndex, QObject, Qt, Signal
 from PySide6.QtGui import QColor
 from PySide6.QtWidgets import (
+    QApplication,
     QButtonGroup,
     QCheckBox,
     QComboBox,
@@ -72,6 +73,8 @@ from ui.table_page import PageSplitter, TablePage, clip, friendly_error
 log = get_logger("top10")
 
 PAGE_SIZES = ["50", "100", "200", "500", "全部"]
+#: 多股视角每页条数（**不含「全部」**：5 万+ 行一次性进表格会明显卡顿；导出仍全量）
+MULTI_PAGE_SIZES = ["50", "100", "200", "500", "1000"]
 HINT_LIMIT = 126
 
 NO_STOCK_TEXT = "请选择股票 · 输入代码（如 600519）或从下拉选择 · 再点【拉取数据】"
@@ -108,38 +111,58 @@ HOLDER_COLUMNS: tuple[tuple[str, str, int], ...] = (
 STOCK_COL_KEYS = [c[0] for c in STOCK_COLUMNS]
 HOLDER_COL_KEYS = [c[0] for c in HOLDER_COLUMNS]
 
-#: 多股视角（docs/35 方案 B）：一次最少 2 只（少于此只是「1 只票的矩阵」），
-#: 默认建议 2–6 只，上限 8 只（N=8 列宽合计 1100 > 面板内宽 1006 → 允许横向滚动）。
-MULTI_MIN = 2
-MULTI_MAX = 8
+#: 多股视角列（docs/36 §5.4）：(键, 标题, 宽度)。合计 946px ≤ 面板内宽 1006
+MULTI_COLUMNS: tuple[tuple[str, str, int], ...] = (
+    ("stock_code", "股票代码", 76),
+    ("stock_name", "股票名称", 96),
+    ("holder_name", "股东名称", 210),
+    ("holder_type", "股东类型", 84),
+    ("hold_amount", "持股数(股)", 100),
+    ("hold_ratio", "持股比例%", 78),
+    ("hold_float_ratio", "流通比例%", 78),
+    ("hold_change", "变动(股)", 96),
+    ("rank", "名次", 44),
+    ("ann_date", "公告日", 84),
+)
+MULTI_COL_KEYS = [c[0] for c in MULTI_COLUMNS]
 
-#: 单元格状态符号（与单股「变动状态」同一套口径）：▲ 增持 / ▼ 减持 / ● 不变 /
-#: ＋ 新进前十 / － 退出前十（退出格显示「－」而非比例）/ 未对比无符号。
-STATE_SYMBOLS: dict[str, str] = {
-    STATE_ADD: "▲",
-    STATE_CUT: "▼",
-    STATE_FLAT: "●",
-    STATE_NEW: "＋",
-    STATE_EXIT: "－",
-    STATE_NONE: "",
+#: 多股表头 tooltip（列键 → 文本）：口径与单股的差异写在这里
+MULTI_COLUMN_TIPS: dict[str, str] = {
+    "stock_code": "6 位股票代码（完整 ts_code 见单元格 tooltip）· 默认按代码升序、同票名次升序",
+    "stock_name": "股票名称来自本地申万映射表（SwMap，零请求）；缺名显示 —",
+    "holder_type": "股东类型（接口原值）",
+    "hold_ratio": "持股比例%（接口原值两位小数，不 ×100）· 期次 · 口径 · 全市场/样本",
+    "hold_float_ratio": "流通持股比例%（接口原值两位小数，不 ×100）",
+    "hold_change": (
+        "接口原始变动字段（hold_change 原值）：正=增持 / 负=减持；"
+        "与单股由两期差算的「较上期变动」口径不同"
+    ),
+    "rank": "名次 = 该票该期榜单内按持股数降序派生（1..10；手工合并后重排）",
+    "ann_date": "该榜最新公告日（多公告时取最新整榜）",
 }
 
 
-def multi_columns(codes: list[str]) -> tuple[tuple[str, str, int], ...]:
-    """多股视角列：(键, 标题, 宽度) —— 股东名 + 类型 + 每票一列 + 只数。
+def _period_tip(row: "PeriodBoardRow", key: str) -> str:
+    """多股明细单元格 tooltip：完整代码 / 名称 / 期次 / 名次 / 持股数 / 比例 / 标注。"""
+    detail = (
+        f"第 {row.rank} 名 · 持股 {fmt_int(row.hold_amount)} 股 · "
+        f"占比 {fmt_pct(row.hold_ratio)}% · 流通 {fmt_pct(row.hold_float_ratio)}% · "
+        f"变动 {fmt_signed(row.hold_change)} · 公告日 {row.ann_date or '—'}"
+    )
+    extras: list[str] = []
+    if row.merged_rows > 1:
+        extras.append(f"已手工合并 {row.merged_rows} 行")
+    if row.versions > 1:
+        extras.append(f"多公告 {row.versions} 版 · 取最新")
+    if row.dup_name:
+        extras.append("同名重复 · 原样保留")
+    tail = ("\n" + "；".join(extras)) if extras else ""
+    title = f"{row.ts_code} {row.stock_name or '（本地映射表无名称）'} · {row.end_date}"
+    # 股东列也带「完整代码 + 名称 + 期次」标题行，与其它列信息一致（便于跨票核对）
+    if key == "holder_name":
+        return f"{row.holder_name}\n{title}\n{detail}{tail}"
+    return f"{title}\n{detail}{tail}"
 
-    列 key 用 ``s_{6位码}``（合法标识符后缀，对应行对象上 ``ratio_{码}`` /
-    ``amt_{码}`` / ``state_{码}`` 三个真实属性）；表头只显示 6 位代码，
-    名称与期次进表头 tooltip。空清单时退化为 3 列（股东名称 / 股东类型 / 只数）。
-    """
-    cols: list[tuple[str, str, int]] = [
-        ("holder_name", "股东名称", 220),
-        ("holder_type", "股东类型", 88),
-    ]
-    for code in codes:
-        cols.append((f"s_{code}", str(code), 92))
-    cols.append(("stock_count", "只数", 56))
-    return tuple(cols)
 
 SORT_ATTR_STOCK = {
     "rank": "rank", "holder_name": "holder_name", "holder_type": "holder_type",
@@ -154,6 +177,8 @@ SORT_ATTR_HOLDER = {
     "add_count": "add_count", "cut_count": "cut_count",
     "exit_count": "exit_count", "note": "note",
 }
+#: 多股视角：列键与页面行属性同名（缺省排序 ``stock_code`` 升序 + 原顺序名次升序）
+SORT_ATTR_MULTI = {k: k for k in MULTI_COL_KEYS}
 
 # 颜色：与 ui/holders_page.py 同一套 hex（不跨页 import）
 RED_HEX = "#c62828"
@@ -173,63 +198,42 @@ _NUM_HOLDER_KEYS = {
     "stock_count", "total_amount", "total_change",
     "new_count", "add_count", "cut_count", "exit_count",
 }
+#: 多股明细的数值列（右对齐 / 数值排序 / 导出写整数）
+_NUM_MULTI_KEYS = {"hold_amount", "hold_ratio", "hold_float_ratio", "hold_change", "rank"}
 
 
-# ---------------------------------------------------------------- 多股行（docs/35 方案 B）
+# ---------------------------------------------------------------- 多股明细行（docs/36 方案 A）
 @dataclass
-class MultiStockRow:
-    """多股视角一行：一名股东 × N 只票（每票一格 ``StockCompareRow``）。
+class PeriodBoardRow:
+    """多股视角一行：某只票在某期的一名股东（= ``PeriodHolderRow`` + 股票名称）。
 
-    * ``cells``：key = 6 位码，value = 该票 ``compare_boards`` 的行（含退出 / 仅上期行）；
-    * ``states``：所有非空变动状态的集合（供「任一票 X」筛选）；
-    * ``missing_codes``：本期本地无榜的票（整列 ``—`` + tooltip 指向单股 / 跨股回填）；
-    * ``prev_only``：本期 0 只、仅上期在榜（勾「含上期仅在榜」才会出现）；
-    * ``code_count``：当前清单里的票数（= 列数里的票列数；``cells`` 只含「这名股东
-      有格子」的票，两者不是一回事，tooltip 要说清「在 N 只票中在榜 M 只」）。
-
-    **不能有名为 ``change_state`` 的属性**：``foreground()`` 用
-    ``hasattr(row, "change_state")`` 区分单股行（``StockCompareRow``）。
-    每票的排序 / 导出靠构建后挂上的真实属性 ``ratio_{码}`` / ``amt_{码}``
-    / ``state_{码}``（``TablePage._sorted_rows`` 走 ``getattr(row, attr)``）。
+    * ``stock_code``：6 位代码（保前导零）；``ts_code``：完整代码（导出首列 / 双击明细）；
+    * ``stock_name``：本地 SwMap 映射名（缺名空串，显示 ``—``）；
+    * ``rank``：名次（= 数据层 ``rank_no``；手工合并后已重排）；
+    * ``merged_rows > 1``：该行是读取层手工合并折叠出的行；
+    * ``versions > 1``：该票本期多公告（取最新整榜）；``dup_name``：同名重复原样保留。
     """
 
-    holder_name: str
+    ts_code: str
+    stock_code: str
+    stock_name: str = ""
+    end_date: str = ""
+    ann_date: str = ""
+    rank: int = 0
+    holder_name: str = ""
     holder_type: str = ""
-    stock_count: int = 0
-    total_amount: float | None = None
-    note: str = ""
-    cells: dict[str, StockCompareRow] = field(default_factory=dict)
-    states: set[str] = field(default_factory=set)
-    missing_codes: set[str] = field(default_factory=set)
-    prev_only: bool = False
-    cur_end: str = ""
-    code_count: int = 0
+    hold_amount: float | None = None
+    hold_ratio: float | None = None
+    hold_float_ratio: float | None = None
+    hold_change: float | None = None
+    dup_name: bool = False
+    tie: bool = False
+    merged_rows: int = 0
+    versions: int = 1
 
-    def cell_tip(self, code: str) -> str:
-        """某票格子的 tooltip（docs/35 §5.3）：持股数 / 名次 / 两期数都放这里。"""
-        if code in self.missing_codes:
-            when = self.cur_end or "本期"
-            return f"本地无 {code} 的 {when} 榜 · 去单股拉取或跨股回填"
-        cell = self.cells.get(code)
-        if cell is None:
-            return "未在榜"
-        state = cell.change_state or ""
-        if cell.cur_amount is None:
-            cur_part = "本期持股数缺失"
-        else:
-            cur_part = f"本期 {fmt_int(cell.cur_amount)} 股"
-        if cell.rank is not None:
-            cur_part = f"{cur_part}（第 {cell.rank} 名）"
-        if state == STATE_EXIT:
-            prev_part = "上期持股数缺失" if cell.prev_amount is None else f"上期 {fmt_int(cell.prev_amount)} 股"
-            return f"退出前十 · {prev_part}"
-        if state in (STATE_ADD, STATE_CUT, STATE_FLAT):
-            prev_part = "上期持股数缺失" if cell.prev_amount is None else f"上期 {fmt_int(cell.prev_amount)} 股"
-            change = fmt_signed(cell.change_amount)
-            return f"{cur_part}· {prev_part} · {state} {change}"
-        if state == STATE_NEW:
-            return f"新进前十 · {cur_part}"
-        return f"未对比 · {cur_part}"
+    def tip(self, key: str) -> str:
+        """某列单元格的 tooltip（转发纯函数 ``_period_tip``）。"""
+        return _period_tip(self, key)
 
 
 # ---------------------------------------------------------------- 展示/导出纯函数
@@ -251,21 +255,25 @@ def fmt_pct(value: float | None) -> str:
 def display_text(row: Any, key: str) -> str:
     """表格显示：缺失统一 ``—``；持股数千分位；变动带 +/−；比例两位小数。
 
-    多股票列（``s_{6位码}``）：本期在榜 → 「比例% + 状态符号」（如 ``1.00 ▲``）；
-    仅上期在榜 → ``－``；本地无该票该期榜 / 未在榜 → ``—``。
+    多股明细行（``PeriodBoardRow``）：股票代码 / 名称 / 股东名 / 类型缺失均 ``—``；
+    持股数走 ``fmt_int``、变动走 ``fmt_signed``（正数带 +）、比例走 ``fmt_pct``。
     """
-    if key.startswith("s_"):
-        code = key[2:]
-        if isinstance(row, MultiStockRow) and code in row.missing_codes:
-            return "—"
-        state = getattr(row, f"state_{code}", "") or ""
-        if state == STATE_EXIT:
-            return STATE_SYMBOLS.get(STATE_EXIT, "－")
-        ratio = getattr(row, f"ratio_{code}", None)
-        if ratio is None:
-            return "—"
-        sym = STATE_SYMBOLS.get(state, "")
-        return f"{ratio:.2f} {sym}" if sym else f"{ratio:.2f}"
+    if isinstance(row, PeriodBoardRow):
+        if key == "stock_code":
+            return row.stock_code or "—"
+        if key == "stock_name":
+            return row.stock_name or "—"
+        if key == "holder_name":
+            return row.holder_name or "—"
+        if key == "ann_date":
+            return row.ann_date or "—"
+        if key == "hold_amount":
+            return fmt_int(row.hold_amount)
+        if key == "hold_change":
+            return fmt_signed(row.hold_change)
+        if key == "rank":
+            return "—" if row.rank is None else str(row.rank)
+        # holder_type / hold_ratio / hold_float_ratio 继续走下方通用分支
     if key == "holder_name":
         return row.holder_name or "—"
     if key == "holder_type":
@@ -300,12 +308,16 @@ def display_text(row: Any, key: str) -> str:
 def export_cell(row: Any, key: str) -> str:
     """CSV 导出单元格：无千分位、无 %、无 + 号、缺失留空（便于回读）。
 
-    多股票列（``s_{6位码}``）只导出纯比例数值（两位小数、无状态符号、缺失留空），
-    这样 CSV 降级成数值列、可回读；状态符号留在界面单元格里。
+    多股明细行（``PeriodBoardRow``）：``stock_code`` 原样保前导零（不转 int）、
+    ``ann_date`` 原样、数值列写整数、缺失留空。
     """
-    if key.startswith("s_"):
-        ratio = getattr(row, f"ratio_{key[2:]}", None)
-        return "" if ratio is None else f"{float(ratio):.2f}"
+    if isinstance(row, PeriodBoardRow):
+        if key == "stock_code":
+            return str(row.stock_code or "")
+        if key == "stock_name":
+            return str(row.stock_name or "")
+        if key == "ann_date":
+            return str(row.ann_date or "")
     val = getattr(row, key, None)
     if key in {"holder_name", "holder_type", "change_state", "note"}:
         return str(val or "")
@@ -313,25 +325,28 @@ def export_cell(row: Any, key: str) -> str:
         return ""
     if key in {"hold_ratio", "hold_float_ratio"}:
         return f"{float(val):.2f}"
-    if key in _NUM_STOCK_KEYS or key in _NUM_HOLDER_KEYS:
+    if key in _NUM_STOCK_KEYS or key in _NUM_HOLDER_KEYS or key in _NUM_MULTI_KEYS:
         return str(int(round(float(val))))
     return str(val)
 
 
 def foreground(row: Any, key: str) -> QColor | None:
-    """三视角的着色（新进/增持红、减持/退出绿、不变灰、未对比浅灰、备注琥珀）。"""
-    if key.startswith("s_"):
-        code = key[2:]
-        if isinstance(row, MultiStockRow) and code in row.missing_codes:
-            return MUTED
-        state = getattr(row, f"state_{code}", "") or ""
-        if state in (STATE_NEW, STATE_ADD):
-            return RED
-        if state in (STATE_CUT, STATE_EXIT):
+    """三视角的着色（新进/增持红、减持/退出绿、不变灰、未对比浅灰、备注琥珀）。
+
+    多股明细行：``hold_change`` 正红 / 负绿 / 0 与缺失灰；其余列缺失值灰。
+    """
+    if isinstance(row, PeriodBoardRow):
+        if key == "hold_change":
+            v = row.hold_change
+            if v is None or v == 0:
+                return MUTED
+            if v > 0:
+                return RED
             return GREEN
-        if state == STATE_FLAT:
-            return FLAT
-        return MUTED
+        if key in {"holder_name", "holder_type", "stock_name", "ann_date"}:
+            if not getattr(row, key, ""):
+                return MUTED
+        return None
     is_stock_row = hasattr(row, "change_state")
     if key == "note":
         return WARN if getattr(row, "note", "") else None
@@ -435,18 +450,18 @@ class Top10Model(QAbstractTableModel):
         if role == Qt.DisplayRole:
             return display_text(row, key)
         if role == Qt.TextAlignmentRole:
-            if key in _NUM_STOCK_KEYS or key in _NUM_HOLDER_KEYS:
-                return int(Qt.AlignRight | Qt.AlignVCenter)
-            if key.startswith("s_"):
+            if key in _NUM_STOCK_KEYS or key in _NUM_HOLDER_KEYS or key in _NUM_MULTI_KEYS:
                 return int(Qt.AlignRight | Qt.AlignVCenter)
             if key == "change_state":
+                return int(Qt.AlignCenter)
+            if key in {"stock_code", "ann_date"}:
                 return int(Qt.AlignCenter)
             return int(Qt.AlignLeft | Qt.AlignVCenter)
         if role == Qt.ForegroundRole:
             return foreground(row, key)
         if role == Qt.ToolTipRole:
-            if key.startswith("s_") and hasattr(row, "cell_tip"):
-                return row.cell_tip(key[2:])
+            if isinstance(row, PeriodBoardRow):
+                return _period_tip(row, key)
             if key == "holder_name":
                 return row.holder_name
             if key == "rank":
@@ -460,17 +475,6 @@ class Top10Model(QAbstractTableModel):
                 return row.note
             if key == "change_state" and hasattr(row, "change_state"):
                 return "与对比期同名合计持股数比较；无对比期或持股数缺失时显示「未对比」"
-            if key == "stock_count" and isinstance(row, MultiStockRow):
-                total_part = (
-                    f"合计持股 {fmt_int(row.total_amount)} 股"
-                    if row.total_amount is not None
-                    else "本期各票均无持股数（合计 —）"
-                )
-                return (
-                    f"本期在 {row.code_count or len(row.cells)} 只票中在榜 {row.stock_count} 只"
-                    f" · {total_part}"
-                    + (f" · 备注：{row.note}" if row.note else "")
-                )
             if key == "stock_count" and isinstance(row, HolderAggRow):
                 return (
                     f"本期在榜股票数 {row.stock_count} 只 · 可比 {row.stock_count - row.new_count} 只"
@@ -551,45 +555,44 @@ class AggCriteria:
         return " · ".join(parts) or "全部"
 
 
-@dataclass
+@dataclass(frozen=True)
 class MultiCriteria:
-    """多股视角筛选（纯内存；``include_exited`` 影响行集合的构建，这里只用于 label）。"""
+    """多股明细筛选（纯内存）：关键词三合一（股东名 / 6 位代码 / 股票名称）+ 类型。"""
 
     keyword: str = ""
     holder_type: str = ""
-    min_count: int = 0          # 0=全部 / 2 / 3 / 4（持股只数下限）
-    state: str = ""             # 空=全部；否则「任一票该状态」
-    include_exited: bool = False
+
+    def tokens(self) -> list[str]:
+        """关键词拆词：全角 / 半角空白都当分隔符（多词 AND）。"""
+        raw = str(self.keyword or "").replace("\u3000", " ").replace("\xa0", " ")
+        return raw.split()
 
     def is_noop(self) -> bool:
-        return not (
-            self.keyword or self.holder_type or self.min_count or self.state or self.include_exited
-        )
+        return not (self.tokens() or self.holder_type)
 
-    def match(self, row: MultiStockRow) -> bool:
-        if self.min_count and int(getattr(row, "stock_count", 0) or 0) < int(self.min_count):
-            return False
+    def match(self, row: PeriodBoardRow) -> bool:
         if self.holder_type and row.holder_type != self.holder_type:
             return False
-        if self.state and self.state not in getattr(row, "states", set()):
-            return False
-        if self.keyword and self.keyword.lower() not in row.holder_name.lower():
-            return False
-        return True
+        tokens = self.tokens()
+        if not tokens:
+            return True
+        hay = "\n".join((
+            row.holder_name or "",
+            row.stock_name or "",
+            row.stock_code or "",
+            row.ts_code or "",
+        )).lower()
+        return all(tok.lower() in hay for tok in tokens)
 
     def label(self) -> str:
-        parts: list[str] = []
-        if self.keyword:
-            parts.append(f"含「{self.keyword}」")
+        kw = " ".join(self.tokens())
+        if kw and self.holder_type:
+            return f"关键词 {kw} · {self.holder_type}"
+        if kw:
+            return f"关键词 {kw}"
         if self.holder_type:
-            parts.append(self.holder_type)
-        if self.min_count:
-            parts.append(f"持股 ≥{int(self.min_count)} 只")
-        if self.state:
-            parts.append(f"任一票{self.state}")
-        if self.include_exited:
-            parts.append("含上期仅在榜")
-        return " · ".join(parts) or "全部"
+            return self.holder_type
+        return ""
 
 
 # ---------------------------------------------------------------- 后台线程
@@ -721,12 +724,8 @@ class Top10Page(TablePage):
         self._backfill: tuple[str, str, str] | None = None   # (which, dataset, end_date)
         self._backfill_cancel_requested = False
         self._backfill_worker: Any = None
-        # 多股视角（docs/35 方案 B）：清单（6 位码，保序）/ 期次并集 / 缺票 / 多公告票
-        self._multi_codes: list[str] = []
-        self._multi_ends: list[str] = []
-        self._multi_missing_cur: list[str] = []
-        self._multi_missing_prev: list[str] = []
-        self._multi_multi_ann: list[str] = []
+        # 多股视角（docs/36 方案 A）：期次池（period_catalog ∪ 本地已有数据期）
+        self._multi_periods: list[PeriodCoverage] = []
         self._stock_names_cache: dict[str, str] | None = None
         self._criteria: Any = StockCriteria()
 
@@ -762,7 +761,7 @@ class Top10Page(TablePage):
         snap = f"{self._cur_end} vs {self._prev_end}" if self._cur_end and self._prev_end else self._cur_end
         return {
             "label": "十大股东",
-            "unit": "位" if self._view == "cross" else "名",
+            "unit": "位" if self._view == "cross" else ("行" if self._view == "multi" else "名"),
             "snap_at": snap,
             "rows": len(self._rows_all),
             "hits": len(self._rows_filtered),
@@ -797,9 +796,9 @@ class Top10Page(TablePage):
             ),
             (
                 self.btn_view_multi,
-                "多股：多股并排对比 · 选 2–6 只（最多 8 只）\n"
-                "行=股东、列=股票 · 只读本地（0 请求）\n"
-                "双击股票列单元格 → 看该票明细；双击其它列 → 看跨股明细",
+                "多股：按期看全市场十大股东明细（行=股票×股东，含代码 / 名称 / 股东信息）\n"
+                "按期回填、档期状态管理、可多次刷新（幂等）\n"
+                "双击行 → 看该股东在该票的逐期明细",
             ),
         ):
             btn.setObjectName("chip")
@@ -851,7 +850,10 @@ class Top10Page(TablePage):
         # 报告期（共用）
         self.cb_cur = QComboBox()
         self.cb_cur.setFixedWidth(120)
-        self.cb_cur.setToolTip("报告期（本期）· 选项来自本地已入库榜单；无缓存时显示占位")
+        self.cb_cur.setToolTip(
+            "报告期（本期）· 选项来自本地已入库榜单；\n"
+            "多股池 = 最近 8 个季末 + 本地已有数据期（未回填季末带「（未回填）」标记）"
+        )
         self.cb_cur.currentIndexChanged.connect(lambda _i: self._on_period_changed("cur"))
         row1.addWidget(self.cb_cur)
 
@@ -989,12 +991,6 @@ class Top10Page(TablePage):
         self.btn_merge.clicked.connect(self._on_merge_clicked)
         row.addWidget(self.btn_merge)
 
-        self.btn_add_multi = QPushButton("加入多股")
-        self.btn_add_multi.setFixedWidth(80)
-        self.btn_add_multi.setToolTip("把当前单股加入【多股】清单并切到多股视角（最多 8 只）")
-        self.btn_add_multi.clicked.connect(self._on_add_current_to_multi)
-        row.addWidget(self.btn_add_multi)
-
         row.addStretch(1)
         self.btn_reset_stock = QPushButton("重置")
         self.btn_reset_stock.setFixedWidth(60)
@@ -1047,126 +1043,44 @@ class Top10Page(TablePage):
         return page
 
     def _build_multi_filters(self) -> QWidget:
-        """多股视角第三栈：第一行 = 清单（添加 / 移除 / 计数 / 清空 / 当前清单），
-        第二行 = 筛选（关键词 / 类型 / 只数 / 任一票状态 / 含上期仅在榜 / 重置）。"""
+        """多股视角第三栈（docs/36 §5.5）：状态标签 + 关键词（股东/代码/名称三合一）
+        + 股东类型 + 重置（单行）。"""
         page = QWidget()
-        outer = QVBoxLayout(page)
-        outer.setContentsMargins(0, 0, 0, 0)
-        outer.setSpacing(8)
-
-        # ---- 清单行 ----
-        row = QHBoxLayout()
+        row = QHBoxLayout(page)
         row.setContentsMargins(0, 0, 0, 0)
         row.setSpacing(8)
-        row.addWidget(self._label("多股清单"))
-        self.cb_multi_add = QComboBox()
-        self.cb_multi_add.setEditable(True)
-        self.cb_multi_add.setFixedWidth(200)
-        self.cb_multi_add.setInsertPolicy(QComboBox.NoInsert)
-        self.cb_multi_add.setToolTip(
-            "输入或选择要加入【多股】清单的股票：6 位代码（如 600519）或「代码 名称」\n"
-            "下拉池来自本地申万映射表（沪深，零请求）；回车或选中即加入"
-        )
-        self.cb_multi_add.lineEdit().setPlaceholderText("代码 / 名称 · 回车加入")
-        self.cb_multi_add.lineEdit().returnPressed.connect(self._on_multi_add)
-        self.cb_multi_add.activated.connect(lambda _i: self._on_multi_add())
-        row.addWidget(self.cb_multi_add)
 
-        self.btn_multi_add = QPushButton("加入")
-        self.btn_multi_add.setFixedWidth(56)
-        self.btn_multi_add.setToolTip("把输入框里的股票加入清单（最多 8 只）")
-        self.btn_multi_add.clicked.connect(lambda _c=False: self._on_multi_add())
-        row.addWidget(self.btn_multi_add)
+        self.lb_state_multi = QLabel("暂无报告期")
+        self.lb_state_multi.setObjectName("hint")
+        self.lb_state_multi.setStyleSheet(f"color: {MUTED_HEX}; font-weight: 600;")
+        self.lb_state_multi.setMinimumWidth(170)
+        self.lb_state_multi.setToolTip("档期状态（全市场 / 样本 / 未回填 / 回填中）")
+        row.addWidget(self.lb_state_multi)
 
-        self.cb_multi_remove = QComboBox()
-        self.cb_multi_remove.setFixedWidth(150)
-        self.cb_multi_remove.addItem("移除…", "")
-        self.cb_multi_remove.setToolTip("从清单里选一只股票移除（列与行集合随之重建）")
-        row.addWidget(self.cb_multi_remove)
-
-        self.btn_multi_remove = QPushButton("移除")
-        self.btn_multi_remove.setFixedWidth(56)
-        self.btn_multi_remove.setToolTip("移除选中的那只股票")
-        self.btn_multi_remove.clicked.connect(lambda _c=False: self._on_multi_remove())
-        row.addWidget(self.btn_multi_remove)
-
-        self.lb_multi_count = QLabel("0 / 8 只")
-        self.lb_multi_count.setObjectName("hint")
-        self.lb_multi_count.setFixedWidth(64)
-        self.lb_multi_count.setToolTip(f"清单只数（最多 {MULTI_MAX} 只；建议 {MULTI_MIN}–6 只）")
-        row.addWidget(self.lb_multi_count)
-
-        self.btn_multi_clear = QPushButton("清空")
-        self.btn_multi_clear.setFixedWidth(60)
-        self.btn_multi_clear.setToolTip("清空多股清单（回到空态；列退化为 3 列）")
-        self.btn_multi_clear.clicked.connect(lambda _c=False: self._clear_multi_codes())
-        row.addWidget(self.btn_multi_clear)
-
-        self.lb_multi_list = QLabel("未添加")
-        self.lb_multi_list.setObjectName("hint")
-        self.lb_multi_list.setSizePolicy(QSizePolicy.Ignored, QSizePolicy.Preferred)
-        self.lb_multi_list.setMinimumWidth(1)
-        self.lb_multi_list.setWordWrap(False)
-        self.lb_multi_list.setToolTip("多股清单为空 · 手输代码或从单股视角点【加入多股】")
-        row.addWidget(self.lb_multi_list, 1)
-        outer.addLayout(row)
-
-        # ---- 筛选行 ----
-        frow = QHBoxLayout()
-        frow.setContentsMargins(0, 0, 0, 0)
-        frow.setSpacing(8)
-        frow.addWidget(self._label("关键词"))
         self.ed_kw_multi = QLineEdit()
-        self.ed_kw_multi.setPlaceholderText("股东名称")
-        self.ed_kw_multi.setFixedWidth(96)
-        self.ed_kw_multi.setToolTip("按股东名称模糊匹配（内存过滤）")
+        self.ed_kw_multi.setPlaceholderText("股东 / 代码 / 名称")
+        self.ed_kw_multi.setFixedWidth(130)
+        self.ed_kw_multi.setToolTip(
+            "关键词三合一：股东名称 / 6 位股票代码 / 股票名称，任一子串命中（不区分大小写）\n"
+            "空格分隔多个词 = AND（每个词都要命中）"
+        )
         self.ed_kw_multi.textChanged.connect(self._apply_filters)
-        frow.addWidget(self.ed_kw_multi)
+        row.addWidget(self.ed_kw_multi)
 
-        frow.addSpacing(6)
-        frow.addWidget(self._label("股东类型"))
+        row.addWidget(self._label("股东类型"))
         self.cb_type_multi = QComboBox()
         self.cb_type_multi.addItem("全部", "")
         self.cb_type_multi.setFixedWidth(110)
-        self.cb_type_multi.setToolTip("股东类型（从当前多股行集现取，不硬编码）")
+        self.cb_type_multi.setToolTip("股东类型（从当前多股明细行集现取，不硬编码）")
         self.cb_type_multi.currentIndexChanged.connect(self._apply_filters)
-        frow.addWidget(self.cb_type_multi)
+        row.addWidget(self.cb_type_multi)
 
-        frow.addWidget(self._label("只数"))
-        self.cb_count_multi = QComboBox()
-        for _label, _n in (("全部", 0), ("≥2 只", 2), ("≥3 只", 3), ("≥4 只", 4)):
-            self.cb_count_multi.addItem(_label, _n)
-        self.cb_count_multi.setFixedWidth(88)
-        self.cb_count_multi.setToolTip("只看在这 N 只票中至少上榜 N 只的股东（只数 = 本期在榜票数）")
-        self.cb_count_multi.currentIndexChanged.connect(self._apply_filters)
-        frow.addWidget(self.cb_count_multi)
-
-        frow.addWidget(self._label("任一票状态"))
-        self.cb_state_multi = QComboBox()
-        self.cb_state_multi.addItem("全部", "")
-        for st in CHANGE_STATES:
-            self.cb_state_multi.addItem(st, st)
-        self.cb_state_multi.setFixedWidth(110)
-        self.cb_state_multi.setToolTip(
-            "至少有一只票的该格状态 = 所选（无对比期时除「未对比」外命中 0）"
-        )
-        self.cb_state_multi.currentIndexChanged.connect(self._apply_filters)
-        frow.addWidget(self.cb_state_multi)
-
-        self.chk_multi_exit = QCheckBox("含上期仅在榜")
-        self.chk_multi_exit.setToolTip(
-            "勾选后并入「本期 0 只、仅上期在榜」的股东（其受影响格显示 －；需重读本地）"
-        )
-        self.chk_multi_exit.toggled.connect(self._on_multi_exited_toggled)
-        frow.addWidget(self.chk_multi_exit)
-
-        frow.addStretch(1)
+        row.addStretch(1)
         self.btn_reset_multi = QPushButton("重置")
         self.btn_reset_multi.setFixedWidth(60)
-        self.btn_reset_multi.setToolTip("清空关键词/类型/只数/任一票状态，取消「含上期仅在榜」（不清清单）")
+        self.btn_reset_multi.setToolTip("清空关键词 / 股东类型（不动期次与口径）")
         self.btn_reset_multi.clicked.connect(self.reset_filters)
-        frow.addWidget(self.btn_reset_multi)
-        outer.addLayout(frow)
+        row.addWidget(self.btn_reset_multi)
         return page
 
     @staticmethod
@@ -1239,7 +1153,8 @@ class Top10Page(TablePage):
         self.table.setTextElideMode(Qt.ElideRight)
         self.table.setToolTip(
             "单股视角：双击股东行 → 跳到跨股看该股东还持哪些股\n"
-            "跨股视角：双击股东行 → 打开该股东的持仓明细"
+            "跨股视角：双击股东行 → 打开该股东的持仓明细\n"
+            "多股视角：双击行 → 看该股东在该票的逐期明细"
         )
         for i, (_key, _label_, width) in enumerate(STOCK_COLUMNS):
             self.table.setColumnWidth(i, width)
@@ -1278,29 +1193,40 @@ class Top10Page(TablePage):
         is_stock = self._view == "stock"
         is_cross = self._view == "cross"
         is_multi = self._view == "multi"
+        show_backfill = is_cross or is_multi
         self.btn_view_stock.setChecked(is_stock)
         self.btn_view_cross.setChecked(is_cross)
         self.btn_view_multi.setChecked(is_multi)
         for w in (self.cb_stock, self.cb_scope, self.btn_fetch):
             w.setVisible(is_stock)
-        # 回填/期次管理按钮只在跨股视角出现（文案与启用见 _sync_backfill_controls）
-        self.btn_backfill_cur.setVisible(is_cross)
+        # 对比期只在单股 / 跨股可见（多股是单期明细，无对比期）
+        self.cb_prev.setVisible(is_stock or is_cross)
+        # 回填 / 期次管理按钮在跨股与多股共享显示（文案与启用见 _sync_backfill_controls）
+        self.btn_backfill_cur.setVisible(show_backfill)
         self.btn_backfill_prev.setVisible(is_cross and bool(self._prev_end))
-        self.btn_periods.setVisible(is_cross)
+        self.btn_periods.setVisible(show_backfill)
         self.stack_filters.setCurrentIndex(0 if is_stock else (1 if is_cross else 2))
         self._sync_backfill_controls()
+
+    def _running_backfill_end(self) -> str:
+        """回填运行中的目标期次（空闲返回空串）。"""
+        if self._backfill and self._backfill[0] and self._backfill[2]:
+            return str(self._backfill[2])
+        return ""
 
     def _sync_backfill_controls(self) -> None:
         """统一两枚回填按钮 + 【报告期管理】的文案 / 显隐 / 启用（唯一入口）。
 
         * 运行中：当前那枚变【取消】（请求取消后「取消中…」并禁用），另一枚禁用；
-          期次 / 口径 / 视角 / 读取本地 / 报告期管理一并禁用（单期互斥、防串状态）。
+          期次 / 口径 / 视角 / 读取本地 / 报告期管理 / 多股筛选一并禁用（单期互斥、防串状态）。
         * 空闲：本期已全市场 → 【刷新本期】，否则【回填本期】（对比期同理）；
-          启用看「跨股 + 有该期 + 非忙碌」。
+          启用看「跨股或多股 + 有该期 + 非忙碌」。
         * 空闲分支**不碰** ``cb_cur`` / ``cb_prev`` 的启用（由 combos 同步逻辑管）。
         """
         running = self._backfill is not None
         is_cross = self._view == "cross"
+        is_multi = self._view == "multi"
+        show_backfill = is_cross or is_multi
         busy = self._busy
         if running:
             which = self._backfill[0] if self._backfill is not None else "cur"
@@ -1319,14 +1245,14 @@ class Top10Page(TablePage):
                 self.cb_cur, self.cb_prev, self.cb_dataset,
                 self.btn_view_stock, self.btn_view_cross, self.btn_view_multi, self.btn_read,
                 self.btn_periods,
-                # 回填运行中同样禁止改多股清单（防串状态）
-                self.cb_multi_add, self.btn_multi_add, self.cb_multi_remove,
-                self.btn_multi_remove, self.btn_multi_clear,
+                # 回填运行中同样禁止改多股筛选（防串状态）
+                self.ed_kw_multi, self.cb_type_multi, self.btn_reset_multi,
             ):
                 w.setEnabled(False)
-            self.btn_backfill_cur.setVisible(is_cross)
+            self.btn_backfill_cur.setVisible(show_backfill)
             self.btn_backfill_prev.setVisible(is_cross and bool(self._prev_end))
-            self.btn_periods.setVisible(is_cross)
+            self.btn_periods.setVisible(show_backfill)
+            self._update_multi_state_label()
             return
         cov_cur = self._period_map.get(self._cur_end)
         cur_full = cov_cur is not None and cov_cur.is_full_market(self._universe)
@@ -1334,20 +1260,20 @@ class Top10Page(TablePage):
         prev_full = cov_prev is not None and cov_prev.is_full_market(self._universe)
         self.btn_backfill_cur.setText("刷新本期" if cur_full else "回填本期")
         self.btn_backfill_prev.setText("刷新对比期" if prev_full else "回填对比期")
-        self.btn_backfill_cur.setVisible(is_cross)
+        self.btn_backfill_cur.setVisible(show_backfill)
         self.btn_backfill_prev.setVisible(is_cross and bool(self._prev_end))
-        self.btn_periods.setVisible(is_cross)
-        self.btn_backfill_cur.setEnabled(is_cross and bool(self._cur_end) and not busy)
+        self.btn_periods.setVisible(show_backfill)
+        self.btn_backfill_cur.setEnabled(show_backfill and bool(self._cur_end) and not busy)
         self.btn_backfill_prev.setEnabled(is_cross and bool(self._prev_end) and not busy)
-        self.btn_periods.setEnabled(is_cross and not busy)
+        self.btn_periods.setEnabled(show_backfill and not busy)
         if not busy:
             for w in (
                 self.btn_view_stock, self.btn_view_cross, self.btn_view_multi,
                 self.cb_dataset, self.btn_read,
-                self.cb_multi_add, self.btn_multi_add, self.cb_multi_remove,
-                self.btn_multi_remove, self.btn_multi_clear,
+                self.ed_kw_multi, self.cb_type_multi, self.btn_reset_multi,
             ):
                 w.setEnabled(True)
+        self._update_multi_state_label()
 
     def _apply_view_columns(self) -> None:
         """切视角的唯一列/排序入口：列定义、排序下拉、列宽、排序状态一起换。"""
@@ -1357,24 +1283,21 @@ class Top10Page(TablePage):
             default = "cur_amount"
             unit = "名"
             col_tips: dict[str, str] = {}
+            default_desc = True
         elif self._view == "cross":
             cols = HOLDER_COLUMNS
             sort_attr = SORT_ATTR_HOLDER
             default = "total_amount"
             unit = "位"
             col_tips = {}
+            default_desc = True
         else:
-            codes = list(self._multi_codes)
-            cols = multi_columns(codes)
-            sort_attr = {
-                "holder_name": "holder_name",
-                "holder_type": "holder_type",
-                "stock_count": "stock_count",
-                **{f"s_{c}": f"ratio_{c}" for c in codes},
-            }
-            default = "stock_count"
-            unit = "名"
-            col_tips = self._multi_column_tips(codes)
+            cols = MULTI_COLUMNS
+            sort_attr = SORT_ATTR_MULTI
+            default = "stock_code"
+            unit = "行"
+            col_tips = MULTI_COLUMN_TIPS
+            default_desc = False
         self.COL_KEYS = [k for k, _l, _w in cols]
         self.SORT_ATTR = sort_attr
         self.DEFAULT_SORT = default
@@ -1391,51 +1314,30 @@ class Top10Page(TablePage):
         self.cb_sort.setCurrentIndex(max(self.cb_sort.findData(default), 0))
         self.cb_sort.blockSignals(False)
         self.cb_order.blockSignals(True)
-        self.cb_order.setCurrentIndex(0)       # 降序
+        self.cb_order.setCurrentIndex(0 if default_desc else 1)   # 0=降序 / 1=升序
         self.cb_order.blockSignals(False)
+        # 每页条数：多股不含「全部」（50–1000），其它视角照旧；切视角设回 100
+        sizes = MULTI_PAGE_SIZES if self._view == "multi" else PAGE_SIZES
+        self.cb_page.blockSignals(True)
+        self.cb_page.clear()
+        self.cb_page.addItems(list(sizes))
+        self.cb_page.setCurrentText("100")
+        self.cb_page.blockSignals(False)
         self._sort_key = default
-        self._sort_desc = True
-
-    def _multi_column_tips(self, codes: list[str]) -> dict[str, str]:
-        """多股票列的表头 tooltip：``600519 贵州茅台 · 2026-09-30``（+ 缺数据标注）。"""
-        tips: dict[str, str] = {}
-        if not codes:
-            return tips
-        names = self._stock_names()
-        for code in codes:
-            label = f"{code} {names.get(code, '')}".strip()
-            tip = f"{label} · {self._cur_end or '无期次'}"
-            if code in self._multi_missing_cur:
-                tip += " · 本期本地无榜"
-            elif self._prev_end and code in self._multi_missing_prev:
-                tip += f" · {self._prev_end} 本地无榜"
-            tips[f"s_{code}"] = tip + "\n比例仅在同一列（同一只票）内可比；跨列不可比、不可相加"
-        return tips
-
-    def _sync_multi_column_tips(self) -> None:
-        """缺票 / 期次变化后只刷新表头 tooltip（不重置列）。"""
-        if self._view != "multi":
-            return
-        self.model.set_column_tips(self._multi_column_tips(list(self._multi_codes)))
+        self._sort_desc = default_desc
 
     # ---------------- 股票下拉 ----------------
     def _load_stock_options(self) -> None:
         self.cb_stock.blockSignals(True)
-        self.cb_multi_add.blockSignals(True)
         try:
             self.cb_stock.clear()
-            self.cb_multi_add.clear()
             for code, name in get_map().stock_options():
                 self.cb_stock.addItem(f"{code} {name}".strip(), code)
-                self.cb_multi_add.addItem(f"{code} {name}".strip(), code)
         except Exception as exc:  # noqa: BLE001 —— 映射表缺失不阻断页面
             log.warning("股票下拉加载失败：%s", exc)
         self.cb_stock.setCurrentIndex(-1)
         self.cb_stock.setEditText("")
         self.cb_stock.blockSignals(False)
-        self.cb_multi_add.setCurrentIndex(-1)
-        self.cb_multi_add.setEditText("")
-        self.cb_multi_add.blockSignals(False)
 
     def _stock_names(self) -> dict[str, str]:
         """6 位码 → 名称（本地申万映射表，零请求；拿不到返回空 dict）。"""
@@ -1614,44 +1516,76 @@ class Top10Page(TablePage):
         self.cb_prev.blockSignals(False)
 
     def _sync_multi_period_combos(self) -> None:
-        """多股视角期次下拉：池 = 各票 ``stock_periods`` 的**并集**（降序）。"""
-        ends = self._multi_ends
+        """多股视角期次下拉：池 = ``period_catalog``（最近 8 个季末）+ 本地已有数据期；
+        未回填季末带「（未回填）」标记（选中后空态提示点【回填本期】）。"""
+        from ui.top10_period_dialog import period_tooltip
+
+        pool = self._multi_periods
+        universe = self._universe
+        running_end = self._running_backfill_end()
         self.cb_cur.blockSignals(True)
         self.cb_cur.clear()
-        if not ends:
-            self.cb_cur.addItem("暂无数据", "")
+        if not pool:
+            self.cb_cur.addItem("暂无报告期", "")
             self.cb_cur.setCurrentIndex(0)
             self.cb_cur.setEnabled(False)
         else:
-            for d in ends:
-                self.cb_cur.addItem(d, d)
-                tip = (
-                    f"{d} · {rp.KIND_LABELS[rp.kind_of(d)]}\n"
-                    f"多股期次并集（各票有榜期次合并）· 缺票的列显示 —"
+            for p in pool:
+                text = p.end_date if p.boards > 0 else f"{p.end_date}（未回填）"
+                self.cb_cur.addItem(text, p.end_date)
+                self.cb_cur.setItemData(
+                    self.cb_cur.count() - 1,
+                    period_tooltip(p, universe, running_end),
+                    Qt.ToolTipRole,
                 )
-                self.cb_cur.setItemData(self.cb_cur.count() - 1, tip, Qt.ToolTipRole)
             idx = self.cb_cur.findData(self._cur_end)
             self.cb_cur.setCurrentIndex(idx if idx >= 0 else 0)
             self.cb_cur.setEnabled(True)
         self.cb_cur.blockSignals(False)
 
-        self.cb_prev.blockSignals(True)
-        self.cb_prev.clear()
-        self.cb_prev.addItem("不对比", "")
-        if ends:
-            for d in ends:
-                if d == self._cur_end:
-                    continue
-                self.cb_prev.addItem(d, d)
-                tip = f"对比期 {d} · {rp.KIND_LABELS[rp.kind_of(d)]} · 多股期次并集"
-                self.cb_prev.setItemData(self.cb_prev.count() - 1, tip, Qt.ToolTipRole)
-            idx = self.cb_prev.findData(self._prev_end)
-            self.cb_prev.setCurrentIndex(idx if idx >= 0 else 0)
-            self.cb_prev.setEnabled(True)
+    def _update_multi_state_label(self) -> None:
+        """多股档期状态标签（四态色复用 ``top10_period_dialog`` 纯函数 / 常量）。"""
+        if self._view != "multi":
+            return
+        from ui.top10_period_dialog import (
+            STATE_FULL,
+            STATE_NONE,
+            STATE_RUNNING,
+            STATE_SAMPLE,
+            STATE_COLORS,
+            period_state,
+            period_tooltip,
+        )
+
+        cov = self._period_map.get(self._cur_end) if self._cur_end else None
+        if cov is None:
+            self.lb_state_multi.setText("暂无报告期")
+            self.lb_state_multi.setStyleSheet(f"color: {MUTED_HEX}; font-weight: 600;")
+            self.lb_state_multi.setToolTip("点【报告期管理】选择并回填")
+            return
+        running_end = self._running_backfill_end()
+        st = period_state(cov, self._universe, running_end)
+        color = STATE_COLORS.get(st, MUTED)
+        if st == STATE_FULL:
+            text = f"{st} · {cov.end_date} · {cov.shsz_stocks} 只"
+        elif st == STATE_SAMPLE:
+            text = f"{st} · {cov.end_date} · 仅 {cov.shsz_stocks} 只"
         else:
-            self.cb_prev.setCurrentIndex(0)
-            self.cb_prev.setEnabled(False)
-        self.cb_prev.blockSignals(False)
+            text = f"{st} · {cov.end_date}"
+        self.lb_state_multi.setText(text)
+        self.lb_state_multi.setStyleSheet(f"color: {color.name()}; font-weight: 600;")
+        tip = period_tooltip(cov, self._universe, running_end)
+        if st == STATE_SAMPLE:
+            univ = self._universe
+            tip += (
+                f"\n全市场基准 {univ} 只（阈值 80% = {int(univ * 0.8)} 只）"
+                " · 点【回填本期】补齐"
+            )
+        elif st == STATE_NONE:
+            tip += "\n点【回填本期】获取全市场（约 9–10 页 / 45–50 秒）"
+        elif st == STATE_RUNNING:
+            tip += "\n正在回填 · 可点【取消】（当前页返回后停止，本期不写入）"
+        self.lb_state_multi.setToolTip(tip)
 
     def _on_period_changed(self, which: str) -> None:
         if self._suspend:
@@ -1671,7 +1605,7 @@ class Top10Page(TablePage):
         elif self._view == "cross":
             pool = [p.end_date for p in self._periods]
         else:
-            pool = list(self._multi_ends)
+            pool = [p.end_date for p in self._multi_periods]
         pool = [d for d in pool if d and d != exclude]
         if not pool:
             return ""
@@ -1764,140 +1698,81 @@ class Top10Page(TablePage):
         # 换期 / 对比期清空 / 覆盖变化后，回填按钮的显隐与三态文案跟着刷新
         self._sync_backfill_controls()
 
-    def _reload_multi(self, cur: str | None, prev: str | None) -> None:
-        """多股视角读本地（0 请求）：N 只票 × 2 期 ``board()`` → ``compare_boards``。
+    def _multi_period_pool(self, ds: str) -> list[PeriodCoverage]:
+        """多股期次池 = ``period_catalog``（最近 8 个已完成季末 + 覆盖）∪ 本地已有数据期。
 
-        * 期次池 = 各票 ``stock_periods`` 的并集（降序）；某票某期本地无榜 → 该列整列 ``—``；
-        * 行集合 = 各票本期的并集（默认）；勾「含上期仅在榜」并入仅上期在榜的行；
-        * 同名重复只取第一条（``compare_boards`` 对同名多行会逐行输出，且数值是同名合计）。
+        未回填季末以 ``boards=0`` 占位保留（选择后空态提示点【回填本期】）；
+        早于最近 8 个季末但本地已有数据的期次也并入。按 ``end_date`` 降序。
+        """
+        merged: dict[str, PeriodCoverage] = {}
+        for p in self._store.period_catalog(ds, limit=8):
+            merged[p.end_date] = p
+        for p in self._store.list_periods(ds):
+            if p.end_date not in merged:
+                merged[p.end_date] = p
+        return sorted(merged.values(), key=lambda p: p.end_date, reverse=True)
+
+    def _reload_multi(self, cur: str | None, prev: str | None) -> None:
+        """多股视角读本地（docs/36 方案 A）：按期全市场十大股东明细（行 = 股票 × 股东）。
+
+        * 期次池 = ``period_catalog``（最近 8 个季末）+ 本地已有数据期（降序）；
+        * 当前期无数据（未回填）→ ``_rows_all = []``，状态标签「未回填」+ 提示点【回填本期】；
+        * 行 = ``Top10Store.period_holders``（已套手工合并口径、按代码+名次升序）；
+          股票名称由页面用本地 SwMap 映射（缺名空串 → 显示 —）；
+        * 单期明细，无对比期（``_prev_end`` 恒为空）。
         """
         ds = self._dataset
         if self._universe <= 0:
             self._universe = self._store.universe_shsz()
-        periods = self._store.list_periods(ds)
-        self._periods = periods
-        self._period_map = {p.end_date: p for p in periods}
-        codes = list(self._multi_codes)
-        if not codes:
-            self._multi_ends = []
-            self._cur_end = ""
-            self._prev_end = ""
-            self._multi_missing_cur = []
-            self._multi_missing_prev = []
-            self._multi_multi_ann = []
-            self._sync_multi_period_combos()
-            self._rows_all = []
-            self._sync_backfill_controls()
-            self._sync_multi_column_tips()
-            return
-        ends_by_code: dict[str, list[str]] = {}
-        for c in codes:
-            ends_by_code[c] = [
-                b.end_date for b in self._store.stock_periods(ds, normalize_ts_code(c))
-            ]
-        ends = sorted({e for lst in ends_by_code.values() for e in lst if e}, reverse=True)
-        self._multi_ends = ends
-        want_cur = self._cur_end if cur is None else cur
-        want_prev = self._prev_end if prev is None else prev
-        if not ends:
-            want_cur, want_prev = "", ""
-        else:
-            if cur is None and prev is None:
-                want_cur = ends[0]
-                want_prev = ends[1] if len(ends) > 1 else ""
-            if want_cur not in ends:
-                want_cur = ends[0]
-            if want_cur == want_prev or (want_prev and want_prev not in ends):
-                want_prev = ""
-        self._cur_end, self._prev_end = want_cur, want_prev
+        pool = self._multi_period_pool(ds)
+        self._multi_periods = pool
+        self._period_map = {p.end_date: p for p in pool}
+        self._periods = [p for p in pool if p.boards > 0]
+        want = self._cur_end if cur is None else cur
+        if not want or want not in self._period_map:
+            # 不在池内 → 最新有数据期；若该口径完全无数据 → 池首（未回填占位）
+            want = self._periods[0].end_date if self._periods else (pool[0].end_date if pool else "")
+        self._cur_end = want
+        self._prev_end = ""
         self._sync_multi_period_combos()
-
-        cells: dict[str, dict[str, StockCompareRow]] = {}
-        missing_cur: list[str] = []
-        missing_prev: list[str] = []
-        multi_ann: list[str] = []
-        for c in codes:
-            ts = normalize_ts_code(c)
-            cur_b = self._store.board(ds, ts, want_cur) if want_cur else None
-            prev_b = self._store.board(ds, ts, want_prev) if want_prev else None
-            if cur_b is None:
-                missing_cur.append(c)
-            if want_prev and prev_b is None:
-                missing_prev.append(c)
-            if (cur_b is not None and cur_b.versions > 1) or (
-                prev_b is not None and prev_b.versions > 1
-            ):
-                multi_ann.append(c)
-            bucket: dict[str, StockCompareRow] = {}
-            for r in compare_boards(cur_b, prev_b):
-                if r.holder_name not in bucket:      # 同名重复只取第一条
-                    bucket[r.holder_name] = r
-            cells[c] = bucket
-        self._multi_missing_cur = missing_cur
-        self._multi_missing_prev = missing_prev
-        self._multi_multi_ann = multi_ann
-
-        include_exited = bool(self.chk_multi_exit.isChecked())
-        names: list[str] = []
-        for c in codes:
-            for name in cells[c]:
-                if name not in names:
-                    names.append(name)
-
-        rows_out: list[MultiStockRow] = []
-        missing_set = set(missing_cur)
-        for name in names:
-            row_cells: dict[str, StockCompareRow] = {}
-            for c in codes:
-                cell = cells[c].get(name)
-                if cell is not None:
-                    row_cells[c] = cell
-            on_board = [
-                c for c in codes
-                if c in row_cells and row_cells[c].change_state != STATE_EXIT
-            ]
-            stock_count = len(on_board)
-            if stock_count == 0 and not include_exited:
-                continue
-            total: float | None = None
-            for c in on_board:
-                amt = row_cells[c].cur_amount
-                if amt is None:
-                    continue
-                total = amt if total is None else total + amt
-            types: list[str] = []
-            for c in codes:
-                cell = row_cells.get(c)
-                if cell is None or not cell.holder_type:
-                    continue
-                if cell.holder_type not in types:
-                    types.append(cell.holder_type)
-            states = {cell.change_state for cell in row_cells.values() if cell.change_state}
-            row = MultiStockRow(
-                holder_name=name,
-                holder_type=types[0] if types else "",
-                stock_count=stock_count,
-                total_amount=total,
-                note="同名多类型" if len(types) > 1 else "",
-                cells=row_cells,
-                states=states,
-                missing_codes=set(missing_set),
-                prev_only=stock_count == 0,
-                cur_end=want_cur,
-                code_count=len(codes),
-            )
-            for c in codes:
-                cell = row_cells.get(c)
-                ratio = cell.hold_ratio if cell is not None and c not in missing_set else None
-                setattr(row, f"ratio_{c}", ratio)
-                setattr(row, f"amt_{c}", cell.cur_amount if cell is not None else None)
-                setattr(row, f"state_{c}", cell.change_state if cell is not None else "")
-            rows_out.append(row)
-        # 预排序：合计持股降序（默认按 stock_count 稳定排序时，同只数内按合计持股降序）
-        rows_out.sort(key=lambda r: (r.total_amount is None, -(r.total_amount or 0.0), r.holder_name))
-        self._rows_all = rows_out
+        cov = self._period_map.get(want) if want else None
+        if want and cov is not None and cov.boards > 0:
+            names = self._stock_names()
+            app = QApplication.instance()
+            if app is not None:
+                QApplication.setOverrideCursor(Qt.WaitCursor)
+            try:
+                raw_rows = self._store.period_holders(ds, want)
+                rows: list[PeriodBoardRow] = []
+                for r in raw_rows:
+                    c6 = r.ts_code.split(".")[0]
+                    rows.append(
+                        PeriodBoardRow(
+                            ts_code=r.ts_code,
+                            stock_code=c6,
+                            stock_name=names.get(c6, ""),
+                            end_date=r.end_date,
+                            ann_date=r.ann_date,
+                            rank=r.rank_no,
+                            holder_name=r.holder_name,
+                            holder_type=r.holder_type,
+                            hold_amount=r.hold_amount,
+                            hold_ratio=r.hold_ratio,
+                            hold_float_ratio=r.hold_float_ratio,
+                            hold_change=r.hold_change,
+                            dup_name=r.dup_name,
+                            tie=r.tie,
+                            merged_rows=r.merged_rows,
+                            versions=r.versions,
+                        )
+                    )
+            finally:
+                if app is not None:
+                    QApplication.restoreOverrideCursor()
+            self._rows_all = rows
+        else:
+            self._rows_all = []
         self._sync_backfill_controls()
-        self._sync_multi_column_tips()
 
     def read_local(self) -> None:
         if self._busy:
@@ -1909,7 +1784,7 @@ class Top10Page(TablePage):
             self._reload_from_local(cur=self._cur_end, prev=self._prev_end)
         elif self._view == "multi":
             if self._cur_end:
-                self._reload_from_local(cur=self._cur_end, prev=self._prev_end)
+                self._reload_from_local(cur=self._cur_end, prev="")
             else:
                 self._reload_from_local()
         else:
@@ -1929,25 +1804,19 @@ class Top10Page(TablePage):
                 )
             self._say(f"已读取本地跨股聚合 · {self._cur_end or '无数据'}")
         else:
-            if self._multi_codes:
-                self._hint(
-                    f"已读取本地 · 多股 {len(self._multi_codes)} 只 · "
-                    f"{self._cur_end or '无数据'} vs {self._prev_end or '不对比'}"
-                    f" · 并集 {len(self._rows_all)} 名"
-                )
-            self._say(f"已读取本地多股对比 · {self._cur_end or '无数据'}")
+            self._hint(
+                f"已读取本地 · {self._cur_end or '无数据'} · {len(self._rows_all)} 行"
+            )
+            self._say(f"已读取本地多股明细 · {self._cur_end or '无数据'}")
 
     # ---------------- 拉取数据 ----------------
     def _set_fetch_enabled(self, enabled: bool) -> None:
         for w in (
             self.btn_fetch, self.btn_read, self.btn_view_stock, self.btn_view_cross,
-            self.btn_view_multi, self.btn_add_multi,
+            self.btn_view_multi,
             self.cb_dataset, self.cb_stock, self.cb_scope,
-            # 多股清单 / 筛选控件（拉取运行中一并禁用，防串状态）
-            self.cb_multi_add, self.btn_multi_add, self.cb_multi_remove,
-            self.btn_multi_remove, self.btn_multi_clear,
-            self.ed_kw_multi, self.cb_type_multi, self.cb_count_multi,
-            self.cb_state_multi, self.chk_multi_exit, self.btn_reset_multi,
+            # 多股筛选控件（拉取运行中一并禁用，防串状态）
+            self.ed_kw_multi, self.cb_type_multi, self.btn_reset_multi,
         ):
             w.setEnabled(enabled)
 
@@ -2030,8 +1899,13 @@ class Top10Page(TablePage):
         self._start_backfill(which)
 
     def _start_backfill(self, which: str, poster=None) -> None:
-        """开跑一期回填（自检可传 fake poster；跨股视角 + 有该期 + 非忙碌才放行）。"""
-        if self._busy or self._view != "cross":
+        """开跑一期回填（自检可传 fake poster；跨股/多股视角 + 有该期 + 非忙碌才放行）。
+
+        多股是单期明细：只允许 ``which == "cur"``。
+        """
+        if self._busy or self._view not in ("cross", "multi"):
+            return
+        if self._view == "multi" and which != "cur":
             return
         end = self._cur_end if which == "cur" else self._prev_end
         if not end:
@@ -2153,9 +2027,6 @@ class Top10Page(TablePage):
         return MultiCriteria(
             keyword=self.ed_kw_multi.text().strip(),
             holder_type=self.cb_type_multi.currentData() or "",
-            min_count=int(self.cb_count_multi.currentData() or 0),
-            state=self.cb_state_multi.currentData() or "",
-            include_exited=self.chk_multi_exit.isChecked(),
         )
 
     def _apply_filters(self) -> None:
@@ -2172,16 +2043,6 @@ class Top10Page(TablePage):
 
     def _on_include_exited_toggled(self, _checked: bool = False) -> None:
         if self._suspend or self._view != "cross":
-            return
-        self._jump_note = ""
-        self._reload_from_local(
-            cur=self._cur_end or None,
-            prev=(self._prev_end if self._cur_end else None),
-        )
-
-    def _on_multi_exited_toggled(self, _checked: bool = False) -> None:
-        """「含上期仅在榜」改的是行集合（不是纯过滤）→ 重读本地。"""
-        if self._suspend or self._view != "multi":
             return
         self._jump_note = ""
         self._reload_from_local(
@@ -2250,8 +2111,7 @@ class Top10Page(TablePage):
         self._say("跨股大股东条件已重置")
 
     def _reset_multi_filters(self) -> None:
-        """清关键词 / 类型 / 只数 / 任一票状态 + 取消「含上期仅在榜」（**不清清单**）。"""
-        need_reload = self.chk_multi_exit.isChecked()
+        """清关键词 / 股东类型（**不动期次与口径**）。"""
         self._suspend = True
         try:
             self.ed_kw_multi.blockSignals(True)
@@ -2260,29 +2120,14 @@ class Top10Page(TablePage):
             self.cb_type_multi.blockSignals(True)
             self.cb_type_multi.setCurrentIndex(0)
             self.cb_type_multi.blockSignals(False)
-            self.cb_count_multi.blockSignals(True)
-            self.cb_count_multi.setCurrentIndex(0)
-            self.cb_count_multi.blockSignals(False)
-            self.cb_state_multi.blockSignals(True)
-            self.cb_state_multi.setCurrentIndex(0)
-            self.cb_state_multi.blockSignals(False)
-            self.chk_multi_exit.blockSignals(True)
-            self.chk_multi_exit.setChecked(False)
-            self.chk_multi_exit.blockSignals(False)
         finally:
             self._suspend = False
         self._jump_note = ""
-        if need_reload:
-            self._reload_from_local(
-                cur=self._cur_end or None,
-                prev=(self._prev_end if self._cur_end else None),
-            )
-        else:
-            self._criteria = self._multi_inputs()
-            self._recompute()
+        self._criteria = self._multi_inputs()
+        self._recompute()
         if self._rows_all:
-            self._hint(f"条件已重置 · 共 {len(self._rows_all)} 名")
-        self._say("多股对比条件已重置")
+            self._hint(f"条件已重置 · 共 {len(self._rows_all)} 行")
+        self._say("多股明细条件已重置")
 
     def _sync_type_options(self) -> None:
         if self._view == "stock":
@@ -2305,14 +2150,20 @@ class Top10Page(TablePage):
         idx = combo.findData(want)
         combo.setCurrentIndex(idx if idx >= 0 else 0)
         combo.blockSignals(False)
-        if combo is self.cb_type_stock and combo.currentData() != (want if want in types else ""):
-            self._criteria = self._stock_inputs()
-        if combo is self.cb_type_agg and combo.currentData() != (want if want in types else ""):
-            self._criteria = self._agg_inputs()
-        if combo is self.cb_type_multi and combo.currentData() != (want if want in types else ""):
-            self._criteria = self._multi_inputs()
+        # 所选类型在新行集里已不存在 → 下拉已归「全部」，同步把失效类型从 _criteria 里丢掉
+        # （由 _recompute 先调用本方法、再按 _criteria 过滤，避免「下拉显示全部但表里 0 行」）
+        if want and want not in types:
+            if combo is self.cb_type_stock:
+                self._criteria = self._stock_inputs()
+            elif combo is self.cb_type_agg:
+                self._criteria = self._agg_inputs()
+            else:
+                self._criteria = self._multi_inputs()
 
     def _recompute(self) -> None:
+        # 先同步类型下拉：所选类型不在新行集 → 下拉归「全部」且 _criteria 同步丢类型，
+        # 随后再按（已修正的）criteria 过滤 / 刷新，保证下拉、条件、表格三者一致。
+        self._sync_type_options()
         crit = self._criteria
         if crit is None:
             if self._view == "stock":
@@ -2324,7 +2175,6 @@ class Top10Page(TablePage):
         # 无条件时置 None：表格上方统计显示「共 N 名」而不是「命中 N / N 名」
         self._criteria = None if crit.is_noop() else crit
         self._rows_filtered = [r for r in self._rows_all if crit.match(r)]
-        self._sync_type_options()
         self._refresh_view(reset_page=True)
         self._update_hint()
         self._update_warn()
@@ -2427,29 +2277,33 @@ class Top10Page(TablePage):
         """多股视角提示行（≤126 字符，超长由 ``_hint`` 截断）。"""
         rows_all = self._rows_all
         rows = self._rows_filtered
-        codes = self._multi_codes
-        if not codes:
+        if not self._cur_end:
+            self._hint("暂无报告期 · 请到【报告期管理】选择并回填")
+            return
+        cov = self._period_map.get(self._cur_end)
+        if cov is None or cov.boards <= 0:
             self._hint(
-                "请添加股票：手输代码（如 600519）或从【单股】视角点【加入多股】 · 最多 8 只"
+                f"{self._cur_end} 尚未回填 · 点【回填本期】获取全市场十大股东"
+                "（约 9–10 页 / 45–50 秒）"
             )
             return
-        if not self._cur_end:
-            self._hint("所选股票本地暂无榜单 · 去【单股】拉取（1 请求/股）或【跨股】回填本期")
-            return
         if not rows_all:
-            self._hint(f"{self._cur_end} 本地无所选股票的榜单 · 去单股拉取或跨股回填")
+            self._hint(f"{self._cur_end} 本地无十大股东明细")
             return
         if not rows:
-            self._hint(f"{NO_MATCH_STOCK_TEXT} · {len(rows_all)} 名中命中 0")
+            self._hint(f"无匹配 · {len(rows_all)} 行中命中 0 · 放宽条件或点【重置】")
             return
         crit = self._criteria if isinstance(self._criteria, MultiCriteria) else self._multi_inputs()
-        pair = f"{self._cur_end} vs {self._prev_end}" if self._prev_end else self._cur_end
-        text = f"{len(codes)} 只票 · {pair} · 并集 {len(rows_all)} 名"
-        if not crit.is_noop():
-            text += f" · 命中 {len(rows)} 名"
-        if len(codes) == 1:
-            text = f"只有 1 只 · 再加 1 只可并排对比 · 单股详情请切【单股】 · {text}"
-        self._hint(text)
+        cond = f"（{crit.label()}）" if not crit.is_noop() else ""
+        head = (
+            f"共 {len(rows_all)} 行" if len(rows) == len(rows_all)
+            else f"命中 {len(rows)} / {len(rows_all)} 行"
+        )
+        scope = "全市场" if cov.is_full_market(self._universe) else "样本"
+        ds_label = DATASET_LABELS.get(self._dataset, self._dataset)
+        self._hint(
+            f"{head}{cond} · {ds_label} · {self._cur_end} · {scope} {cov.shsz_stocks} 只"
+        )
 
     def _sample_text(self) -> str:
         cov = self._period_map.get(self._cur_end)
@@ -2512,24 +2366,33 @@ class Top10Page(TablePage):
         return text, "\n".join(tips)
 
     def _multi_warn_text(self) -> tuple[str, str]:
-        """多股警示：样本视图（复用跨股句式）+ 本期 / 对比期缺票 + 多公告票。"""
-        if not self._multi_codes or not self._multi_ends:
+        """多股警示：样本视图 + 多公告 / 同名重复（未回填走 hint，这里返回空）。"""
+        if self._view != "multi" or not self._cur_end:
             return "", ""
-        base_text, base_tip = self._cross_warn_text()
-        bits: list[str] = [base_text] if base_text else []
-        tips: list[str] = [base_tip] if base_tip else []
-        if self._multi_missing_cur:
-            names = "、".join(self._multi_missing_cur)
-            bits.append(f"{len(self._multi_missing_cur)} 只票本期本地无榜（{names}）")
-            tips.append(f"本地无本期 {self._cur_end} 榜的票：{names}（去单股拉取或跨股回填）")
-        if self._prev_end and self._multi_missing_prev:
-            names = "、".join(self._multi_missing_prev)
-            bits.append(f"对比期缺 {names}")
-            tips.append(f"本地无对比期 {self._prev_end} 榜的票：{names}")
-        if self._multi_multi_ann:
-            names = "、".join(self._multi_multi_ann)
-            bits.append(f"{len(self._multi_multi_ann)} 只票多公告 · 取最新")
-            tips.append(f"多公告（取最新版本）的票：{names}")
+        cov = self._period_map.get(self._cur_end)
+        if cov is None or cov.boards <= 0:
+            return "", ""
+        from ui.top10_period_dialog import period_tooltip
+
+        bits: list[str] = []
+        tips: list[str] = []
+        if not cov.is_full_market(self._universe):
+            univ = self._universe
+            bits.append(
+                f"样本视图 · 基于本地 {cov.shsz_stocks} 只（沪深全市场 {univ} 只，未回填）"
+            )
+            if univ:
+                tips.append(
+                    f"全市场基准 {univ} 只（阈值 80% = {int(univ * 0.8)} 只）"
+                    " · 点【回填本期】或去【报告期管理】补齐"
+                )
+        if cov.multi_ann_codes > 0:
+            bits.append(f"{cov.multi_ann_codes} 只票多公告 · 取最新")
+            tips.append("多公告的票已按最新公告整榜展示（旧公告留在 raw 不参与当前口径）")
+        if cov.dup_name_codes > 0:
+            bits.append(f"{cov.dup_name_codes} 只票同名重复 · 原样保留（可到单股手工合并）")
+            tips.append("同名重复未静默合并；需要合并请到【单股】选中该行点【合并同名】")
+        tips.insert(0, period_tooltip(cov, self._universe, self._running_backfill_end()))
         return "；".join(bits), "\n".join(tips)
 
     def _update_warn(self) -> None:
@@ -2556,14 +2419,15 @@ class Top10Page(TablePage):
                 "stock_count", "total_amount", "total_change",
                 "new_count", "add_count", "cut_count", "exit_count",
             }
-        return key in {"stock_count", "total_amount"} or key.startswith("s_")
+        # 多股：数值列默认降序，文本列默认升序
+        return key in {"hold_amount", "hold_ratio", "hold_float_ratio", "hold_change", "rank"}
 
     def _active_columns(self) -> tuple[tuple[str, str, int], ...]:
         if self._view == "stock":
             return STOCK_COLUMNS
         if self._view == "cross":
             return HOLDER_COLUMNS
-        return multi_columns(self._multi_codes)
+        return MULTI_COLUMNS
 
     def export_csv(self, path: str | None = None) -> str:
         """导出当前视角 + 当前筛选 + 当前排序后的全量（UTF-8 BOM，首行即表头）。"""
@@ -2587,9 +2451,8 @@ class Top10Page(TablePage):
             span = f"{self._cur_end}_vs_{self._prev_end}" if self._prev_end else self._cur_end
             default = f"跨股大股东_{sample}_{span}_{today}.csv"
         else:
-            first = self._multi_codes[0] if self._multi_codes else "多股"
-            span = f"{self._cur_end}_vs_{self._prev_end}" if self._prev_end else self._cur_end
-            default = f"多股对比_{first}等{len(self._multi_codes)}只_{span}_{today}.csv"
+            label = DATASET_LABELS.get(self._dataset, self._dataset)
+            default = f"十大股东全市场_{label}_{self._cur_end}_{today}.csv"
         if not path:
             path, _sel = QFileDialog.getSaveFileName(
                 self, "导出十大股东", default, "CSV 文件 (*.csv)"
@@ -2600,6 +2463,12 @@ class Top10Page(TablePage):
             headers = ["ts_code"] + [label for _k, label, _w in cols]
             rows = [
                 [self._ts_code] + [export_cell(r, k) for k, _l, _w in cols]
+                for r in self._rows_view
+            ]
+        elif self._view == "multi":
+            headers = ["ts_code"] + [label for _k, label, _w in cols]
+            rows = [
+                [r.ts_code] + [export_cell(r, k) for k, _l, _w in cols]
                 for r in self._rows_view
             ]
         else:
@@ -2697,116 +2566,6 @@ class Top10Page(TablePage):
         else:
             self._hint("合并失败 · 当前公告中同名行不足 2 行")
 
-    # ---------------- 多股清单 ----------------
-    def _parse_code(self, text: str) -> tuple[str, str]:
-        """输入文本 → ``(6 位码, 拒绝原因)``；成功时原因是空串。
-
-        北交所（``8xxxxx`` / ``4xxxxx`` / ``920xxx`` / ``.BJ``）与其它非法输入分开报：
-        前者是「不展示」（docs/35 §5.1），后者才是「代码无效」。
-        """
-        raw = (text or "").strip()
-        if not raw:
-            return "", ""
-        token = raw.split()[0]
-        try:
-            return normalize_ts_code(token).split(".")[0], ""
-        except (Top10Error, ValueError) as exc:
-            if "北交所" in str(exc):
-                return "", "北交所股票不展示 · 只支持沪深 A 股"
-            return "", "代码无效 · 输入 6 位代码或「代码 名称」"
-
-    def _code_from_text(self, text: str) -> str:
-        """输入文本 → 6 位码（取第一个 token；非法 / 北交所返回空串）。"""
-        return self._parse_code(text)[0]
-
-    def _add_multi_code(self, code: str) -> bool:
-        """把一只票加入多股清单（去重 / 上限 8 只 / 非法拒绝），成功后重建列并重读。"""
-        c6, err = self._parse_code(code)
-        if not c6:
-            self._hint(err or "代码无效 · 输入 6 位代码或「代码 名称」")
-            return False
-        if c6 in self._multi_codes:
-            self._hint(f"{c6} 已在清单")
-            return False
-        if len(self._multi_codes) >= MULTI_MAX:
-            self._hint(f"最多 {MULTI_MAX} 只 · 先移除一只")
-            return False
-        self._multi_codes.append(c6)
-        self._refresh_multi_list()
-        if self._view != "multi":
-            self._set_view("multi")
-        else:
-            self._apply_view_columns()
-            self._reload_from_local()
-        n = len(self._multi_codes)
-        msg = f"已加入多股 · {c6} · 当前 {n} / {MULTI_MAX} 只"
-        if n == 1:
-            msg += " · 只有 1 只 · 再加 1 只可并排对比"
-        self._hint(msg)
-        return True
-
-    def _remove_multi_code(self, code: str) -> None:
-        c6 = (code or "").strip().split(".")[0]
-        if c6 not in self._multi_codes:
-            return
-        self._multi_codes.remove(c6)
-        self._refresh_multi_list()
-        self._apply_view_columns()
-        self._reload_from_local(
-            cur=self._cur_end or None,
-            prev=(self._prev_end if self._cur_end else None),
-        )
-        self._hint(f"已移除 {c6} · 当前 {len(self._multi_codes)} / {MULTI_MAX} 只")
-
-    def _clear_multi_codes(self) -> None:
-        self._multi_codes = []
-        self._refresh_multi_list()
-        self._apply_view_columns()
-        self._reload_from_local()
-        self._hint("多股清单已清空")
-
-    def _on_multi_add(self) -> None:
-        text = self.cb_multi_add.currentText().strip()
-        if self._add_multi_code(text):
-            self.cb_multi_add.blockSignals(True)
-            self.cb_multi_add.setCurrentIndex(-1)
-            self.cb_multi_add.setEditText("")
-            self.cb_multi_add.blockSignals(False)
-
-    def _on_multi_remove(self) -> None:
-        code = self.cb_multi_remove.currentData() or ""
-        if not code:
-            self._hint("先选择要移除的股票")
-            return
-        self._remove_multi_code(str(code))
-
-    def _on_add_current_to_multi(self) -> None:
-        code = self._current_stock_code()
-        if not code:
-            self._hint(NO_STOCK_TEXT)
-            return
-        self._add_multi_code(code)
-
-    def _refresh_multi_list(self) -> None:
-        """刷新清单显示：计数 / 当前清单（单行 + tooltip）/ 移除下拉项。"""
-        codes = list(self._multi_codes)
-        self.lb_multi_count.setText(f"{len(codes)} / {MULTI_MAX} 只")
-        names = self._stock_names()
-        items = [f"{c} {names.get(c, '')}".strip() for c in codes]
-        text = " · ".join(items) if items else "未添加"
-        self.lb_multi_list.setText(text)
-        self.lb_multi_list.setToolTip(
-            f"当前多股清单（{len(codes)} / {MULTI_MAX} 只）：{text}"
-            if items else "多股清单为空 · 手输代码或从单股视角点【加入多股】"
-        )
-        self.cb_multi_remove.blockSignals(True)
-        self.cb_multi_remove.clear()
-        self.cb_multi_remove.addItem("移除…", "")
-        for c in codes:
-            self.cb_multi_remove.addItem(f"{c} {names.get(c, '')}".strip(), c)
-        self.cb_multi_remove.setCurrentIndex(0)
-        self.cb_multi_remove.blockSignals(False)
-
     # ---------------- 激活 / 跳转 / 明细 ----------------
     def _on_table_activated(self, index: QModelIndex) -> None:
         self._activate_row(index)
@@ -2831,11 +2590,9 @@ class Top10Page(TablePage):
             if isinstance(row, HolderAggRow):
                 self._open_detail(row)
         else:
-            if isinstance(row, MultiStockRow):
-                col = index.column()
-                key = self.COL_KEYS[col] if 0 <= col < len(self.COL_KEYS) else ""
-                code = key[2:] if key.startswith("s_") else None
-                self._open_detail_for(row.holder_name, code)
+            if isinstance(row, PeriodBoardRow):
+                # 多股明细：双击行 → 该股东在该票的逐期明细（ts_code 过滤）
+                self._open_detail_for(row.holder_name, row.ts_code)
 
     def _jump_to_holder(self, name: str) -> None:
         """单股双击股东 → 切跨股视角，关键词预填、放开 ≥2、期次/口径保留。"""
@@ -2898,7 +2655,7 @@ class Top10Page(TablePage):
         dlg.exec()
 
     def _open_detail_for(self, holder_name: str, code: str | None = None) -> None:
-        """多股视角双击：``code`` 非空 → 该票明细；为空 → 跨股全量明细。"""
+        """多股视角双击：``code``（完整 ``ts_code``）非空 → 该票明细；为空 → 跨股全量明细。"""
         if not holder_name or not self._cur_end:
             return
         dlg = self.build_detail_dialog(holder_name, ts_code=code)

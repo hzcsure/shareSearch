@@ -21,7 +21,7 @@ import math
 import sqlite3
 import threading
 import time
-from collections import Counter
+from collections import Counter, OrderedDict
 from contextlib import contextmanager
 from dataclasses import dataclass, field, replace
 from pathlib import Path
@@ -249,6 +249,30 @@ class Top10Row:
     dup_name: bool = False
     tie: bool = False
     merged_rows: int = 0
+
+
+@dataclass(frozen=True, slots=True)
+class PeriodHolderRow:
+    """按期全市场明细一行（= 股票 × 股东；``period_holders`` 输出）。
+
+    ``merged_rows > 1`` 表示该行是读取层手工合并（``top10_manual_merge``）折叠出的行；
+    ``versions > 1`` 表示该票本期有多份公告（取最新公告的整榜）。
+    """
+
+    ts_code: str
+    end_date: str
+    ann_date: str
+    rank_no: int
+    holder_name: str
+    holder_type: str = ""
+    hold_amount: float | None = None
+    hold_ratio: float | None = None
+    hold_float_ratio: float | None = None
+    hold_change: float | None = None
+    dup_name: bool = False
+    tie: bool = False
+    merged_rows: int = 0
+    versions: int = 1
 
 
 @dataclass(frozen=True)
@@ -1279,6 +1303,8 @@ class Top10Store:
         self._lock = threading.RLock()
         self._ready = False
         self._agg_cache: dict[tuple, AggResult] = {}
+        #: 按期全市场明细 LRU 缓存（键 = (dataset, end_date, include_bj)；最多 2 项）
+        self._period_cache: OrderedDict[tuple, list[PeriodHolderRow]] = OrderedDict()
 
     # ---------- 连接 ----------
     def _connect(self) -> sqlite3.Connection:
@@ -1326,9 +1352,10 @@ class Top10Store:
             self._ready = True
 
     def invalidate(self) -> None:
-        """清聚合缓存（每次 ingest 成功 / 手工合并变更后调用）。"""
+        """清聚合缓存与按期明细缓存（每次 ingest 成功 / 手工合并变更后调用）。"""
         with self._lock:
             self._agg_cache.clear()
+            self._period_cache.clear()
 
     # ---------- 批次日志 ----------
     def _open_run(self, kind: str, dataset: str, scope: str, started: str) -> int:
@@ -1937,6 +1964,127 @@ class Top10Store:
         ends = rp.completed_quarter_ends(today=today, limit=limit)
         existing = {p.end_date: p for p in self.list_periods(ds)}
         return [existing.get(e) or PeriodCoverage(dataset=ds, end_date=e) for e in ends]
+
+    def period_holders(
+        self, dataset: str, end_date: str, *, include_bj: bool = False
+    ) -> list[PeriodHolderRow]:
+        """按期全市场十大股东明细（行 = 股票 × 股东，按 ``ts_code, rank_no`` 升序）。
+
+        - ``WHERE dataset=? AND end_date=?``（走 ``idx_cur_top10_end``），**不写 ORDER BY**，
+          Python 内排序（避免优化器改走主键 autoindex 全扫 + TEMP B-TREE）；
+        - ``include_bj=False`` 时排除 ``.BJ``（与单股 / 跨股口径一致）；
+        - 套用手工合并规则（``top10_manual_merge`` JOIN ``top10_board`` 取当前公告），
+          对有规则的票调用 ``merge_board_rows`` 折叠同名并重排名次（与 ``board()`` 一致）；
+        - 只读；进程内 LRU 缓存 2 项，``invalidate()`` 时清空。**相同参数再次调用返回缓存内
+          同一个 list 对象（既定行为，不做拷贝）；调用方须按只读使用、不要原地修改**。
+        """
+        ds = _check_dataset(dataset)
+        try:
+            end = rp.to_iso(end_date)
+        except (TypeError, ValueError):
+            return []
+        key = (ds, end, bool(include_bj))
+        with self._lock:
+            cached = self._period_cache.get(key)
+            if cached is not None:
+                self._period_cache.move_to_end(key)
+                return cached
+        self.ensure_schema()
+        sql = (
+            "SELECT ts_code, end_date, ann_date, rank_no, holder_name, holder_type, "
+            "hold_amount, hold_ratio, hold_float_ratio, hold_change, dup_name, tie "
+            "FROM cur_top10_holder WHERE dataset=? AND end_date=?"
+        )
+        if not include_bj:
+            sql += " AND ts_code NOT LIKE '%.BJ'"
+        with self._read() as conn:
+            raw = conn.execute(sql, (ds, end)).fetchall()
+            versions_map = {
+                str(r[0]): int(r[1] or 1)
+                for r in conn.execute(
+                    "SELECT ts_code, versions FROM top10_board "
+                    "WHERE dataset=? AND end_date=?",
+                    (ds, end),
+                )
+            }
+            merge_map: dict[str, set[str]] = {}
+            for r in conn.execute(
+                "SELECT m.ts_code, m.holder_name FROM top10_manual_merge m "
+                "JOIN top10_board b ON b.dataset=m.dataset AND b.ts_code=m.ts_code "
+                "AND b.end_date=m.end_date AND b.ann_date=m.ann_date "
+                "WHERE m.dataset=? AND m.end_date=?",
+                (ds, end),
+            ):
+                merge_map.setdefault(str(r[0]), set()).add(str(r[1]))
+        out: list[PeriodHolderRow] = []
+        # 有手工合并规则的票先按票聚合，整榜套 merge_board_rows 后再展开
+        merged_src: dict[str, list[sqlite3.Row]] = {}
+        for r in raw:
+            ts = str(r[0])
+            if ts in merge_map:
+                merged_src.setdefault(ts, []).append(r)
+                continue
+            out.append(
+                PeriodHolderRow(
+                    ts_code=ts,
+                    end_date=str(r[1] or end),
+                    ann_date=str(r[2] or ""),
+                    rank_no=int(r[3] or 0),
+                    holder_name=str(r[4] or ""),
+                    holder_type=str(r[5] or ""),
+                    hold_amount=r[6],
+                    hold_ratio=r[7],
+                    hold_float_ratio=r[8],
+                    hold_change=r[9],
+                    dup_name=bool(r[10]),
+                    tie=bool(r[11]),
+                    merged_rows=0,
+                    versions=versions_map.get(ts, 1),
+                )
+            )
+        for ts, group in merged_src.items():
+            top_rows = [
+                Top10Row(
+                    rank_no=int(r[3] or 0),
+                    holder_name=str(r[4] or ""),
+                    holder_type=str(r[5] or ""),
+                    hold_amount=r[6],
+                    hold_ratio=r[7],
+                    hold_float_ratio=r[8],
+                    hold_change=r[9],
+                    dup_name=bool(r[10]),
+                    tie=bool(r[11]),
+                )
+                for r in group
+            ]
+            ann = str(group[0][2] or "")
+            end_d = str(group[0][1] or end)
+            ver = versions_map.get(ts, 1)
+            for t in merge_board_rows(top_rows, merge_map[ts]):
+                out.append(
+                    PeriodHolderRow(
+                        ts_code=ts,
+                        end_date=end_d,
+                        ann_date=ann,
+                        rank_no=t.rank_no,
+                        holder_name=t.holder_name,
+                        holder_type=t.holder_type,
+                        hold_amount=t.hold_amount,
+                        hold_ratio=t.hold_ratio,
+                        hold_float_ratio=t.hold_float_ratio,
+                        hold_change=t.hold_change,
+                        dup_name=t.dup_name,
+                        tie=t.tie,
+                        merged_rows=t.merged_rows,
+                        versions=ver,
+                    )
+                )
+        out.sort(key=lambda x: (x.ts_code, x.rank_no))
+        with self._lock:
+            self._period_cache[key] = out
+            while len(self._period_cache) > 2:
+                self._period_cache.popitem(last=False)
+        return out
 
     def stock_periods(self, dataset: str, ts_code: str) -> list[StockBoard]:
         """单股有榜的期次（只填头信息，``rows=()``），按 ``end_date`` 降序。"""
