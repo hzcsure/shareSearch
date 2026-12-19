@@ -2,6 +2,8 @@
 
 * **单股视角**：这只股票谁在持——两期十大股东 / 十大流通股东对比（12 列：名次变化 /
   变动比例%、档案条 + KPI 摘要条、全列 tooltip）；同名重复、手工合并；可点【拉取数据】按「近 4 期 / 全部历史」幂等入库（仅此一个联网入口）。
+  股票选择框支持输入代码 / 名称片段实时过滤下拉候选（弹窗补全，子串匹配忽略大小写），
+  右侧常亮箭头 + 淡蓝底与普通输入框区分；输入名称唯一命中回车即选股，多只候选提示从下拉选。
 * **跨股视角**：这个股东还持哪些股——把本地缓存按股东名称跨股票归集，给出
   持股只数 / 合计持股 / 四类变动只数；双击行打开「股东持仓明细」弹窗。
 * **多股视角**（docs/36 方案 A）：按期看全市场十大股东明细——行 = 股票 × 股东，
@@ -20,13 +22,14 @@ import time
 from dataclasses import dataclass
 from typing import Any
 
-from PySide6.QtCore import QAbstractTableModel, QModelIndex, QObject, Qt, QTimer, Signal
+from PySide6.QtCore import QAbstractTableModel, QEvent, QModelIndex, QObject, Qt, QTimer, Signal
 from PySide6.QtGui import QColor
 from PySide6.QtWidgets import (
     QApplication,
     QButtonGroup,
     QCheckBox,
     QComboBox,
+    QCompleter,
     QFileDialog,
     QFrame,
     QHBoxLayout,
@@ -993,6 +996,25 @@ class Top10Page(TablePage):
             "criteria": crit,
         }
 
+    # ---------------- 股票下拉箭头 ----------------
+    def eventFilter(self, obj: Any, event: Any) -> bool:
+        if obj is getattr(self, "cb_stock", None) and event.type() == QEvent.Resize:
+            self._place_stock_arrow()
+        return super().eventFilter(obj, event)
+
+    def _place_stock_arrow(self) -> None:
+        """把下拉箭头贴到股票选择框右侧（随控件尺寸变化重排）。"""
+        arrow = getattr(self, "lb_stock_arrow", None)
+        if arrow is None:
+            return
+        h = self.cb_stock.height()
+        if h <= 0:
+            h = self.cb_stock.sizeHint().height()
+        if h <= 0:
+            h = 30
+        arrow.resize(18, max(18, h - 2))
+        arrow.move(max(1, self.cb_stock.width() - 19), 1)
+
     # ---------------- 面板 ----------------
     def _build_control_panel(self) -> QWidget:
         box = QFrame()
@@ -1047,18 +1069,47 @@ class Top10Page(TablePage):
         view_box.addWidget(self.btn_view_multi)
         row1.addLayout(view_box)
 
-        # 股票（可编辑下拉，仅单股）
+        # 股票（可编辑下拉，仅单股；输入文本即按代码/名称子串过滤候选）
         self.cb_stock = QComboBox()
         self.cb_stock.setEditable(True)
+        self.cb_stock.setObjectName("stockPicker")
         self.cb_stock.setFixedWidth(150)
         self.cb_stock.setInsertPolicy(QComboBox.NoInsert)
         self.cb_stock.setToolTip(
             "输入或选择股票：代码（600519）或「代码 名称」均可\n"
+            "直接输入代码 / 名称片段（如 600 或 茅台）→ 下拉候选实时过滤，↑↓ 选择回车确认\n"
             "下拉池来自本地申万映射表（沪深，零请求）；回车或选中即切换"
         )
-        self.cb_stock.lineEdit().setPlaceholderText("代码 / 名称")
+        # 与普通输入框拉开视觉差异：淡蓝底 + 常亮边框 + 右侧箭头区（下拉池显而易见）
+        self.cb_stock.setStyleSheet(
+            "QComboBox { border: 1px solid #a8c7fa; background: #f8fbff; padding: 1px 3px; }"
+            "QComboBox:hover { border-color: #1a73e8; background: #ffffff; }"
+            "QComboBox:focus { border-color: #1a73e8; background: #ffffff; }"
+            "QComboBox::drop-down { border: none; width: 20px; }"
+        )
+        self.cb_stock.lineEdit().setPlaceholderText("代码 / 名称 · 可筛选")
+        self.cb_stock.lineEdit().setTextMargins(0, 0, 16, 0)
+        comp = self.cb_stock.completer()
+        if comp is not None:
+            comp.setCompletionMode(QCompleter.PopupCompletion)
+            comp.setFilterMode(Qt.MatchContains)
+            comp.setCaseSensitivity(Qt.CaseInsensitive)
+            comp.setMaxVisibleItems(12)
         self.cb_stock.currentIndexChanged.connect(lambda _i: self._on_stock_changed())
         self.cb_stock.lineEdit().returnPressed.connect(self._on_stock_changed)
+        # 原生箭头被全局 QSS 隐藏：用轻量 QLabel 叠加在右侧（鼠标事件穿透给 QComboBox）
+        self.lb_stock_arrow = QLabel("▾", self.cb_stock)
+        self.lb_stock_arrow.setObjectName("stockPickerArrow")
+        self.lb_stock_arrow.setAlignment(Qt.AlignCenter)
+        self.lb_stock_arrow.setStyleSheet(
+            "color: #1a56b0; font-size: 12px; background: #e8f0fe;"
+            " border-left: 1px solid #c6dafc; border-top-right-radius: 4px;"
+            " border-bottom-right-radius: 4px;"
+        )
+        self.lb_stock_arrow.setAttribute(Qt.WA_TransparentForMouseEvents, True)
+        self.lb_stock_arrow.setToolTip("点击展开股票列表（支持输入代码 / 名称片段过滤）")
+        self.cb_stock.installEventFilter(self)
+        self._place_stock_arrow()
         row1.addWidget(self.cb_stock)
 
         # 口径（共用）
@@ -1650,15 +1701,39 @@ class Top10Page(TablePage):
         except Top10Error:
             return ""
 
+    def _match_stock_text(self, text: str) -> tuple[str, int]:
+        """输入不是代码时按「代码 名称」子串匹配下拉项；唯一命中返回 (6位码, 1)。
+
+        返回 ``("", 命中数)`` 表示未唯一命中（0 不匹配 / >1 多只候选，提示从下拉选）。
+        """
+        q = (text or "").strip().lower()
+        if not q:
+            return "", 0
+        hits: list[int] = [
+            i for i in range(self.cb_stock.count())
+            if q in self.cb_stock.itemText(i).lower()
+        ]
+        if len(hits) == 1:
+            data = self.cb_stock.itemData(hits[0])
+            if data:
+                return str(data), 1
+        return "", len(hits)
+
     def _on_stock_changed(self) -> None:
         if self._suspend or self._view != "stock":
             return
         code = self._current_stock_code()
         self._jump_note = ""
         if not code:
-            self._hint("请输入正确代码（如 600519 或 600519.SH）· 或从下拉选择")
-            self._say("股票代码无效")
-            return
+            # 输入名称片段（如「茅台」）且只命中一只 → 直接选中；多只则提示从下拉选
+            code, matched = self._match_stock_text(self.cb_stock.currentText())
+            if not code:
+                if matched > 1:
+                    self._hint(f"匹配到 {matched} 只 · 请从下拉候选里选择一只（↑↓ 回车）")
+                else:
+                    self._hint("请输入正确代码或名称（如 600519 / 茅台）· 或从下拉选择")
+                self._say("股票代码无效")
+                return
         self._suspend = True
         try:
             idx = self.cb_stock.findData(code)

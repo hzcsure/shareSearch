@@ -28,6 +28,7 @@ from PySide6.QtCore import QPoint, Qt  # noqa: E402
 from PySide6.QtTest import QTest  # noqa: E402
 from PySide6.QtWidgets import (  # noqa: E402
     QApplication,
+    QCompleter,
     QFileDialog,
     QLabel,
     QMessageBox,
@@ -3422,6 +3423,55 @@ def main() -> int:
           (t10p.status_payload()["label"], t10p.status_payload()["unit"],
            t10p.status_payload()["rows"], t10p.status_payload()["hits"],
            t10p.status_payload()["criteria"]), ("十大股东", "名", 0, 0, ""))
+
+    # 股票选择框：输入文本实时过滤下拉（PopupCompletion + MatchContains）+ 右侧箭头明显化
+    t10c = top10_page_mod.Top10Page(store=t10store)
+    app.processEvents()
+    _comp10 = t10c.cb_stock.completer()
+    _arrow10 = t10c.lb_stock_arrow
+    check("股票框·对象名/可编辑/占位提示",
+          (t10c.cb_stock.objectName(), t10c.cb_stock.isEditable(),
+           t10c.cb_stock.lineEdit().placeholderText()),
+          ("stockPicker", True, "代码 / 名称 · 可筛选"))
+    check("股票框·补全器（弹窗/子串匹配/忽略大小写/最多 12 行）",
+          (_comp10.completionMode(), _comp10.filterMode(), _comp10.caseSensitivity(),
+           _comp10.maxVisibleItems()),
+          (QCompleter.PopupCompletion, Qt.MatchContains, Qt.CaseInsensitive, 12))
+    check("股票框·样式与普通输入框区分（淡蓝底/常亮蓝边/输入区右侧让出 16px）",
+          ("#f8fbff" in t10c.cb_stock.styleSheet(),
+           "#a8c7fa" in t10c.cb_stock.styleSheet(),
+           t10c.cb_stock.lineEdit().textMargins().right()),
+          (True, True, 16))
+    check("股票框·右侧箭头贴边且鼠标穿透",
+          (_arrow10.parent() is t10c.cb_stock, _arrow10.text(),
+           _arrow10.objectName(), _arrow10.testAttribute(Qt.WA_TransparentForMouseEvents),
+           _arrow10.x(), _arrow10.width(), _arrow10.height() >= 18),
+          (True, "▾", "stockPickerArrow", True,
+           max(1, t10c.cb_stock.width() - 19), 18, True))
+    check("股票框·输入子串匹配（茅台→唯一 / 600519→代码 / 银行→多只 / zzz→0）",
+          (t10c._match_stock_text("茅台"), t10c._match_stock_text("600519"),
+           t10c._match_stock_text("银行")[0], t10c._match_stock_text("银行")[1] > 1,
+           t10c._match_stock_text("zzz")),
+          (("600519", 1), ("600519", 1), "", True, ("", 0)))
+    _n_bank10 = t10c._match_stock_text("银行")[1]
+    _le10 = t10c.cb_stock.lineEdit()
+    _le10.setText("银行")
+    t10c._on_stock_changed()
+    check("股票框·多只候选不误选且提示从下拉选",
+          (t10c._ts_code, t10c.lb_hint.text()),
+          ("", f"匹配到 {_n_bank10} 只 · 请从下拉候选里选择一只（↑↓ 回车）"))
+    _le10.setText("zzz")
+    t10c._on_stock_changed()
+    check("股票框·无效输入提示（代码或名称）",
+          (t10c._ts_code, t10c.lb_hint.text()),
+          ("", "请输入正确代码或名称（如 600519 / 茅台）· 或从下拉选择"))
+    _le10.setText("茅台")
+    t10c._on_stock_changed()
+    app.processEvents()
+    check("股票框·唯一名称片段回车自动选中并同步下拉/加载",
+          (t10c._ts_code, t10c.cb_stock.currentText(), t10c.cb_stock.currentIndex() >= 0,
+           len(t10c._rows_all)),
+          ("600519.SH", "600519 贵州茅台", True, 11))
     check("十大股东页·排序下拉 12 项且默认本期持股", (t10p.cb_sort.count(), t10p.cb_sort.currentData()),
           (12, "cur_amount"))
     check("十大股东页·默认筛选栈为单股", t10p.stack_filters.currentIndex(), 0)
