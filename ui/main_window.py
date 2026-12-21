@@ -91,6 +91,8 @@ class MainWindow(QMainWindow):
         self.resize(1320, 900)
         self.setStyleSheet(STYLE)
         self._pages: dict[str, QWidget] = {}
+        #: 跨页刷新广播重入守卫（docs/46 C1）：扇出期间再收到 data_changed 直接忽略
+        self._broadcasting: bool = False
 
         central = QWidget()
         outer = QVBoxLayout(central)
@@ -189,10 +191,13 @@ class MainWindow(QMainWindow):
             self.status.set_page_state(page.status_payload())
         log.debug("切换到操作项 %s", op_id)
 
-    def goto_operation(self, op_id: str, code: str = "") -> bool:
-        """切到指定操作项；`code` 非空时透传给页面的 `preset_code`。
+    def goto_operation(
+        self, op_id: str, code: str = "", *, end_date: str = "", dataset: str = ""
+    ) -> bool:
+        """切到指定操作项；`code` / `end_date` / `dataset` 透传给页面的预选入口。
 
-        供「股票筛选」双击跳【历史日线】用。页面按 `hasattr` 探测，所以这里
+        探测顺序（docs/46 C1）：先 `apply_preset(code=, end_date=, dataset=)`（报告期管理页），
+        否则沿用 `preset_code(code)`（股票筛选 → 历史日线）。页面按 `hasattr` 探测，所以这里
         不引入对具体页面类型的 import（否则 registry 的懒加载就白做了）。
         """
         for row in range(self.op_list.count()):
@@ -201,8 +206,12 @@ class MainWindow(QMainWindow):
                 continue
             self.op_list.setCurrentRow(row)
             page = self._pages.get(op_id)
-            if code and page is not None and hasattr(page, "preset_code"):
-                page.preset_code(code)
+            if page is not None:
+                apply = getattr(page, "apply_preset", None)
+                if callable(apply):
+                    apply(code=code, end_date=end_date, dataset=dataset)
+                elif code and hasattr(page, "preset_code"):
+                    page.preset_code(code)
             return True
         log.warning("未找到操作项 %s，跳转忽略", op_id)
         return False
@@ -219,6 +228,31 @@ class MainWindow(QMainWindow):
             page.progress_text.connect(self.status.set_message)
         if hasattr(page, "busy_changed"):
             page.busy_changed.connect(self._on_page_busy)
+        if hasattr(page, "data_changed"):
+            page.data_changed.connect(self._broadcast_data_changed)
+
+    def _broadcast_data_changed(self, source: str) -> None:
+        """跨页刷新广播（docs/46 C1）：某页写成功后通知已建的其他页只读重读。
+
+        * 跳过 `source` 自己；只调已实现 `refresh_from_peer` 的页；单页异常不影响其余页；
+        * 结构防环：`refresh_from_peer` 绝不 emit `data_changed`，再加 `_broadcasting` 重入守卫。
+        """
+        if self._broadcasting:
+            return
+        self._broadcasting = True
+        try:
+            for op_id, page in list(self._pages.items()):
+                if op_id == source:
+                    continue
+                fn = getattr(page, "refresh_from_peer", None)
+                if not callable(fn):
+                    continue
+                try:
+                    fn(source)
+                except Exception:  # noqa: BLE001 —— 单页失败不打断广播
+                    log.exception("跨页刷新失败：%s ← %s", op_id, source)
+        finally:
+            self._broadcasting = False
 
     def _on_page_busy(self, busy: bool) -> None:
         """后台任务开始/结束 → 显示或隐藏 3px 不定长进度条。"""

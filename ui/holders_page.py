@@ -370,6 +370,9 @@ def default_store() -> HolderNumStore:
 
 # ---------------------------------------------------------------- 页面
 class HoldersPage(TablePage):
+    #: 跨页刷新广播（docs/46 C1）：本页拉取成功后发自身 op_id
+    data_changed = Signal(str)
+
     PAGE_SIZES = PAGE_SIZES
     HINT_LIMIT = HINT_LIMIT
     DEFAULT_SORT = "pct"
@@ -470,7 +473,9 @@ class HoldersPage(TablePage):
         self.btn_read.setToolTip("只用本地库重建两期对比视图（零请求）")
         self.btn_read.clicked.connect(self.read_local)
         self.btn_periods = QPushButton("报告期管理")
-        self.btn_periods.setToolTip("查看期次状态、拉取/刷新、封存/重开、修订日志")
+        self.btn_periods.setToolTip(
+            "去【报告期管理】页：查看期次状态、拉取/刷新、封存/重开、修订日志（自动选中当前报告期）"
+        )
         self.btn_periods.clicked.connect(self.open_period_dialog)
         row1.addWidget(self.btn_fetch)
         row1.addWidget(self.btn_read)
@@ -804,14 +809,22 @@ class HoldersPage(TablePage):
         self._say(f"已读取本地股东户数 · {self._cur_end} vs {self._prev_end}")
 
     def open_period_dialog(self) -> None:
-        from ui.holder_period_dialog import HolderPeriodDialog
+        """【报告期管理】：切到【报告期管理】页并预选当前报告期（docs/46 C2/C3）。
 
-        dlg = HolderPeriodDialog(self._store, parent=self)
-        dlg.periods_changed.connect(self._on_periods_changed)
-        dlg.exec()
-        self._on_periods_changed()
+        旧对话框 ``ui/holder_period_dialog.py`` 已在 C3 退场（能力由报告期管理页 100% 覆盖）；
+        宿主（MainWindow）没有 `goto_operation` 时（单页离线构造）本按钮不做事。
+        """
+        if self._busy:
+            return
+        win = self.window()
+        goto = getattr(win, "goto_operation", None)
+        if callable(goto):
+            goto("periods", end_date=self._cur_end or "")
 
-    def _on_periods_changed(self) -> None:
+    def refresh_from_peer(self, source: str) -> None:
+        """跨页刷新广播的接收端（docs/46 C1）：只读重读本地，绝不反发 data_changed。"""
+        if self._busy:
+            return
         self._reload_from_local()
 
     # ---------------- 拉取数据 ----------------
@@ -857,6 +870,7 @@ class HoldersPage(TablePage):
             text += f" · 修订 {revisions} 条"
         self._hint(text)
         self._say(f"股东户数已就绪 · {self._cur_end} vs {self._prev_end}")
+        self.data_changed.emit("holders")
 
     def _on_fetch_failed(self, msg: str) -> None:
         self._emit_busy(False)

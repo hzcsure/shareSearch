@@ -4,14 +4,16 @@
 工具行 + 5 个 Tab【股票档案】【数据集覆盖】【修订日志】【待办】【操作留痕】）+ 单行提示 +
 固定页脚说明。
 
-边界（docs/42 §2.4）：
-* 本页只写 4 张新表（``period_archive.PeriodArchiveStore``），对 ``dim_report_period`` /
-  ``holder_*`` / ``top10_*`` / ``dim_stock`` **只读**；不写 ``dim_report_period.note``；
-* 不迁移封存/重开/回填/拉取（仍在原页两个对话框）；页脚固定说明防误解；
-* 零网络：链接只存不访问，打开走系统默认浏览器；文件只登记路径、打开走系统默认程序；
-* 写操作只有三处：弹窗【保存】、明细【移除】、档案【删除】（后两者二次确认，只删登记）；
+边界（docs/42 §2.4，docs/46 C1 更新）：
+* 本页只写自家新表（``period_archive.PeriodArchiveStore``：4 张档案表，C3 再加 ``period_memo``）；
+  对 ``dim_report_period`` / ``dim_stock`` **只读**、不写 ``dim_report_period.note``；
+* C1（docs/46 P1-7）：右栏新增「本期写操作」一行——封存/重开、拉取/刷新股东户数、回填/刷新十大
+  流通·十大股东（复用既有 ``HolderNumStore.set_frozen`` / 两个既有 worker，不直接写旧表 SQL）；
+  写操作成功后才经 ``log_period_event`` 独立事务记 1 条留痕（``entity='period'``）；
+* 不联网取数之外零网络：链接只存不访问，打开走系统默认浏览器；文件只登记路径、打开走系统默认程序；
+* 档案写操作三处：弹窗【保存】、明细【移除】、档案【删除】（后两者二次确认，只删登记）；
 * B 组（docs/45）：B2 加第 4 个 Tab「待办」（纯派生）、B3 加第 5 个 Tab「操作留痕」
-  （只读 ``period_item_log``，写留痕在 store 层与业务写同事务，本页不写该表）。
+  （只读 ``period_item_log``；档案留痕与业务写同事务，期次写操作留痕在业务成功后独立写）。
 """
 from __future__ import annotations
 
@@ -33,6 +35,7 @@ from PySide6.QtWidgets import (
     QFrame,
     QHBoxLayout,
     QHeaderView,
+    QInputDialog,
     QLabel,
     QLineEdit,
     QMenu,
@@ -88,11 +91,17 @@ from core.period_archive import (
 )
 from ui.period_archive_dialog import ArchiveDialog, open_external_url, open_local_path
 from ui.period_check_worker import PeriodCheckWorker
-from ui.table_page import PageSplitter, TablePage, clip
+from ui.table_page import PageSplitter, TablePage, clip, friendly_error
 
 log = get_logger("periods")
 
 HINT_LIMIT = 140
+
+#: 期次写操作的回填口径下拉中文（docs/46 §4.2；与 TOP10 侧 DATASET_LABELS 同口径）
+WRITE_DS_LABELS: dict[str, str] = {
+    DATASET_FLOATHOLDERS: "十大流通",
+    DATASET_HOLDERS: "十大股东",
+}
 
 # 颜色（沿用两对话框色板：绿 / 蓝 / 琥珀 / 灰）
 GREEN = QColor("#188038")
@@ -193,15 +202,20 @@ LOG_COLUMNS: tuple[tuple[str, str, int], ...] = (
     ("summary", "摘要", 190),
 )
 
-#: 留痕动作着色（docs/45 §4.2）：写 → 绿 / 删与取消托管 → 琥珀 / 改 → 深灰
+#: 留痕动作着色（docs/45 §4.2 + docs/46 §3.2）：写 → 绿 / 删与取消托管 → 琥珀 / 改 → 深灰
+#: 期次：拉取 / 回填 = 写数据 → 绿；封存 / 重开 = 改期次状态 → 深灰
 LOG_ACTION_COLORS: dict[str, QColor] = {
     "create": GREEN,
     "add": GREEN,
     "host": GREEN,
+    "fetch": GREEN,
+    "backfill": GREEN,
     "delete": AMBER,
     "remove": AMBER,
     "unhost": AMBER,
     "update": DARK,
+    "freeze": DARK,
+    "reopen": DARK,
 }
 
 #: 筛选下拉选项
@@ -693,7 +707,7 @@ class GridModel(QAbstractTableModel):
 
 
 class RevisionModel(QAbstractTableModel):
-    """修订日志（只读，8 列沿用 ui/holder_period_dialog.REVISION_COLUMNS）。"""
+    """修订日志（只读，8 列沿用原 holder_period_dialog.REVISION_COLUMNS；该对话框 C 组已退场）。"""
 
     def __init__(self) -> None:
         super().__init__()
@@ -953,14 +967,16 @@ _ARCHIVE_SORT: dict[str, Callable[[ArchiveRow], object]] = {
 }
 
 FOOTER_TEXT = (
-    "本页只登记 文件 / 链接 / 备注，不改动 股东户数 / 十大股东 数据；"
-    "拉取 / 回填 / 封存 仍在原页【报告期管理】"
-    f"；托管副本存于 {HOSTED_TIP_PREFIX}/，请与 data/rating.db 一起备份"
+    "本页管 期次 / 档案 / 写操作（封存·重开·拉取·回填）；"
+    f"托管副本存于 {HOSTED_TIP_PREFIX}/，请与 data/rating.db 一起备份"
 )
 
 
 class PeriodsPage(TablePage):
     """报告期管理页（op_id=periods）。"""
+
+    #: 跨页刷新广播（docs/46 C1）：期次写操作成功 / 档案保存删除后发自身 op_id
+    data_changed = Signal(str)
 
     HINT_LIMIT = HINT_LIMIT
     ROW_UNIT = "期"
@@ -995,6 +1011,13 @@ class PeriodsPage(TablePage):
         # ---- docs/45 B3：操作留痕 Tab（只读 period_item_log） ----
         self._log_rows: list[LogEntry] = []
         self._log_error = False
+        # ---- docs/46 C1：期次写操作（封存/重开 · 拉取户数 · 回填十大） ----
+        self._write_running = False
+        self._write_kind = ""       # "" / "fetch" / "backfill"
+        self._write_end = ""
+        self._write_ds = ""
+        self._cancel_requested = False
+        self._write_worker: object | None = None
         # ---- docs/44 体检（只读、结果仅存页面内存） ----
         self._check_running = False
         self._check_cancel_requested = False
@@ -1026,8 +1049,9 @@ class PeriodsPage(TablePage):
 
     # ---------------- 状态信号 ----------------
     def _is_busy(self) -> bool:
-        """取数/读库与体检共用一根进度条：任一在跑即忙碌。"""
-        return self._busy or self._check_running
+        """取数/读库、体检与期次写操作共用一根进度条：任一在跑即忙碌。"""
+        return self._busy or self._check_running or self._write_running
+
     def status_payload(self) -> dict:
         return {
             "label": "报告期",
@@ -1208,6 +1232,44 @@ class PeriodsPage(TablePage):
         sl.addWidget(self.lb_summary, 1)
         rv.addWidget(summary_frame)
 
+        # ---- docs/46 C1：本期写操作行（固定宽 72+96+104+88 + 3×8 = 384 ≤ 右栏最小 436） ----
+        write_row = QHBoxLayout()
+        write_row.setSpacing(8)
+        self.btn_freeze = QPushButton("封存")
+        self.btn_freeze.setFixedWidth(72)
+        self.btn_freeze.clicked.connect(self._on_toggle_freeze)
+        write_row.addWidget(self.btn_freeze)
+        self.btn_fetch = QPushButton("拉取户数")
+        self.btn_fetch.setFixedWidth(96)
+        self.btn_fetch.setToolTip(
+            "拉取/刷新本期股东户数（约 1–2 个请求，自动翻页）\n"
+            "幂等：原始公告只增不删，当前值自动重建。\n"
+            "只读写 holder_* 与 holder_period_stat，不动 top10_*"
+        )
+        self.btn_fetch.clicked.connect(self._on_fetch_clicked)
+        write_row.addWidget(self.btn_fetch)
+        self.cb_write_ds = QComboBox()
+        self.cb_write_ds.setFixedWidth(104)
+        self.cb_write_ds.addItem("十大流通", DATASET_FLOATHOLDERS)
+        self.cb_write_ds.addItem("十大股东", DATASET_HOLDERS)
+        self.cb_write_ds.setToolTip(
+            "回填口径：十大流通股东 / 十大股东\n"
+            "只读写 top10_* 表，不动股东户数。默认跟随你在【十大股东】页选的口径"
+        )
+        self.cb_write_ds.currentIndexChanged.connect(self._on_write_ds_changed)
+        write_row.addWidget(self.cb_write_ds)
+        self.btn_backfill = QPushButton("回填")
+        self.btn_backfill.setFixedWidth(88)
+        self.btn_backfill.clicked.connect(self._on_backfill_clicked)
+        write_row.addWidget(self.btn_backfill)
+        self.lb_write_state = QLabel("写操作只影响本期")
+        self.lb_write_state.setObjectName("hint")
+        self.lb_write_state.setSizePolicy(QSizePolicy.Ignored, QSizePolicy.Preferred)
+        self.lb_write_state.setMinimumWidth(1)
+        self.lb_write_state.setToolTip("写操作只影响本期")
+        write_row.addWidget(self.lb_write_state, 1)
+        rv.addLayout(write_row)
+
         tool_row = QHBoxLayout()
         tool_row.setSpacing(8)
         self.lb_scope = QLabel("本期档案 0 只 · 文件 0 · 链接 0")
@@ -1257,7 +1319,7 @@ class PeriodsPage(TablePage):
         )
         self.tabs.setTabToolTip(
             4,
-            "操作留痕 = 本应用对本期档案的写操作记录（保存 / 删除 / 移除 / 托管，只读 period_item_log）\n"
+            "操作留痕 = 本应用对本期档案与期次的写操作记录（保存 / 删除 / 移除 / 托管 / 封存 / 重开 / 拉取 / 回填，只读 period_item_log）\n"
             "修订日志 = 股东户数披露值被修订（外部数据，只读 holder_num_revision）",
         )
         rv.addWidget(self.tabs, 1)
@@ -1329,6 +1391,21 @@ class PeriodsPage(TablePage):
         layout = QVBoxLayout(tab)
         layout.setContentsMargins(0, 8, 0, 0)
         layout.setSpacing(6)
+        # 期级备注（docs/46 A2）：独立表 period_memo，不动 dim_report_period.note
+        memo_row = QHBoxLayout()
+        memo_row.setContentsMargins(0, 0, 0, 0)
+        memo_row.setSpacing(8)
+        self.lb_period_memo = QLabel("期级备注：—")
+        self.lb_period_memo.setObjectName("hint")
+        self.lb_period_memo.setWordWrap(True)
+        memo_row.addWidget(self.lb_period_memo, 1)
+        self.btn_edit_memo = QPushButton("编辑期级备注")
+        self.btn_edit_memo.setToolTip(
+            "为本期写一条整期说明（≤500 字；存 period_memo 表，不改 dim_report_period.note）"
+        )
+        self.btn_edit_memo.clicked.connect(self._on_edit_memo_clicked)
+        memo_row.addWidget(self.btn_edit_memo)
+        layout.addLayout(memo_row)
         self.coverage_model = GridModel(COVERAGE_COLUMNS)
         self.coverage_table = QTableView()
         self.coverage_table.setModel(self.coverage_model)
@@ -1337,7 +1414,7 @@ class PeriodsPage(TablePage):
         layout.addWidget(self.coverage_table, 1)
         self.lb_coverage_note = QLabel(
             "十大股东只回填最近 8 个已完成季末；更早的期次显示「窗口外」，尚未到期的期次显示「未到期」，都不是缺口。"
-            "（只读；回填 / 拉取仍在【股东变化】与【十大股东】页的【报告期管理】）"
+            "（只读；回填 / 拉取已可在本页上方「本期写操作」进行）"
         )
         self.lb_coverage_note.setObjectName("hint")
         self.lb_coverage_note.setWordWrap(True)
@@ -1388,7 +1465,7 @@ class PeriodsPage(TablePage):
         layout = QVBoxLayout(tab)
         layout.setContentsMargins(0, 8, 0, 0)
         layout.setSpacing(6)
-        self.lb_log_info = QLabel("本期暂无操作留痕 · 保存档案 / 删除档案 / 移除条目后在此留痕")
+        self.lb_log_info = QLabel("本期暂无操作留痕 · 保存 / 删除档案、封存 / 重开 / 拉取 / 回填后在此留痕")
         self.lb_log_info.setObjectName("hint")
         self.lb_log_info.setWordWrap(True)
         layout.addWidget(self.lb_log_info)
@@ -1703,6 +1780,8 @@ class PeriodsPage(TablePage):
             self.detail_table.empty_text = "选中上方档案查看 文件 / 链接"
             self.detail_table.viewport().update()
             self.coverage_model.set_rows([], [], [])
+            self.lb_period_memo.setText("期级备注：—")
+            self.lb_period_memo.setToolTip("")
             self.rev_model.set_rows([])
             self.rev_info.setText("本期暂无修订记录（同值重复公告不记修订）")
             self.ed_search.blockSignals(True)
@@ -1713,6 +1792,7 @@ class PeriodsPage(TablePage):
             self.btn_export.setEnabled(False)
             self.btn_export.setToolTip("本期没有可导出的内容")
             self._apply_check_ui()
+            self._sync_write_buttons()
             self._refresh_todo()
             self._refresh_logs()
             return
@@ -1785,12 +1865,12 @@ class PeriodsPage(TablePage):
         if self._log_rows:
             self._set_log_info(
                 f"本期留痕 {len(self._log_rows)} 条（最多显示 {LOG_LIMIT} 条）"
-                "· 保存 / 删除 / 移除 档案时自动记录",
+                "· 保存 / 删除 / 移除 档案、封存 / 重开 / 拉取 / 回填 时自动记录",
                 "hint",
             )
         else:
             self._set_log_info(
-                "本期暂无操作留痕 · 保存档案 / 删除档案 / 移除条目后在此留痕", "hint"
+                "本期暂无操作留痕 · 保存 / 删除档案、封存 / 重开 / 拉取 / 回填后在此留痕", "hint"
             )
 
     # ---------------- 待办 Tab（docs/45 P1-5：零 DDL 派生） ----------------
@@ -1887,6 +1967,8 @@ class PeriodsPage(TablePage):
 
     def _on_todo_double_clicked(self, index: QModelIndex) -> None:
         """双击待办行 → 选中该报告期并跳回「股票档案」Tab。"""
+        if self._write_running or self._check_running:
+            return
         if not index.isValid():
             return
         row = index.row()
@@ -2158,6 +2240,22 @@ class PeriodsPage(TablePage):
             rows.append(r)
             fg.append(c)
         self.coverage_model.set_rows(rows, fg)
+        self._refresh_period_memo(ov.end_date)
+
+    def _refresh_period_memo(self, end_date: str) -> None:
+        """覆盖 Tab 顶部「期级备注：…」行（docs/46 A2）：无备注「—」；tooltip 放全文。"""
+        memo = ""
+        if end_date:
+            try:
+                memo = self._store.memo_of(end_date)
+            except Exception:  # noqa: BLE001
+                log.exception("读取期级备注失败 · %s", end_date)
+        if memo:
+            self.lb_period_memo.setText(f"期级备注：{memo}")
+            self.lb_period_memo.setToolTip(memo)
+        else:
+            self.lb_period_memo.setText("期级备注：—")
+            self.lb_period_memo.setToolTip("本期暂无期级备注 · 点右侧【编辑期级备注】填写（≤500 字）")
 
     def _refresh_revisions(self, end_date: str) -> None:
         try:
@@ -2263,6 +2361,506 @@ class PeriodsPage(TablePage):
         if not has_period:
             self.btn_new.setToolTip("请先在左侧选择报告期")
         self._apply_check_ui()
+        self._sync_write_buttons()
+
+    # ---------------- 本期写操作（docs/46 C1：封存/重开 · 拉取户数 · 回填十大） ----------------
+    def _write_dataset(self) -> str:
+        return str(self.cb_write_ds.currentData() or DATASET_FLOATHOLDERS)
+
+    def _on_write_ds_changed(self, *_args) -> None:
+        self._sync_write_buttons()
+
+    def _sync_write_buttons(self) -> None:
+        """写操作行联动（docs/46 §4.2）：无期次全禁；写/体检运行中禁（回填运行中 = 取消/取消中…）。"""
+        ov = self._selected_overview()
+        running = self._write_running
+        checking = self._check_running
+        blocked = running or checking
+        holder = ov.holder if ov is not None else None
+        has_holder = holder is not None and holder.raw_rows > 0
+        frozen = bool(has_holder and (holder.frozen or holder.state == rp.STATE_FROZEN))
+
+        # 封存 / 重开
+        self.btn_freeze.setText("重开" if frozen else "封存")
+        if running:
+            self.btn_freeze.setEnabled(False)
+            self.btn_freeze.setToolTip("写操作进行中，完成后再试")
+        elif checking:
+            self.btn_freeze.setEnabled(False)
+            self.btn_freeze.setToolTip("体检进行中，完成后再试")
+        elif ov is None:
+            self.btn_freeze.setEnabled(False)
+            self.btn_freeze.setToolTip("请先在左侧选择报告期")
+        elif not has_holder:
+            self.btn_freeze.setEnabled(False)
+            self.btn_freeze.setToolTip("本期尚未拉取股东户数，无法封存（先点【拉取户数】）")
+        else:
+            self.btn_freeze.setEnabled(True)
+            self.btn_freeze.setToolTip(
+                "封存本期：不参与自动刷新；手动刷新发现新修订会标「已封存·有修订」。\n"
+                "重开后回到「采集中」并清空无变化计数"
+            )
+
+        # 拉取 / 刷新 股东户数
+        self.btn_fetch.setText("刷新户数" if has_holder else "拉取户数")
+        if running:
+            self.btn_fetch.setEnabled(False)
+            self.btn_fetch.setToolTip("写操作进行中，完成后再试")
+        elif checking:
+            self.btn_fetch.setEnabled(False)
+            self.btn_fetch.setToolTip("体检进行中，完成后再试")
+        elif ov is None:
+            self.btn_fetch.setEnabled(False)
+            self.btn_fetch.setToolTip("请先在左侧选择报告期")
+        else:
+            self.btn_fetch.setEnabled(True)
+            self.btn_fetch.setToolTip(
+                "拉取/刷新本期股东户数（约 1–2 个请求，自动翻页）\n"
+                "幂等：原始公告只增不删，当前值自动重建。\n"
+                "只读写 holder_* 与 holder_period_stat，不动 top10_*"
+            )
+
+        # 回填口径下拉
+        self.cb_write_ds.setEnabled(bool(ov is not None) and not blocked)
+
+        # 回填 / 刷新 / 取消 / 取消中…
+        if running and self._write_kind == "backfill":
+            if self._cancel_requested:
+                self.btn_backfill.setText("取消中…")
+                self.btn_backfill.setEnabled(False)
+                self.btn_backfill.setToolTip("正在取消：当前页返回后停止，本期不写入")
+            else:
+                self.btn_backfill.setText("取消")
+                self.btn_backfill.setEnabled(True)
+                self.btn_backfill.setToolTip("点击取消：当前页返回后停止，本期不写入")
+        elif running:
+            self.btn_backfill.setText("回填")
+            self.btn_backfill.setEnabled(False)
+            self.btn_backfill.setToolTip("写操作进行中，完成后再试")
+        elif checking:
+            self.btn_backfill.setText("回填")
+            self.btn_backfill.setEnabled(False)
+            self.btn_backfill.setToolTip("体检进行中，完成后再试")
+        elif ov is None:
+            self.btn_backfill.setText("回填")
+            self.btn_backfill.setEnabled(False)
+            self.btn_backfill.setToolTip("请先在左侧选择报告期")
+        else:
+            ds = self._write_dataset()
+            stat = ov.float_stat if ds == DATASET_FLOATHOLDERS else ov.holders_stat
+            has_rows = stat is not None and stat.boards > 0
+            self.btn_backfill.setText("刷新" if has_rows else "回填")
+            if ov.in_top10_window:
+                self.btn_backfill.setEnabled(True)
+                self.btn_backfill.setToolTip(
+                    "回填本期所选的十大口径（约 8–10 页 / 40–50 秒，可取消）\n"
+                    "仅最近 8 个已完成季末窗口内可用（更早显示「窗口外」）"
+                )
+            else:
+                self.btn_backfill.setEnabled(False)
+                self.btn_backfill.setToolTip(
+                    "不在十大股东回填窗口（最近 8 个已完成季末）内，不可回填"
+                )
+
+        # 期级备注编辑（docs/46 A2）：无期次 / 写 / 体检运行中禁用
+        if running:
+            self.btn_edit_memo.setEnabled(False)
+            self.btn_edit_memo.setToolTip("写操作进行中，完成后再试")
+        elif checking:
+            self.btn_edit_memo.setEnabled(False)
+            self.btn_edit_memo.setToolTip("体检进行中，完成后再试")
+        elif ov is None:
+            self.btn_edit_memo.setEnabled(False)
+            self.btn_edit_memo.setToolTip("请先在左侧选择报告期")
+        else:
+            self.btn_edit_memo.setEnabled(True)
+            self.btn_edit_memo.setToolTip(
+                "为本期写一条整期说明（≤500 字；存 period_memo 表，不改 dim_report_period.note）"
+            )
+
+        # 状态小字
+        if running and self._write_kind == "backfill":
+            state = "回填中… 可取消"
+        elif running:
+            state = "拉取中…"
+        else:
+            state = "写操作只影响本期"
+        self.lb_write_state.setText(state)
+        self.lb_write_state.setToolTip(state)
+
+        # 写操作运行中禁用会改期次 / 档案 / 筛选的控件（tabs 只读仍可切）
+        self.btn_refresh.setEnabled(not running)
+        for w in (self.cb_year, self.cb_kind, self.cb_status, self.cb_tag, self.ed_stock, self.chk_archive):
+            w.setEnabled(not running)
+        self.period_table.setEnabled(not running)
+        if running:
+            self.btn_new.setEnabled(False)
+            self.btn_export.setEnabled(False)
+            self.ed_search.setEnabled(False)
+        else:
+            has_period = bool(self._selected_end)
+            self.ed_search.setEnabled(has_period)
+            self.btn_new.setEnabled(has_period)
+            self.btn_export.setEnabled(has_period and bool(self._archives))
+
+    def _apply_write_ui(self) -> None:
+        """写操作开始/结束时的统一刷新（体检按钮三态 + 写操作行 + 其余控件）。"""
+        self._apply_check_ui()
+        self._sync_write_buttons()
+
+    def _log_period_event(
+        self,
+        end: str,
+        action: str,
+        *,
+        target: str = "",
+        summary: str = "",
+        field: str = "",
+        old_value: str = "",
+        new_value: str = "",
+    ) -> bool:
+        """期次写操作留痕（审计旁路）：失败只 warning，返回 False 由调用方在 hint 尾缀「（留痕未记）」。"""
+        try:
+            return bool(
+                self._store.log_period_event(
+                    end,
+                    action,
+                    target=target,
+                    summary=summary,
+                    field=field,
+                    old_value=old_value,
+                    new_value=new_value,
+                )
+            )
+        except Exception:  # noqa: BLE001 —— 留痕失败不回退业务
+            log.warning("期次留痕写入失败 · %s · %s", end, action, exc_info=True)
+            return False
+
+    def _on_edit_memo_clicked(self) -> None:
+        """覆盖 Tab【编辑期级备注】（docs/46 A2）：QInputDialog 多行 → set_memo → 留痕 → reload → hint。"""
+        if self._write_running or self._check_running:
+            self._hint("写操作进行中，完成后再试")
+            return
+        end = self._selected_end
+        if not end:
+            self._hint("请先在左侧选择报告期")
+            return
+        try:
+            old = self._store.memo_of(end)
+        except Exception as exc:  # noqa: BLE001
+            log.exception("读取期级备注失败 · %s", end)
+            self._error(f"{end} 读取期级备注失败 · {friendly_error(str(exc))}")
+            return
+        text, ok = QInputDialog.getMultiLineText(
+            self, "期级备注", f"{end} 整期说明（≤500 字）：", old
+        )
+        if not ok:
+            return
+        new = str(text or "").strip()
+        if new == old:
+            self._hint(f"{end} 期级备注未变化")
+            return
+        try:
+            self._store.set_memo(end, new)
+        except PeriodArchiveError as exc:
+            self._error(str(exc))
+            return
+        except Exception as exc:  # noqa: BLE001
+            log.exception("保存期级备注失败 · %s", end)
+            self._error(f"{end} 期级备注保存失败 · {friendly_error(str(exc))}")
+            return
+        summary = "修改期级备注" if new else "清除期级备注"
+        logged = self._log_period_event(
+            end,
+            "update",
+            target="期级备注",
+            summary=summary,
+            field="memo",
+            old_value=old,
+            new_value=new,
+        )
+        text_out = f"{end} 期级备注已保存" if new else f"{end} 期级备注已清除"
+        if not logged:
+            text_out += "（留痕未记）"
+        self.reload(keep_end=end, hint=False)   # 留痕先落库再 reload，留痕 Tab 才含本次
+        self._hint(text_out)
+
+    def _on_toggle_freeze(self) -> None:
+        """封存 / 重开 本期股东户数（同步；docs/46 §4.3 文案与旧对话框逐字一致）。"""
+        if self._write_running or self._check_running:
+            self._hint("写操作进行中，完成后再试")
+            return
+        end = self._selected_end
+        if not end:
+            self._hint("请先在左侧选择报告期")
+            return
+        ov = self._selected_overview()
+        holder = ov.holder if ov is not None else None
+        if holder is None or holder.raw_rows <= 0:
+            self._hint(f"{end} 尚未拉取，无法封存")
+            return
+        was_frozen = bool(holder.frozen) or holder.state == rp.STATE_FROZEN
+        label = "重开" if was_frozen else "封存"
+        try:
+            from core.holder_num import HolderNumStore  # 懒 import：只在点击时加载
+
+            ok = HolderNumStore(str(self._store.path)).set_frozen(end, not was_frozen)
+        except Exception as exc:  # noqa: BLE001 —— 旧对话框未捕获；新页转提示不崩
+            log.exception("封存/重开失败 · %s", end)
+            self._error(f"{end} {label}失败 · {friendly_error(str(exc))}")
+            return
+        if not ok:
+            self.reload(keep_end=end, hint=False)
+            self._hint(f"{end} 没有期次统计记录，无法修改封存状态")
+            return
+        if was_frozen:
+            text = f"{end} 已重开 · 回到采集中，可重新刷新"
+            action, summary = "reopen", f"重开 {end}"
+        else:
+            text = f"{end} 已封存 · 不参与自动刷新；手动刷新发现新修订会标「已封存·有修订」"
+            action, summary = "freeze", f"封存 {end}"
+        if not self._log_period_event(end, action, target="整期", summary=summary):
+            text += "（留痕未记）"
+        self.reload(keep_end=end, hint=False)   # 留痕先落库再 reload，留痕 Tab 才含本次
+        self._hint(text)
+        self.data_changed.emit("periods")
+
+    def _on_fetch_clicked(self) -> None:
+        """【拉取户数 / 刷新户数】按钮。"""
+        if self._write_running or self._check_running:
+            self._hint("写操作进行中，完成后再试")
+            return
+        end = self._selected_end
+        if not end:
+            self._hint("请先在左侧选择报告期")
+            return
+        self._start_fetch(end)
+
+    def _start_fetch(self, end: str = "") -> bool:
+        """启动股东户数拉取 worker（复用 ui.holders_page.HolderFetchWorker；无取消）。"""
+        if self._check_running or self._write_running:
+            return False
+        end = str(end or self._selected_end)
+        if not end:
+            return False
+        from ui.holders_page import HolderFetchWorker  # 懒 import 复用既有 worker
+
+        worker = HolderFetchWorker(str(self._store.path), [end])
+        self._write_running = True
+        self._write_kind = "fetch"
+        self._write_end = end
+        self._write_ds = ""
+        self._cancel_requested = False
+        self._write_worker = worker
+        self._emit_busy(True)
+        self._apply_write_ui()
+        self._hint(f"正在拉取 {end} 的股东户数（约 1–2 个请求，自动翻页）…")
+        self._say(f"拉取股东户数 · {end}")
+        worker.progress.connect(self._on_write_progress)
+        self._run_worker(worker, self._on_write_done, self._on_write_failed)
+        return True
+
+    def _on_backfill_clicked(self) -> None:
+        """【回填 / 刷新】按钮：空闲 → 启动；回填运行中 → 取消（其余运行中不发请求）。"""
+        if self._write_running:
+            if self._write_kind != "backfill" or self._cancel_requested:
+                return
+            self._cancel_requested = True
+            worker = self._write_worker
+            if worker is not None and hasattr(worker, "cancel"):
+                try:
+                    worker.cancel()
+                except Exception as exc:  # noqa: BLE001 —— 取消失败不阻断界面恢复
+                    log.warning("回填取消失败：%s", exc)
+            self._sync_write_buttons()
+            self._hint("正在取消…（当前页返回后停止，本期不写入）")
+            self._say("正在取消…（当前页返回后停止，本期不写入）")
+            return
+        if self._check_running:
+            self._hint("写操作进行中，完成后再试")
+            return
+        self._start_backfill()
+
+    def _start_backfill(self, end: str = "", dataset: str = "", poster=None) -> bool:
+        """启动十大股东按期回填 worker（复用 Top10PeriodBackfillWorker；有取消）。"""
+        if self._check_running or self._write_running:
+            return False
+        end = str(end or self._selected_end)
+        ds = str(dataset or self._write_dataset())
+        if ds not in WRITE_DS_LABELS:
+            ds = DATASET_FLOATHOLDERS
+        if not end:
+            return False
+        ov = self._selected_overview()
+        if end == self._selected_end and ov is not None and not ov.in_top10_window:
+            self._hint(f"{end} 不在十大股东回填窗口内（最近 8 个已完成季末）")
+            return False
+        dslabel = WRITE_DS_LABELS.get(ds, ds)
+        from ui.top10_page import Top10PeriodBackfillWorker  # 懒 import 复用既有 worker
+
+        worker = Top10PeriodBackfillWorker(str(self._store.path), ds, end, poster=poster)
+        self._write_running = True
+        self._write_kind = "backfill"
+        self._write_end = end
+        self._write_ds = ds
+        self._cancel_requested = False
+        self._write_worker = worker
+        self._emit_busy(True)
+        self._apply_write_ui()
+        self._hint(f"正在回填 {end} · {dslabel}（约 9–10 页 / 45–50 秒，可取消）…")
+        self._say(f"回填十大股东 · {dslabel} · {end}")
+        worker.progress.connect(self._on_write_progress)
+        self._run_worker(worker, self._on_write_done, self._on_write_failed)
+        return True
+
+    def _write_callback_is_current(self) -> bool:
+        """过期 worker 的迟到信号一律忽略（reload / shutdown 后）。"""
+        try:
+            sender = self.sender()
+        except Exception:  # noqa: BLE001
+            sender = None
+        if sender is None:
+            return True
+        return sender is self._write_worker
+
+    def _on_write_progress(self, payload) -> None:
+        """写操作进度：回填进状态栏（`回填 {t}` 同时进 hint，仿旧对话框）；拉取进 hint。"""
+        if not self._write_callback_is_current():
+            return
+        text = str(payload or "")
+        if not text:
+            return
+        if self._write_kind == "backfill":
+            self._hint(f"回填 {text}")
+            dslabel = WRITE_DS_LABELS.get(self._write_ds, self._write_ds)
+            self._say(f"回填 {dslabel} {self._write_end} · {text}")
+        else:
+            self._hint(text)
+            self._say(text)
+
+    def _reset_write_state(self) -> None:
+        """复位写操作状态机（不发信号、不改按钮；调用方随后 reload / 同步）。"""
+        self._write_running = False
+        self._write_kind = ""
+        self._write_end = ""
+        self._write_ds = ""
+        self._cancel_requested = False
+        self._write_worker = None
+        self._emit_busy(False)
+
+    def _on_write_done(self, payload) -> None:
+        """写操作成功：复位 → 留痕（独立事务）→ reload（留痕 Tab 含本次）→ hint → 广播。"""
+        if not self._write_callback_is_current():
+            return
+        kind = self._write_kind
+        end = self._write_end
+        ds = self._write_ds
+        self._reset_write_state()
+        if kind == "fetch":
+            results = payload if isinstance(payload, (list, tuple)) else [payload]
+            summary = ""
+            if results:
+                summary = str(getattr(results[0], "summary", "") or "")
+            text = summary or f"{end} 拉取完成"
+            log_summary = f"拉取 {end} · {summary}" if summary else f"拉取 {end}"
+            logged = self._log_period_event(end, "fetch", target="股东户数", summary=log_summary)
+        else:
+            dslabel = WRITE_DS_LABELS.get(ds, ds)
+            pages = int(getattr(payload, "pages", 0) or 0)
+            rows = int(getattr(payload, "rows_fetched", 0) or 0)
+            try:
+                elapsed = float(getattr(payload, "elapsed_s", 0.0) or 0.0)
+            except (TypeError, ValueError):
+                elapsed = 0.0
+            summ = f"{pages} 页 · {rows} 行 · {elapsed:.0f} s"
+            text = f"{end} 回填完成 · {summ}"
+            logged = self._log_period_event(
+                end, "backfill", target=dslabel, summary=f"回填 {end} · {summ}"
+            )
+        if not logged:
+            text += "（留痕未记）"
+        self.reload(keep_end=end, hint=False)   # 留痕先落库再 reload，留痕 Tab 才含本次
+        self._hint(text)
+        self.data_changed.emit("periods")
+
+    def _on_write_failed(self, payload) -> None:
+        """写操作失败/取消：复位 → reload → 失败或取消文案（不写留痕、不广播）。"""
+        if not self._write_callback_is_current():
+            return
+        kind = self._write_kind
+        end = self._write_end
+        cancelled = bool(self._cancel_requested)
+        self._reset_write_state()
+        self.reload(keep_end=end, hint=False)
+        msg = str(payload or "")
+        if kind == "backfill" and cancelled:
+            text = f"已取消 · {end} 未写入"
+            self._hint(text)
+            self._say(text)
+            return
+        if kind == "fetch":
+            self._hint(f"{end} 拉取失败 · {friendly_error(msg)}")
+        else:
+            self._hint(f"回填失败 · {friendly_error(msg)}")
+
+    def _abort_write_state(self) -> None:
+        """取消在跑的写操作并复位状态（shutdown 用）；迟到回调按 sender 失效。"""
+        worker = self._write_worker
+        if worker is not None and hasattr(worker, "cancel"):
+            try:
+                worker.cancel()
+            except Exception:  # noqa: BLE001
+                pass
+        was_running = self._write_running
+        self._write_running = False
+        self._write_kind = ""
+        self._write_end = ""
+        self._write_ds = ""
+        self._cancel_requested = False
+        self._write_worker = None
+        if was_running:
+            self._emit_busy(False)
+
+    def refresh_from_peer(self, source: str) -> None:
+        """跨页刷新广播的接收端（docs/46 C1）：只读重读本地，绝不反发 data_changed。"""
+        if self._write_running or self._check_running:
+            return
+        self.reload(keep_end=self._selected_end or None, hint=False)
+
+    def apply_preset(self, code: str = "", end_date: str = "", dataset: str = "") -> bool:
+        """跳转预选入口（docs/46 §2.1.4）：设口径 → 清筛选 → reload → select_period →（可选）select_archive。"""
+        ds = str(dataset or "").strip()
+        if ds in WRITE_DS_LABELS:
+            idx = self.cb_write_ds.findData(ds)
+            if idx >= 0:
+                self.cb_write_ds.blockSignals(True)
+                self.cb_write_ds.setCurrentIndex(idx)
+                self.cb_write_ds.blockSignals(False)
+        self._suspended = True
+        try:
+            for combo in (self.cb_year, self.cb_kind, self.cb_status, self.cb_tag):
+                combo.blockSignals(True)
+                combo.setCurrentIndex(0)
+                combo.blockSignals(False)
+            self._tag_filter = ""
+            self._tag_periods = set()
+            for edit in (self.ed_stock, self.ed_search):
+                edit.blockSignals(True)
+                edit.clear()
+                edit.blockSignals(False)
+            self.chk_archive.blockSignals(True)
+            self.chk_archive.setChecked(False)
+            self.chk_archive.blockSignals(False)
+        finally:
+            self._suspended = False
+        end = str(end_date or "").strip()
+        self.reload(keep_end=end or None, hint=False)
+        if end and not self.select_period(end):
+            self._hint(f"未找到报告期 {end}")
+            return False
+        if code:
+            self.select_archive(code)
+        return True
 
     # ---------------- 一键体检（docs/44 T10：只读、结果仅存内存） ----------------
     def _apply_check_ui(self) -> None:
@@ -2277,7 +2875,7 @@ class PeriodsPage(TablePage):
             self.btn_check.setToolTip("正在体检：点击请求取消（本次结果不会应用）")
             return
         self.btn_check.setText("一键体检")
-        self.btn_check.setEnabled(bool(self._selected_end))
+        self.btn_check.setEnabled(bool(self._selected_end) and not self._write_running)
         self.btn_check.setToolTip(
             "只读体检本期文件：逐个核对登记路径是否存在、大小是否变化（不写库、不删记录）"
         )
@@ -2321,6 +2919,9 @@ class PeriodsPage(TablePage):
     def _start_check(self, scope: str = "period") -> bool:
         """启动体检后台任务（scope ∈ {"period", "all"}）。"""
         if self._check_running:
+            return False
+        if self._write_running:
+            self._hint("写操作进行中，完成后再试")
             return False
         if scope == "period" and not self._selected_end:
             self._hint("请先在左侧选择报告期")
@@ -2440,8 +3041,9 @@ class PeriodsPage(TablePage):
         self._apply_check_ui()
 
     def shutdown(self) -> None:
-        """页面关闭/退出：取消失检并等待后台线程结束（不留悬空 QThread）。"""
+        """页面关闭/退出：取消失检与写操作并等待后台线程结束（不留悬空 QThread）。"""
         self._abort_check_state()
+        self._abort_write_state()
         deadline = time.monotonic() + 5.0
         app = QApplication.instance()
         while self._threads and time.monotonic() < deadline:

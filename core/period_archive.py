@@ -7,6 +7,8 @@
   ``dim_stock``）**只读**；不改 ``dim_report_period.note``；
 * B 组 B3（docs/45 P1-6）再追加 **第 4 张表** ``period_item_log``（操作留痕，只追加、
   只读展示；不建外键、无 actor、不自动清理），对旧表仍是零改动；
+* C 组 C3（docs/46 A2）再追加 **第 5 张表** ``period_memo``（期级备注：整期说明，
+  独立成表；不动 ``dim_report_period.note`` 与任何旧表）；
 * 不建物理外键（全仓惯例），靠 UI 限选 + 校验 + 自检守门；
 * 文件默认**只登记本地绝对路径**（不复制、不搬运、不删磁盘文件）；``storage`` /
   ``hosted_rel`` / ``sha256`` 为 P1「纳入托管」预留，P0 恒为 ``linked``；
@@ -139,6 +141,8 @@ CHECK_SLOW_S = 1.0
 MAX_MEMO = 2000
 #: 研报要点上限（docs/45 P1-9：单列 ``period_note.thesis``，可空）
 MAX_THESIS = 1000
+#: 期级备注上限（docs/46 A2：整期说明，独立新表 ``period_memo``，不动 ``dim_report_period.note``）
+MAX_PERIOD_MEMO = 500
 MAX_TITLE = 120
 MAX_NOTE = 200
 MAX_TAG_LEN = 12
@@ -150,10 +154,13 @@ MAX_LOG_VALUE = 200
 MAX_LOG_SUMMARY = 200
 LOG_LIMIT = 200
 
-#: 留痕实体白名单（``'period'`` 预留给将来的 P1-7：封存/重开/回填）
-LOG_ENTITIES: tuple[str, ...] = ("archive", "file", "link")
-#: 留痕动作白名单
-LOG_ACTIONS: tuple[str, ...] = ("create", "delete", "add", "remove", "update", "host", "unhost")
+#: 留痕实体白名单（C1/docs/46 P1-7：追加 ``'period'`` = 期次写操作：封存/重开/拉取/回填）
+LOG_ENTITIES: tuple[str, ...] = ("archive", "file", "link", "period")
+#: 留痕动作白名单（C1 追加 freeze/reopen/fetch/backfill 4 个期次写操作）
+LOG_ACTIONS: tuple[str, ...] = (
+    "create", "delete", "add", "remove", "update", "host", "unhost",
+    "freeze", "reopen", "fetch", "backfill",
+)
 #: 动作中文（页面「动作」列与 tooltip 统一口径）
 LOG_ACTION_LABELS: dict[str, str] = {
     "create": "新建",
@@ -163,6 +170,10 @@ LOG_ACTION_LABELS: dict[str, str] = {
     "update": "修改",
     "host": "纳入托管",
     "unhost": "取消托管",
+    "freeze": "封存",
+    "reopen": "重开",
+    "fetch": "拉取",
+    "backfill": "回填",
 }
 #: 被改字段的中文（``summary`` 里的「修改{字段中文}」与自检共用）
 LOG_FIELD_LABELS: dict[str, str] = {
@@ -184,10 +195,11 @@ FULL_MARKET_RATIO = 0.80
 DATASET_FLOATHOLDERS = "floatholders"
 DATASET_HOLDERS = "holders"
 
-#: 3 张新表（只建新表；无物理外键）
+#: 5 张新表（只建新表；无物理外键）
 #: ``period_note.thesis``（docs/45 P1-9）：新库直接带列；旧库由
 #: ``ensure_schema()`` → ``_migrate_columns()`` 以幂等 ``ALTER TABLE`` 补列。
 #: B3 再追加第 4 张表 ``period_item_log``（+2 索引，随 ``executescript`` 自动建）。
+#: C3（docs/46 A2）再追加第 5 张表 ``period_memo``（0 显式索引；PK 自带 autoindex）。
 SCHEMA = """
 CREATE TABLE IF NOT EXISTS period_note (
     ts_code    TEXT NOT NULL,
@@ -255,6 +267,14 @@ CREATE TABLE IF NOT EXISTS period_item_log (
 );
 CREATE INDEX IF NOT EXISTS idx_period_log_end ON period_item_log(end_date, seq);
 CREATE INDEX IF NOT EXISTS idx_period_log_code ON period_item_log(ts_code, end_date);
+
+-- C3（docs/46 A2）：期级备注表（整期说明；只新建、只追加；不碰 dim_report_period.note）。
+-- end_date 唯一主键 → SQLite 自动建 sqlite_autoindex_period_memo_1（不计入显式索引数）。
+CREATE TABLE IF NOT EXISTS period_memo (
+    end_date   TEXT PRIMARY KEY,
+    memo       TEXT NOT NULL DEFAULT '',
+    updated_at TEXT NOT NULL DEFAULT ''
+);
 """
 
 
@@ -827,6 +847,14 @@ def clean_thesis(text: Any) -> str:
     value = str(text or "").strip()
     if len(value) > MAX_THESIS:
         raise PeriodArchiveError(f"研报要点过长（≤{MAX_THESIS} 字）")
+    return value
+
+
+def clean_period_memo(text: Any) -> str:
+    """期级备注：去首尾空白，≤``MAX_PERIOD_MEMO`` 字（docs/46 A2；保留内部换行）。"""
+    value = str(text or "").strip()
+    if len(value) > MAX_PERIOD_MEMO:
+        raise PeriodArchiveError(f"期级备注过长（≤{MAX_PERIOD_MEMO} 字）")
     return value
 
 
@@ -1932,7 +1960,7 @@ class PeriodArchiveStore:
             conn.close()
 
     def ensure_schema(self) -> None:
-        """只创建 4 张新表（CREATE IF NOT EXISTS），不碰任何旧表；旧库补 ``thesis`` 列。"""
+        """只创建 5 张新表（CREATE IF NOT EXISTS），不碰任何旧表；旧库补 ``thesis`` 列。"""
         with self._lock:
             if self._ready:
                 return
@@ -2576,6 +2604,99 @@ class PeriodArchiveStore:
             )
         return len(rows)
 
+    #: ``log_period_event`` 允许的动作（``update`` 留给 A2 期级备注变更）
+    PERIOD_LOG_ACTIONS: tuple[str, ...] = ("freeze", "reopen", "fetch", "backfill", "update")
+
+    def log_period_event(
+        self,
+        end_date: str,
+        action: str,
+        *,
+        target: str = "",
+        summary: str = "",
+        old_value: str = "",
+        new_value: str = "",
+        field: str = "",
+    ) -> bool:
+        """期次写操作留痕（docs/46 C1/P1-7）：``entity='period'``、``ts_code=''``，独立事务写 1 条。
+
+        与档案 4 个写入点不同，封存/拉取/回填走各自 store 的事务（跨模块表依赖不做同事务）：
+        业务**成功后**由页面调用本方法，审计旁路独立提交；留痕失败只在调用方 ``log.warning``，
+        **不回退业务**。取消 / 失败不写留痕。
+
+        Args:
+            end_date: 报告期（``YYYY-MM-DD``；非法抛 ``PeriodArchiveError``）。
+            action: ``freeze`` / ``reopen`` / ``fetch`` / ``backfill`` / ``update``（A2 备注），
+                不在白名单抛 ``PeriodArchiveError("留痕事件无效：period/…")`` 且 0 行。
+            target: 对象（整期 / 股东户数 / 十大流通 / 十大股东 / 期级备注）。
+            summary: 摘要（经 ``_log_clip`` ≤ ``MAX_LOG_SUMMARY``）。
+            old_value / new_value / field: 给 A2 备注变更用（其余留空）。
+        """
+        self.ensure_schema()
+        try:
+            end = rp.to_iso(end_date)
+        except ValueError as exc:
+            raise PeriodArchiveError(f"报告期格式无效：{end_date!r}") from exc
+        if action not in LOG_ACTIONS or action not in self.PERIOD_LOG_ACTIONS:
+            raise PeriodArchiveError(f"留痕事件无效：period/{action}")
+        entry = LogEntry(
+            ts_code="",
+            end_date=end,
+            entity="period",
+            action=action,
+            target=target,
+            field=field,
+            old_value=old_value,
+            new_value=new_value,
+            summary=summary,
+        )
+        now = self._now()
+        with self._tx() as conn:
+            n = self._write_log(conn, [entry], now)
+        return n == 1
+
+    def memo_of(self, end_date: str) -> str:
+        """期级备注（docs/46 A2）：读 ``period_memo``，无行返回 ``""``。
+
+        ``end_date`` 非法抛 ``PeriodArchiveError``；不校验备注内容、不改任何旧表。
+        """
+        self.ensure_schema()
+        try:
+            end = rp.to_iso(end_date)
+        except ValueError as exc:
+            raise PeriodArchiveError(f"报告期格式无效：{end_date!r}") from exc
+        with self._read() as conn:
+            row = conn.execute(
+                "SELECT memo FROM period_memo WHERE end_date=?", (end,)
+            ).fetchone()
+        return str(row["memo"] or "") if row is not None else ""
+
+    def set_memo(self, end_date: str, memo: str) -> bool:
+        """期级备注 upsert（docs/46 A2）：去首尾空白；空串 = 删除该行；成功返回 True。
+
+        > ``MAX_PERIOD_MEMO``（500 字）抛 ``PeriodArchiveError("期级备注过长（≤500 字）")``；
+        非法 ``end_date`` 抛 ``PeriodArchiveError``。本方法**不写留痕**：由调用方（页面）
+        在同一业务成功后调用 ``log_period_event(end, "update", target="期级备注",
+        field="memo", …)`` 独立事务记录（审计旁路，失败不回退备注）。
+        """
+        self.ensure_schema()
+        try:
+            end = rp.to_iso(end_date)
+        except ValueError as exc:
+            raise PeriodArchiveError(f"报告期格式无效：{end_date!r}") from exc
+        value = clean_period_memo(memo)
+        now = self._now()
+        with self._tx() as conn:
+            if value:
+                conn.execute(
+                    "INSERT OR REPLACE INTO period_memo(end_date, memo, updated_at) "
+                    "VALUES (?,?,?)",
+                    (end, value, now),
+                )
+            else:
+                conn.execute("DELETE FROM period_memo WHERE end_date=?", (end,))
+        return True
+
     def revisions(self, end_date: str, limit: int = 200) -> list[PeriodRevision]:
         """股东户数修订日志（只读 ``holder_num_revision``；旧表缺失返回空）。"""
         self.ensure_schema()
@@ -2697,7 +2818,7 @@ class PeriodArchiveStore:
             for r in rows
         ]
 
-    # ---------- 写入（只写本模块新建的 4 张表；留痕与业务同事务） ----------
+    # ---------- 写入（只写本模块新建的 5 张表；留痕与业务同事务） ----------
     def save_archive(
         self,
         ts_code: str,

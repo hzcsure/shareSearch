@@ -4718,7 +4718,7 @@ def main() -> int:
     t10s4.deleteLater()
     app.processEvents()
 
-    # ---- C. 对话框 Top10PeriodDialog：期次表 / 纯函数 / 回填 / 取消 / 失败 / 关闭 ----
+    # ---- C. 原 Top10PeriodDialog 的纯函数 / 列常量（C3 该对话框已退场；docs/46） ----
     # C1 纯函数：period_state（顺序敏感）+ period_cell 各列文案
     _s4c_none = top10_mod.PeriodCoverage("floatholders", "2026-09-30")
     _s4c_smp = top10_mod.PeriodCoverage(
@@ -4750,169 +4750,13 @@ def main() -> int:
               "同名重复 2 只", "页数 3", "最晚公告 2026-08-30",
               "最近回填 2026-12-18 10:05:00", "状态 全市场")), True)
 
-    # C2 独立临时库：2026-06-30 全市场（5 只）· 2026-03-31 样本（2 只）· 其余 6 期未回填
-    s4ddb = _tmp("selfcheck_top10_s4_dlg.db")
-    for _ext in ("", "-wal", "-shm"):
-        if os.path.exists(s4ddb + _ext):
-            os.remove(s4ddb + _ext)
-    s4dstore = top10_mod.Top10Store(s4ddb, now_fn=lambda: "2026-12-18 11:00:00")
-    s4dstore.ensure_schema()
-    s4d_full = [s4_row(f"6001{i:02d}.SH", f"满{i}", 1000.0 - i, ann="20260830", end="20260630")
-                for i in range(5)]
-    s4d_mid = [s4_row(f"6001{i:02d}.SH", f"中{i}", 900.0 - i, ann="20260430", end="20260331")
-               for i in range(2)]
-    s4dstore.ingest_period(
-        "floatholders", "2026-06-30", poster=s4_poster_of(s4d_full), page_limit=10,
-        sleep_fn=s4_sleep)
-    s4dstore.ingest_period(
-        "floatholders", "2026-03-31", poster=s4_poster_of(s4d_mid), page_limit=10,
-        sleep_fn=s4_sleep)
-
-    s4dlg = s4dlg_mod.Top10PeriodDialog(s4dstore, "floatholders", poster=None, universe=3)
-    app.processEvents()
-    check("S4对话框·标题含口径", s4dlg.windowTitle(), "报告期管理 · 十大流通股东")
-    check("S4对话框·8 行 × 9 列",
-          (s4dlg.model.rowCount(), s4dlg.model.columnCount()), (8, 9))
-    check("S4对话框·表头 9 列文案与顺序",
-          [s4dlg.model.headerData(i, Qt.Horizontal) for i in range(9)],
-          ["报告期", "类型", "法定截止", "回填状态", "沪深覆盖", "原始行数", "多公告",
-           "最晚公告", "最近回填"])
-    check("S4对话框·列键顺序", s4dlg_mod.PERIOD_KEYS,
+    # C3（docs/46）：Top10PeriodDialog / Top10PeriodModel 已退场，仅保留纯函数与列常量断言（上方 6 条 + 下方 2 条）
+    check("S4残留·列键顺序（PERIOD_KEYS = 9 列键）", s4dlg_mod.PERIOD_KEYS,
           ["end_date", "kind", "deadline", "state", "coverage", "raw_rows", "multi",
            "max_ann", "fetched_at"])
-    check("S4对话框·列宽合计 814",
+    check("S4残留·列宽合计 814（PERIOD_COLUMNS 第 3 列）",
           [s4dlg_mod.PERIOD_COLUMNS[i][2] for i in range(9)],
           [92, 78, 88, 112, 92, 88, 68, 88, 108])
-    check("S4对话框·默认选中最近一个有榜期（第 0 行未回填 → 落第 1 行）",
-          (s4dlg._selected().end_date, s4dlg.table.currentIndex().row()), ("2026-06-30", 1))
-    check("S4对话框·概要计数（全市场 1 / 样本 1 / 未回填 6）", s4dlg.lb_info.text(),
-          "共 8 个季末报告期 · 已全市场 1 期 · 样本 1 期 · 未回填 6 期")
-    check("S4对话框·未回填整行显示占位 —",
-          [s4dlg.model.data(s4dlg.model.index(0, c), Qt.DisplayRole) for c in range(9)],
-          ["2026-09-30", "三季报", "2026-10-31", "未回填", "—", "—", "—", "—", "—"])
-    check("S4对话框·全市场行单元格",
-          [s4dlg.model.data(s4dlg.model.index(1, c), Qt.DisplayRole) for c in range(9)],
-          ["2026-06-30", "半年报", "2026-08-31", "全市场", "5 只", "5", "0",
-           "2026-08-30", "2026-12-18 11:00:00"])
-    check("S4对话框·样本行状态列",
-          [s4dlg.model.data(s4dlg.model.index(2, c), Qt.DisplayRole) for c in (0, 3, 4)],
-          ["2026-03-31", "样本", "2 只"])
-    check("S4对话框·按钮初始文案（选中全市场期 → 刷新所选）",
-          (s4dlg.btn_fetch.text(), s4dlg.btn_refresh.text(), s4dlg.btn_close.text()),
-          ("刷新所选", "刷新列表", "关闭"))
-    s4dlg._select_row(2)
-    app.processEvents()
-    check("S4对话框·选中样本期 → 主按钮文案回填所选",
-          (s4dlg._selected().end_date, s4dlg.btn_fetch.text()), ("2026-03-31", "回填所选"))
-
-    # C3 回填所选（未回填期 2026-09-30，fake 3 只 → universe=3 时算全市场）
-    s4d_sig = {"n": 0}
-    s4dlg.periods_changed.connect(lambda: s4d_sig.__setitem__("n", s4d_sig["n"] + 1))
-    s4d_new = [s4_row(f"6002{i:02d}.SH", f"新{i}", 500.0 + i, ann="20261030", end="20260930")
-               for i in range(3)]
-    s4dlg._poster = s4_poster_of(s4d_new)
-    s4dlg._select_row(0)
-    app.processEvents()
-    check("S4对话框·选中未回填期 2026-09-30",
-          (s4dlg._selected().end_date, s4dlg.btn_fetch.text()), ("2026-09-30", "回填所选"))
-    s4dlg._on_fetch()
-    check("S4对话框·回填中：按钮变取消 + 刷新/关闭/表格禁用",
-          (s4dlg._busy, s4dlg.btn_fetch.text(), s4dlg.btn_fetch.isEnabled(),
-           s4dlg.btn_refresh.isEnabled(), s4dlg.btn_close.isEnabled(),
-           s4dlg.table.isEnabled()), (True, "取消", True, False, False, False))
-    check("S4对话框·回填中该行状态列=回填中",
-          s4dlg.model.data(s4dlg.model.index(0, 3), Qt.DisplayRole), "回填中")
-    check("S4对话框·回填已结束（_busy 回落）", s4_wait_done(s4dlg), False)
-    check("S4对话框·完成后 worker 引用清空", (s4dlg._busy, s4dlg._worker), (False, None))
-    check("S4对话框·periods_changed 发 1 次", s4d_sig["n"], 1)
-    check("S4对话框·回填后保持选中该期", s4dlg._selected().end_date, "2026-09-30")
-    check("S4对话框·该行状态列变全市场",
-          s4dlg.model.data(s4dlg.model.index(0, 3), Qt.DisplayRole), "全市场")
-    check("S4对话框·完成后主按钮变刷新所选", s4dlg.btn_fetch.text(), "刷新所选")
-    check("S4对话框·完成后 hint 为「期 回填完成 · N 页 · M 行 · X s」",
-          (s4dlg.lb_hint.text().startswith("2026-09-30 回填完成 · 1 页 · 3 行 · "),
-           s4dlg.lb_hint.text().endswith(" s")), (True, True))
-    check("S4对话框·概要计数更新（全市场 2 / 样本 1 / 未回填 5）", s4dlg.lb_info.text(),
-          "共 8 个季末报告期 · 已全市场 2 期 · 样本 1 期 · 未回填 5 期")
-    with s4_db(s4ddb) as _c:
-        _s4dtabs = {r[0] for r in _c.execute(
-            "SELECT name FROM sqlite_master WHERE type='table'")}
-    check("S4对话框·临时库含 6 张 top10_* 表",
-          {"raw_top10_holder", "top10_board", "cur_top10_holder", "top10_period_stat",
-           "top10_ingest_run", "top10_manual_merge"} <= _s4dtabs, True)
-    check("S4对话框·库内不存在任何 holder_* 表（不触碰股东户数）",
-          sorted(t for t in _s4dtabs if t.startswith("holder_")), [])
-
-    # C4 运行中再点 = 取消（满页慢 fake → 取消落在页间）
-    s4dlg._poster = s4_slow_poster
-    s4dlg._select_row(3)
-    app.processEvents()
-    check("S4对话框·选中未回填期 2025-12-31",
-          (s4dlg._selected().end_date, s4dlg.btn_fetch.text()), ("2025-12-31", "回填所选"))
-    s4dlg._on_fetch()
-    check("S4对话框·回填中主按钮为取消",
-          (s4dlg._busy, s4dlg.btn_fetch.text(), s4dlg.btn_fetch.isEnabled()),
-          (True, "取消", True))
-    s4dlg._on_fetch()
-    check("S4对话框·运行中再点=取消（取消中… / 禁用 / 提示）",
-          (s4dlg._cancel_requested, s4dlg.btn_fetch.text(), s4dlg.btn_fetch.isEnabled(),
-           s4dlg.lb_hint.text()),
-          (True, "取消中…", False, "正在取消…（当前页返回后停止，本期不写入）"))
-    check("S4对话框·取消已结束（_busy 回落）", s4_wait_done(s4dlg), False)
-    check("S4对话框·取消提示为「已取消 · 期 未写入」",
-          (s4dlg._busy, s4dlg.lb_hint.text()), (False, "已取消 · 2025-12-31 未写入"))
-    check("S4对话框·取消后该期仍未回填（boards 仍 0 / 状态列未回填）",
-          (s4dlg.model.data(s4dlg.model.index(3, 3), Qt.DisplayRole),
-           s4dlg._selected().end_date, s4dstore.coverage("floatholders", "2025-12-31")),
-          ("未回填", "2025-12-31", None))
-    check("S4对话框·取消不发 periods_changed", s4d_sig["n"], 1)
-    check("S4对话框·取消后控件恢复",
-          (s4dlg.btn_fetch.isEnabled(), s4dlg.btn_fetch.text(),
-           s4dlg.btn_refresh.isEnabled(), s4dlg.btn_close.isEnabled(),
-           s4dlg.table.isEnabled()), (True, "回填所选", True, True, True))
-
-    # C5 失败（poster 抛 RuntimeError）→ 提示「回填失败 · …」、该期不写入
-    def s4_boom_poster(api, params):
-        raise RuntimeError("boom")
-
-    s4dlg._poster = s4_boom_poster
-    s4dlg._select_row(4)
-    app.processEvents()
-    s4dlg._on_fetch()
-    check("S4对话框·失败已结束（_busy 回落）", s4_wait_done(s4dlg), False)
-    _s4fail_hint = s4dlg.lb_hint.text()
-    check("S4对话框·失败提示（「回填失败 · 」+ 数据层原话）",
-          (s4dlg._busy, _s4fail_hint.startswith("回填失败 · "),
-           "十大股东失败：boom" in _s4fail_hint, "2025-09-30" in _s4fail_hint),
-          (False, True, True, True))
-    check("S4对话框·失败后该期仍未回填且按钮恢复",
-          (s4dlg.model.data(s4dlg.model.index(4, 3), Qt.DisplayRole),
-           s4dlg.btn_fetch.isEnabled(), s4dlg.btn_close.isEnabled(),
-           s4dstore.coverage("floatholders", "2025-09-30")), ("未回填", True, True, None))
-    check("S4对话框·失败不发 periods_changed", s4d_sig["n"], 1)
-    s4dlg._on_refresh()
-    app.processEvents()
-    check("S4对话框·刷新列表零请求并保留选择",
-          (s4dlg.lb_hint.text(), s4dlg._selected().end_date), ("列表已刷新（零请求）", "2025-09-30"))
-
-    # C6 关闭 + 解耦（不 import 股东户数模块 / 复用页面 worker）
-    s4dlg._on_close()
-    check("S4对话框·关闭 → Accepted（result=1）", s4dlg.result(), 1)
-    s4dlg.deleteLater()
-    app.processEvents()
-    import ast  # noqa: E402
-    import inspect  # noqa: E402
-
-    _s4tree = ast.parse(inspect.getsource(s4dlg_mod))
-    _s4imports = sorted(
-        {(n.module or "") for n in ast.walk(_s4tree) if isinstance(n, ast.ImportFrom)}
-        | {a.name for n in ast.walk(_s4tree) if isinstance(n, ast.Import) for a in n.names}
-    )
-    check("S4对话框·import 清单里没有股东户数三模块",
-          [m for m in _s4imports if "holder" in m and "top10" not in m], [])
-    check("S4对话框·复用页面回填 worker（不另造一份）",
-          s4dlg_mod.Top10PeriodBackfillWorker is top10_page_mod.Top10PeriodBackfillWorker,
-          True)
 
     # ---- D. 回填过程日志：开始/每页(has_more,count)/规范化/取数完成/完成、取消、失败 ----
     _s4log_lines: list[str] = []
@@ -7451,9 +7295,9 @@ def main() -> int:
     _pa_con = sqlite3.connect(_pa_db)
     _pa_tabs_after = {r[0] for r in _pa_con.execute(
         "SELECT name FROM sqlite_master WHERE type='table'")}
-    check("报告期档案·只新建 4 张表（B3 追加 period_item_log）",
+    check("报告期档案·只新建 5 张表（B3 追加 period_item_log、C3 追加 period_memo）",
           sorted(_pa_tabs_after - _pa_tabs_before),
-          ["period_file", "period_item_log", "period_link", "period_note"])
+          ["period_file", "period_item_log", "period_link", "period_memo", "period_note"])
     check("报告期档案·旧表一张未少", sorted(_pa_tabs_before - _pa_tabs_after), [])
     _pa_idx = [r[0] for r in _pa_con.execute(
         "SELECT name FROM sqlite_master WHERE type='index' AND tbl_name LIKE 'period_%' "
@@ -8090,9 +7934,9 @@ def main() -> int:
     )
     _a2_con.close()
 
-    check("A组·schema·只新增 4 张新表（B3 追加 period_item_log）",
+    check("A组·schema·只新增 5 张新表（B3 追加 period_item_log、C3 追加 period_memo）",
           sorted(_a2_tabs_after - _a2_tabs_before),
-          ["period_file", "period_item_log", "period_link", "period_note"])
+          ["period_file", "period_item_log", "period_link", "period_memo", "period_note"])
     check("A组·schema·旧表一张未少", sorted(_a2_tabs_before - _a2_tabs_after), [])
     check("A组·schema·新表索引 7 个且 idx_period_file_sha 在 sha256 列",
           (_a2_idx_names, _a2_idx_info),
@@ -8142,7 +7986,7 @@ def main() -> int:
     check("A组·schema·旧库补建 idx_period_file_sha 且旧行/新表保持",
           (_a2_leg_before, _a2_leg_idx, _a2_leg_row, _a2_leg_tabs),
           ([], ["idx_period_file_sha"], (1, "旧行"),
-           ["period_file", "period_item_log", "period_link", "period_note"]))
+           ["period_file", "period_item_log", "period_link", "period_memo", "period_note"]))
 
     # ---- 夹具：源文件 / 通用工具 ----
     _a2_dir = _tmp("selfcheck_periods_a_files")
@@ -8163,7 +8007,7 @@ def main() -> int:
 
     def _a2_wipe():
         c = sqlite3.connect(_a2_db)
-        for t in ("period_note", "period_file", "period_link", "period_item_log"):
+        for t in ("period_note", "period_file", "period_link", "period_item_log", "period_memo"):
             c.execute(f"DELETE FROM {t}")
         c.commit()
         c.close()
@@ -9808,9 +9652,9 @@ def main() -> int:
     check("B组·B2·新库 period_note 列序（thesis 在 memo 之后）", _b2_cols,
           ["ts_code", "end_date", "conclusion", "tags", "memo", "thesis",
            "created_at", "updated_at"])
-    check("B组·B2·零新表/零新索引（period_% 共 4 表 7 索引：B2 自身不加表，第 4 表是 B3 的 period_item_log）",
+    check("B组·B2·零新表/零新索引（period_% 共 5 表 7 索引：B2 自身不加表；第 4 表 period_item_log 属 B3、第 5 表 period_memo 属 C3 A2）",
           (_b2_tabs_names, _b2_idx_names),
-          (["period_file", "period_item_log", "period_link", "period_note"],
+          (["period_file", "period_item_log", "period_link", "period_memo", "period_note"],
            ["idx_period_file_archive", "idx_period_file_sha", "idx_period_link_archive",
             "idx_period_log_code", "idx_period_log_end",
             "uq_period_file_path", "uq_period_link_url"]))
@@ -10297,9 +10141,9 @@ def main() -> int:
         "SELECT name FROM sqlite_master WHERE type='index' AND tbl_name LIKE 'period_%' "
         "AND name NOT LIKE 'sqlite_autoindex%'"))
     _b2_con.close()
-    check("B组·B2·守门·全程 4 张新表 / 7 索引（B3 的 period_item_log + 2 索引已落地，logs() 存在）",
+    check("B组·B2·守门·全程 5 张新表 / 7 索引（B3 的 period_item_log + 2 索引已落地，logs() 存在；C3 加 period_memo 0 显式索引）",
           (_b2_tabs_end, len(_b2_idx_end), hasattr(pa_mod.PeriodArchiveStore, "logs")),
-          (["period_file", "period_item_log", "period_link", "period_note"], 7, True))
+          (["period_file", "period_item_log", "period_link", "period_memo", "period_note"], 7, True))
     check("B组·B2·隔离·仓库 data/report_files 仍不存在（全部落临时库 + 临时 hosted_root）",
           os.path.exists(os.path.join(_a2_repo, "data", "report_files")), False)
 
@@ -10416,9 +10260,9 @@ def main() -> int:
           (["idx_period_log_code", "idx_period_log_end"],
            {"idx_period_log_code": ["ts_code", "end_date"],
             "idx_period_log_end": ["end_date", "seq"]}))
-    check("B组·B3·schema·D2 只加 1 表 + 2 索引（period_% 共 4 表 7 索引）",
+    check("B组·B3·schema·D2 只加 1 表 + 2 索引（C3 后 period_% 共 5 表 7 索引：period_memo 由 A2 追加）",
           (_b3_tabs_all, _b3_idx_all),
-          (["period_file", "period_item_log", "period_link", "period_note"],
+          (["period_file", "period_item_log", "period_link", "period_memo", "period_note"],
            ["idx_period_file_archive", "idx_period_file_sha", "idx_period_link_archive",
             "idx_period_log_code", "idx_period_log_end",
             "uq_period_file_path", "uq_period_link_url"]))
@@ -10479,23 +10323,25 @@ def main() -> int:
     _b3_leg_row = _b3_leg_con.execute(
         "SELECT memo, thesis FROM period_note WHERE ts_code='600519'").fetchone()
     _b3_leg_con.close()
-    check("B组·B3·旧库·ensure_schema 自动补建 period_item_log + 2 索引（旧行保持）",
+    check("B组·B3·旧库·ensure_schema 自动补建 period_item_log + 2 索引 + period_memo（旧行保持）",
           (_b3_leg_tabs1, _b3_leg_idx1, tuple(_b3_leg_row)),
-          (["period_file", "period_item_log", "period_link", "period_note"],
+          (["period_file", "period_item_log", "period_link", "period_memo", "period_note"],
            ["idx_period_log_code", "idx_period_log_end"], ("旧档", "旧要点")))
     check("B组·B3·旧库·再跑 ensure_schema 幂等且 logs() 可读（空列表）",
           (_b3_leg_store.ensure_schema(), _b3_leg_store.logs("2026-09-30")), (None, []))
 
     # ---- 常量 / _log_clip / diff_archive 纯函数 ----
-    check("B组·B3·常量·MAX_LOG_VALUE/MAX_LOG_SUMMARY/LOG_LIMIT/LOG_ENTITIES/LOG_ACTIONS",
+    check("B组·B3·常量·MAX_LOG_VALUE/MAX_LOG_SUMMARY/LOG_LIMIT/LOG_ENTITIES/LOG_ACTIONS（C组追加 period 与 4 个期次动作）",
           (pa_mod.MAX_LOG_VALUE, pa_mod.MAX_LOG_SUMMARY, pa_mod.LOG_LIMIT,
            pa_mod.LOG_ENTITIES, pa_mod.LOG_ACTIONS),
-          (200, 200, 200, ("archive", "file", "link"),
-           ("create", "delete", "add", "remove", "update", "host", "unhost")))
-    check("B组·B3·常量·LOG_ACTION_LABELS 逐字（新建/删除/添加/移除/修改/纳入托管/取消托管）",
+          (200, 200, 200, ("archive", "file", "link", "period"),
+           ("create", "delete", "add", "remove", "update", "host", "unhost",
+            "freeze", "reopen", "fetch", "backfill")))
+    check("B组·B3·常量·LOG_ACTION_LABELS 逐字（新建/删除/添加/移除/修改/纳入托管/取消托管 + C组 封存/重开/拉取/回填）",
           pa_mod.LOG_ACTION_LABELS,
           {"create": "新建", "delete": "删除", "add": "添加", "remove": "移除",
-           "update": "修改", "host": "纳入托管", "unhost": "取消托管"})
+           "update": "修改", "host": "纳入托管", "unhost": "取消托管",
+           "freeze": "封存", "reopen": "重开", "fetch": "拉取", "backfill": "回填"})
     check("B组·B3·常量·LOG_FIELD_LABELS 十个字段中文逐字",
           pa_mod.LOG_FIELD_LABELS,
           {"conclusion": "结论", "tags": "标签", "memo": "备注", "thesis": "研报要点",
@@ -10997,7 +10843,7 @@ def main() -> int:
           (_b3p_page._selected_end, _b3p_r1.logged, _b3p_page.log_model.rowCount(),
            _b3p_page.lb_log_info.objectName(), _b3p_page.lb_log_info.text()),
           ("2026-09-30", 1, 1, "hint",
-           "本期留痕 1 条（最多显示 200 条）· 保存 / 删除 / 移除 档案时自动记录"))
+           "本期留痕 1 条（最多显示 200 条）· 保存 / 删除 / 移除 档案、封存 / 重开 / 拉取 / 回填 时自动记录"))
     check("B组·B3·B3-12 页面·首行 5 列值（时间 MM-DD HH:MM / 代码 / 对象 / 动作中文 / 摘要）",
           [_b3p_page.log_model.data(_b3p_page.log_model.index(0, _c)) for _c in range(5)],
           ["12-21 10:00", "600519", "档案", "新建", "新建档案（文件 1 · 链接 1）"])
@@ -11044,7 +10890,7 @@ def main() -> int:
            _b3p_page.log_model.data(_b3p_page.log_model.index(0, 3), Qt.ForegroundRole),
            _b3p_page.lb_log_info.text()),
           (1, 2, "修改", "核对结论：未核 → 一致", periods_page_mod.DARK,
-           "本期留痕 2 条（最多显示 200 条）· 保存 / 删除 / 移除 档案时自动记录"))
+           "本期留痕 2 条（最多显示 200 条）· 保存 / 删除 / 移除 档案、封存 / 重开 / 拉取 / 回填 时自动记录"))
     _b3p_del = _b3p_store.delete_archive("600519", "2026-09-30")
     _b3p_page.reload(keep_end="2026-09-30", hint=False)
     app.processEvents()
@@ -11058,7 +10904,7 @@ def main() -> int:
     check("B组·B3·B3-12 页面·无留痕期次 → 0 行 + 空态逐字",
           (_b3p_page.log_model.rowCount(), _b3p_page.lb_log_info.objectName(),
            _b3p_page.lb_log_info.text()),
-          (0, "hint", "本期暂无操作留痕 · 保存档案 / 删除档案 / 移除条目后在此留痕"))
+          (0, "hint", "本期暂无操作留痕 · 保存 / 删除档案、封存 / 重开 / 拉取 / 回填后在此留痕"))
     _b3p_page._selected_end = ""
     _b3p_page._refresh_right_panel()
     check("B组·B3·B3-12 页面·未选中报告期 → 0 行 + 与其它 Tab 一致的空态",
@@ -11085,7 +10931,7 @@ def main() -> int:
     check("B组·B3·B3-12 页面·恢复后 reload 清错误态并重建 3 行留痕",
           (_b3p_page._log_error, _b3p_page.lb_log_info.objectName(),
            _b3p_page.lb_log_info.text(), _b3p_page.log_model.rowCount()),
-          (False, "hint", "本期留痕 3 条（最多显示 200 条）· 保存 / 删除 / 移除 档案时自动记录", 3))
+          (False, "hint", "本期留痕 3 条（最多显示 200 条）· 保存 / 删除 / 移除 档案、封存 / 重开 / 拉取 / 回填 时自动记录", 3))
     _b3p_model = periods_page_mod.LogModel()
     _b3p_model.set_rows([
         {"ts_code": "600519", "end_date": "2026-09-30", "entity": "file", "action": "unhost",
@@ -11133,6 +10979,1201 @@ def main() -> int:
           (all(_p in _temp_paths for _p in (
               _b3_db, _b3_hosted, _b3_files_dir, _b3_leg, _b3p_db, _b3p_hosted)),
            os.path.exists(os.path.join(_a2_repo, "data", "report_files"))),
+          (True, False))
+
+    # ==== 11.11) 报告期档案 C 组（docs/46）：C1 写操作行 + 留痕 period + 跨页广播 + goto/apply_preset ====
+    # 独立临时库 + 显式 hosted_root；零 DDL（P1-7 只扩常量与 store 方法）；全离线。
+    from types import SimpleNamespace as _C1NS  # noqa: E402
+    from ui import holders_page as _c1_hp_mod  # noqa: E402
+    from ui.table_page import friendly_error as _c1_fe  # noqa: E402
+    from PySide6.QtCore import QObject, Signal  # noqa: E402 —— 本段假 worker 需要
+    from PySide6.QtWidgets import QWidget  # noqa: E402
+
+    _c1_db = _tmp("selfcheck_periods_c1.db")
+    for _ext in ("", "-wal", "-shm"):
+        if os.path.exists(_c1_db + _ext):
+            os.remove(_c1_db + _ext)
+    _HStoreRoute(_c1_db).ensure_schema()
+    top10_mod.Top10Store(_c1_db).ensure_schema()
+    _c1_con = sqlite3.connect(_c1_db)
+    _c1_con.executescript(
+        "CREATE TABLE IF NOT EXISTS dim_stock ("
+        "code TEXT PRIMARY KEY, name TEXT, exchange TEXT, first_seen TEXT, last_seen TEXT, "
+        "active INTEGER DEFAULT 1, list_date TEXT, delist_date TEXT, list_status TEXT);"
+        "DELETE FROM dim_stock; DELETE FROM dim_report_period; DELETE FROM holder_period_stat;"
+        "DELETE FROM top10_period_stat; DELETE FROM holder_num_revision;"
+    )
+    for _c, _n, _e in (("600519", "贵州茅台", "SH"), ("000858", "五粮液", "SZ")):
+        _c1_con.execute(
+            "INSERT INTO dim_stock(code,name,exchange,active,list_status) VALUES (?,?,?,1,'L')",
+            (_c, _n, _e))
+    for _e, _k, _y, _dl in (
+        ("2026-12-31", "FY", 2026, "2027-04-30"),
+        ("2026-09-30", "Q3", 2026, "2026-10-31"),
+        ("2026-06-30", "H1", 2026, "2026-08-31"),
+        ("2024-12-31", "FY", 2024, "2025-04-30"),
+        ("2024-06-30", "H1", 2024, "2024-08-31"),
+    ):
+        _c1_con.execute(
+            "INSERT INTO dim_report_period(end_date,kind,fiscal_year,deadline,created_at,note) "
+            "VALUES (?,?,?,?,'2025-01-01 00:00:00','')", (_e, _k, _y, _dl))
+    for _e, _raw, _st, _fz in (("2026-09-30", 400, "stable", 0), ("2026-06-30", 390, "frozen", 1)):
+        _c1_con.execute(
+            "INSERT INTO holder_period_stat(end_date,fetched_at,run_id,pages,raw_rows,raw_codes,"
+            "valid_codes,valid_shsz,bj_codes,null_codes,multi_codes,revised_codes,max_ann_date,"
+            "state,frozen,new_after_freeze) VALUES (?,?,?,?,?,?,?,?,0,?,?,?,?,?,?,0)",
+            (_e, "2026-10-29 10:00:00", 7, 3, _raw, 5, 5, 5, 1, 2, 1, "2026-10-28", _st, _fz))
+    _c1_con.execute(
+        "INSERT INTO top10_period_stat(dataset,end_date,fetched_at,run_id,pages,raw_rows,"
+        "raw_codes,shsz_codes,bj_codes,boards,multi_ann_codes,dup_name_codes,max_ann_date,"
+        "complete,updated_at) VALUES (?,?,?,?,?,?,?,?,0,?,?,?,'2026-10-28',1,"
+        "'2026-10-29 11:00:00')",
+        ("floatholders", "2026-09-30", "2026-10-29 11:00:00", 5, 9, 40, 4, 4, 4, 1, 0))
+    _c1_con.commit()
+    _c1_con.close()
+    _c1_hosted = _tmp("selfcheck_report_files_hosted_c1")
+    _c1_store = pa_mod.PeriodArchiveStore(
+        _c1_db, now_fn=lambda: "2026-12-21 10:00:00", hosted_root=_c1_hosted)
+    _c1_store.ensure_schema()
+    _c1_page = periods_page_mod.PeriodsPage(store=_c1_store)
+    app.processEvents()
+    _c1_changed: list[str] = []
+    _c1_says: list[str] = []
+    _c1_page.data_changed.connect(lambda s: _c1_changed.append(s))
+    _c1_page.progress_text.connect(lambda s: _c1_says.append(s))
+
+    # ---- C1-1) 写操作行：控件宽度 / 初始文案 / 状态字 ----
+    check("C组·C1·写操作行·固定宽 72/96/104/88 合计 360 + 间距 24 = 384 ≤ 右栏最小 436",
+          (_c1_page.btn_freeze.minimumWidth(), _c1_page.btn_freeze.maximumWidth(),
+           _c1_page.btn_fetch.minimumWidth(), _c1_page.cb_write_ds.minimumWidth(),
+           _c1_page.btn_backfill.minimumWidth(),
+           _c1_page.btn_freeze.minimumWidth() + _c1_page.btn_fetch.minimumWidth()
+           + _c1_page.cb_write_ds.minimumWidth() + _c1_page.btn_backfill.minimumWidth() + 3 * 8),
+          (72, 72, 96, 104, 88, 384))
+    check("C组·C1·写操作行·初始（2026-09-30 已拉取未封存/十大流通已回填）文案：封存 / 刷新户数 / 刷新 / 状态字",
+          (_c1_page._selected_end, _c1_page.btn_freeze.text(), _c1_page.btn_freeze.isEnabled(),
+           _c1_page.btn_fetch.text(), _c1_page.btn_fetch.isEnabled(),
+           _c1_page.cb_write_ds.isEnabled(), _c1_page.btn_backfill.text(),
+           _c1_page.btn_backfill.isEnabled(), _c1_page.lb_write_state.text()),
+          ("2026-09-30", "封存", True, "刷新户数", True, True, "刷新", True, "写操作只影响本期"))
+    check("C组·C1·写操作行·口径下拉 2 项（十大流通=floatholders / 十大股东=holders）",
+          ([_c1_page.cb_write_ds.itemText(_i) for _i in range(_c1_page.cb_write_ds.count())],
+           [_c1_page.cb_write_ds.itemData(_i) for _i in range(_c1_page.cb_write_ds.count())],
+           _c1_page.cb_write_ds.currentData()),
+          (["十大流通", "十大股东"], ["floatholders", "holders"], "floatholders"))
+    check("C组·C1·写操作行·口径下拉 tooltip 写明只读写 top10_* 不动股东户数",
+          ("只读写 top10_* 表，不动股东户数" in _c1_page.cb_write_ds.toolTip(),
+           "十大流通股东 / 十大股东" in _c1_page.cb_write_ds.toolTip(),
+           "只读写 holder_* 与 holder_period_stat，不动 top10_*" in _c1_page.btn_fetch.toolTip()),
+          (True, True, True))
+
+    # ---- C1-2) 联动（空闲）：重开文案 / 未拉取禁用 / 窗口外禁用 / 口径切换 ----
+    _c1_page.select_period("2026-06-30")
+    check("C组·C1·联动·已封存期 → 封存按钮变「重开」；拉取按钮「刷新户数」；无十大统计 →「回填」",
+          (_c1_page.btn_freeze.text(), _c1_page.btn_freeze.isEnabled(),
+           _c1_page.btn_fetch.text(), _c1_page.btn_backfill.text(),
+           _c1_page.btn_backfill.isEnabled()),
+          ("重开", True, "刷新户数", "回填", True))
+    _c1_page.select_period("2024-12-31")
+    check("C组·C1·联动·未拉取期 → 封存禁用+提示；拉取显示「拉取户数」可点",
+          (_c1_page.btn_freeze.text(), _c1_page.btn_freeze.isEnabled(),
+           _c1_page.btn_freeze.toolTip(), _c1_page.btn_fetch.text(),
+           _c1_page.btn_fetch.isEnabled()),
+          ("封存", False, "本期尚未拉取股东户数，无法封存（先点【拉取户数】）", "拉取户数", True))
+    _c1_page.select_period("2024-06-30")
+    check("C组·C1·联动·窗口外期（2024-06-30，第 9 个已完成季末）→ 回填禁用 + tooltip 逐字",
+          (_c1_page.btn_backfill.isEnabled(), _c1_page.btn_backfill.toolTip()),
+          (False, "不在十大股东回填窗口（最近 8 个已完成季末）内，不可回填"))
+    _c1_page.select_period("2024-12-31")
+    check("C组·C1·联动·窗口边界期（2024-12-31 = 第 8 个已完成季末，今日 2026-12-21）→ 回填可点",
+          (_c1_page.btn_backfill.isEnabled(), _c1_page.btn_backfill.text()), (True, "回填"))
+    _c1_page.select_period("2026-09-30")
+    _c1_page.cb_write_ds.setCurrentIndex(_c1_page.cb_write_ds.findData("holders"))
+    check("C组·C1·联动·切口径到十大股东（该口径未回填）→ 按钮文案「回填」仍可点",
+          (_c1_page.btn_backfill.text(), _c1_page.btn_backfill.isEnabled(),
+           "回填本期所选的十大口径（约 8–10 页 / 40–50 秒，可取消）" in _c1_page.btn_backfill.toolTip()),
+          ("回填", True, True))
+    _c1_page.cb_write_ds.setCurrentIndex(_c1_page.cb_write_ds.findData("floatholders"))
+    check("C组·C1·联动·切回十大流通（已回填）→ 按钮文案「刷新」",
+          (_c1_page.btn_backfill.text(), _c1_page._write_dataset()), ("刷新", "floatholders"))
+
+    # ---- C1-3) 封存 / 重开：DB 生效 + 留痕 freeze/reopen + 广播 + 按钮文案切换 ----
+    _c1_page._on_toggle_freeze()
+    _c1_con = sqlite3.connect(_c1_db)
+    _c1_st1 = _c1_con.execute(
+        "SELECT state, frozen FROM holder_period_stat WHERE end_date='2026-09-30'").fetchone()
+    _c1_con.close()
+    check("C组·C1·封存·holder_period_stat 变为 frozen/1；hint 逐字；按钮变「重开」",
+          (_c1_st1, _c1_page.lb_hint.objectName(), _c1_page.lb_hint.text(),
+           _c1_page.btn_freeze.text()),
+          (("frozen", 1), "hint",
+           "2026-09-30 已封存 · 不参与自动刷新；手动刷新发现新修订会标「已封存·有修订」", "重开"))
+    _c1_l1 = _c1_store.logs("2026-09-30", limit=1)
+    check("C组·C1·封存·留痕 1 条：entity=period / action=freeze / ts_code 空 / target=整期 / summary 逐字 / at=now_fn",
+          ((_c1_l1[0].entity, _c1_l1[0].action, _c1_l1[0].ts_code, _c1_l1[0].target,
+            _c1_l1[0].summary, _c1_l1[0].at), _c1_l1[0].end_date, _c1_l1[0].field),
+          (("period", "freeze", "", "整期", "封存 2026-09-30", "2026-12-21 10:00:00"),
+           "2026-09-30", ""))
+    check("C组·C1·封存·data_changed 广播 1 次（载荷 periods）", _c1_changed, ["periods"])
+    check("C组·C1·封存·留痕 Tab 自动可见：首行 代码=— / 对象=整期 / 动作=封存（深灰）/ 摘要",
+          ([_c1_page.log_model.data(_c1_page.log_model.index(0, _i)) for _i in range(5)],
+           _c1_page.log_model.data(_c1_page.log_model.index(0, 3), Qt.ForegroundRole),
+           _c1_page.lb_log_info.text().startswith("本期留痕 1 条（最多显示 200 条）")),
+          (["12-21 10:00", "—", "整期", "封存", "封存 2026-09-30"],
+           periods_page_mod.DARK, True))
+    _c1_page._on_toggle_freeze()
+    _c1_l1 = _c1_store.logs("2026-09-30", limit=1)
+    _c1_con = sqlite3.connect(_c1_db)
+    _c1_st2 = _c1_con.execute(
+        "SELECT state, frozen FROM holder_period_stat WHERE end_date='2026-09-30'").fetchone()
+    _c1_con.close()
+    check("C组·C1·重开·回到采集中 frozen=0；hint 逐字；按钮回「封存」；留痕 action=reopen",
+          (_c1_st2, _c1_page.lb_hint.text(), _c1_page.btn_freeze.text(),
+           (_c1_l1[0].entity, _c1_l1[0].action, _c1_l1[0].summary), _c1_changed),
+          (("collecting", 0), "2026-09-30 已重开 · 回到采集中，可重新刷新", "封存",
+           ("period", "reopen", "重开 2026-09-30"), ["periods", "periods"]))
+    check("C组·C1·留痕 Tab·动作中文（重开）与颜色（重开 → 深灰）",
+          (_c1_page.log_model.data(_c1_page.log_model.index(0, 3)),
+           _c1_page.log_model.data(_c1_page.log_model.index(0, 3), Qt.ForegroundRole)),
+          ("重开", periods_page_mod.DARK))
+
+    # ---- C1-4) 封存拒绝路径：未拉取 / set_frozen False / 异常（不留痕、不广播） ----
+    _c1_page.select_period("2024-12-31")
+    _c1_n0 = len(_c1_store.logs("2026-09-30", limit=999))
+    _c1_page._on_toggle_freeze()
+    check("C组·C1·封存·未拉取期调内部方法 → hint「尚未拉取，无法封存」，不留痕不广播",
+          (_c1_page.lb_hint.text(), len(_c1_store.logs("2026-09-30", limit=999)), _c1_changed),
+          ("2024-12-31 尚未拉取，无法封存", _c1_n0, ["periods", "periods"]))
+    _c1_page.select_period("2026-09-30")
+    from core.holder_num import HolderNumStore as _C1HStore  # noqa: E402
+    _c1_orig_sf = _C1HStore.set_frozen
+    _C1HStore.set_frozen = lambda self, end, frozen: False
+    try:
+        _c1_page._on_toggle_freeze()
+        _c1_r1 = (_c1_page.lb_hint.text(), _c1_page.lb_hint.objectName())
+    finally:
+        _C1HStore.set_frozen = _c1_orig_sf
+    check("C组·C1·封存·set_frozen 返回 False → hint「没有期次统计记录…」且不留痕",
+          (_c1_r1, len(_c1_store.logs("2026-09-30", limit=999))),
+          (("2026-09-30 没有期次统计记录，无法修改封存状态", "hint"), _c1_n0))
+
+    def _c1_boom_freeze(self, end, frozen):
+        raise RuntimeError("磁盘只读")
+
+    _C1HStore.set_frozen = _c1_boom_freeze
+    try:
+        _c1_page._on_toggle_freeze()
+        _c1_r2 = (_c1_page.lb_hint.objectName(), _c1_page.lb_hint.text())
+    finally:
+        _C1HStore.set_frozen = _c1_orig_sf
+    check("C组·C1·封存·DB 异常（旧对话框未捕获）→ 新页 catch 成 errorHint「封存失败 · …」且不留痕",
+          (_c1_r2[0], _c1_r2[1].startswith("2026-09-30 封存失败 · "),
+           "磁盘只读" in _c1_r2[1],
+           len(_c1_store.logs("2026-09-30", limit=999))),
+          ("errorHint", True, True, _c1_n0))
+
+    # 留痕失败不回退业务：log_period_event 抛异常 → 封存仍成功 + hint 尾缀「（留痕未记）」
+    _c1_orig_lpe = _c1_store.log_period_event
+
+    def _c1_log_boom(*a, **k):
+        raise RuntimeError("log down")
+
+    _c1_store.log_period_event = _c1_log_boom
+    try:
+        _c1_page._on_toggle_freeze()
+        _c1_r3 = (_c1_page.lb_hint.text(), _c1_page.btn_freeze.text())
+    finally:
+        _c1_store.log_period_event = _c1_orig_lpe
+    _c1_con = sqlite3.connect(_c1_db)
+    _c1_st3 = _c1_con.execute(
+        "SELECT state FROM holder_period_stat WHERE end_date='2026-09-30'").fetchone()[0]
+    _c1_con.close()
+    check("C组·C1·封存·留痕独立事务失败 → 业务仍生效（frozen）+ hint 尾缀「（留痕未记）」",
+          (_c1_st3, _c1_r3[1], _c1_r3[0].endswith("（留痕未记）")),
+          ("frozen", "重开", True))
+    _c1_page._on_toggle_freeze()   # 回采集态，恢复基线
+    _c1_changed.clear()
+    _c1_says.clear()
+
+    # ---- C1-5/6) 拉取户数：假 worker 注入（ui.holders_page.HolderFetchWorker）----
+    class _C1FakeHolderWorker(QObject):
+        done = Signal(object)
+        failed = Signal(str)
+        progress = Signal(str)
+        plan: dict = {}
+
+        def __init__(self, path, ends, fetcher=None):
+            super().__init__()
+            self._ends = list(ends)
+
+        def run(self):
+            end = self._ends[0]
+            self.progress.emit(f"拉取股东户数 {end} · 第 1/1 期")
+            if _C1FakeHolderWorker.plan.get("fail"):
+                self.failed.emit(_C1FakeHolderWorker.plan["fail"])
+                return
+            self.done.emit([_C1NS(summary=f"{end} 拉取完成 · 有效 5 只 · 新增 0 行 · 修订 0 条")])
+
+    def _c1_wait(page, timeout=3.0):
+        t0 = time.monotonic()
+        while time.monotonic() - t0 < timeout:
+            app.processEvents()
+            if not page._write_running and not page._threads:
+                break
+            time.sleep(0.01)
+        app.processEvents()
+
+    _c1_hp_orig = _c1_hp_mod.HolderFetchWorker
+    _c1_hp_mod.HolderFetchWorker = _C1FakeHolderWorker
+    _C1FakeHolderWorker.plan = {}
+    _c1_l_before = len(_c1_store.logs("2026-09-30", limit=999))
+    try:
+        _c1_ok_start = _c1_page._start_fetch("2026-09-30")
+        _c1_run_state = (_c1_page._write_running, _c1_page._write_kind, _c1_page._write_end,
+                         _c1_page.btn_freeze.isEnabled(), _c1_page.btn_fetch.isEnabled(),
+                         _c1_page.cb_write_ds.isEnabled(),
+                         _c1_page.btn_new.isEnabled(), _c1_page.btn_refresh.isEnabled(),
+                         _c1_page.btn_export.isEnabled(), _c1_page.ed_search.isEnabled(),
+                         _c1_page.cb_year.isEnabled(), _c1_page.period_table.isEnabled(),
+                         _c1_page.btn_check.isEnabled(), _c1_page.lb_write_state.text(),
+                         _c1_page.lb_hint.text())
+        _c1_wait(_c1_page)
+    finally:
+        _c1_hp_mod.HolderFetchWorker = _c1_hp_orig
+    check("C组·C1·拉取·启动态：_write_running/kind=fetch；封存·拉取·口径·新建·刷新·导出·搜索·筛选·期次表·体检全禁",
+          (_c1_ok_start, _c1_run_state[:13]),
+          (True, (True, "fetch", "2026-09-30", False, False, False, False, False, False, False,
+                  False, False, False)))
+    check("C组·C1·拉取·启动状态字「拉取中…」+ 启动 hint 逐字",
+          (_c1_run_state[13], _c1_run_state[14]),
+          ("拉取中…", "正在拉取 2026-09-30 的股东户数（约 1–2 个请求，自动翻页）…"))
+    _c1_l1 = _c1_store.logs("2026-09-30", limit=1)
+    check("C组·C1·拉取成功·hint=IngestResult.summary；留痕 fetch（target=股东户数）；广播 1 次；态机复位",
+          (_c1_page.lb_hint.text(), _c1_page._write_running, _c1_page.lb_write_state.text(),
+           (_c1_l1[0].entity, _c1_l1[0].action, _c1_l1[0].target, _c1_l1[0].summary),
+           _c1_changed, len(_c1_store.logs("2026-09-30", limit=999))),
+          ("2026-09-30 拉取完成 · 有效 5 只 · 新增 0 行 · 修订 0 条", False, "写操作只影响本期",
+           ("period", "fetch", "股东户数",
+            "拉取 2026-09-30 · 2026-09-30 拉取完成 · 有效 5 只 · 新增 0 行 · 修订 0 条"),
+           ["periods"], _c1_l_before + 1))
+    check("C组·C1·拉取·完成后控件恢复（新建/刷新/搜索/筛选/期次表/体检回启用；导出回到空闲口径＝本期无档案→禁）+ 进度进状态栏",
+          (_c1_page.btn_new.isEnabled(), _c1_page.btn_refresh.isEnabled(),
+           _c1_page.btn_export.isEnabled(), _c1_page.ed_search.isEnabled(),
+           _c1_page.cb_year.isEnabled(), _c1_page.period_table.isEnabled(),
+           _c1_page.btn_check.isEnabled(), _c1_page.btn_freeze.isEnabled(),
+           _c1_page.btn_fetch.isEnabled(), _c1_page.cb_write_ds.isEnabled(),
+           any("拉取股东户数 2026-09-30" in s for s in _c1_says)),
+          (True, True, False, True, True, True, True, True, True, True, True))
+    check("C组·C1·拉取·留痕 Tab 首行动作「拉取」绿色（写数据）+ 对象「股东户数」",
+          (_c1_page.log_model.data(_c1_page.log_model.index(0, 3)),
+           _c1_page.log_model.data(_c1_page.log_model.index(0, 3), Qt.ForegroundRole),
+           _c1_page.log_model.data(_c1_page.log_model.index(0, 2))),
+          ("拉取", periods_page_mod.GREEN, "股东户数"))
+
+    # 拉取失败：不留痕、不广播、态机复位
+    _c1_changed.clear()
+    _c1_says.clear()
+    _c1_l_before = len(_c1_store.logs("2026-09-30", limit=999))
+    _C1FakeHolderWorker.plan = {"fail": "网络超时"}
+    _c1_hp_mod.HolderFetchWorker = _C1FakeHolderWorker
+    try:
+        _c1_page._start_fetch("2026-09-30")
+        _c1_wait(_c1_page)
+    finally:
+        _c1_hp_mod.HolderFetchWorker = _c1_hp_orig
+    check("C组·C1·拉取失败·hint「{end} 拉取失败 · friendly_error」；不留痕不广播；态机复位",
+          (_c1_page.lb_hint.text(), _c1_page.lb_hint.objectName(), _c1_page._write_running,
+           _c1_page.lb_write_state.text(), _c1_changed,
+           len(_c1_store.logs("2026-09-30", limit=999)),
+           _c1_page.btn_freeze.isEnabled(), _c1_page.btn_fetch.isEnabled()),
+          (f"2026-09-30 拉取失败 · {_c1_fe('网络超时')}", "hint", False, "写操作只影响本期",
+           [], _c1_l_before, True, True))
+
+    # ---- C1-7) 回填：成功 / 取消 / 进度 / 互斥（假 Top10PeriodBackfillWorker）----
+    class _C1FakeBackfillWorker(QObject):
+        done = Signal(object)
+        failed = Signal(str)
+        progress = Signal(str)
+        plan: dict = {}
+        instances: list = []
+
+        def __init__(self, path, dataset, end_date, poster=None):
+            super().__init__()
+            self._dataset = dataset
+            self._end = end_date
+            self._cancelled = False
+            _C1FakeBackfillWorker.instances.append(self)
+
+        def cancel(self):
+            self._cancelled = True
+
+        def run(self):
+            self.progress.emit("第 1/9 页")
+            t0 = time.monotonic()
+            hold = float(_C1FakeBackfillWorker.plan.get("hold", 0.0))
+            while time.monotonic() - t0 < hold:
+                if _C1FakeBackfillWorker.plan.get("respect_cancel") and self._cancelled:
+                    break
+                time.sleep(0.005)
+            if _C1FakeBackfillWorker.plan.get("fail"):
+                self.failed.emit(_C1FakeBackfillWorker.plan["fail"])
+                return
+            if self._cancelled:
+                self.failed.emit("已取消")
+                return
+            self.done.emit(_C1NS(pages=9, rows_fetched=40, elapsed_s=45.0, rows_new=0,
+                                 rows_refreshed=0, boards_changed=0, scope=self._end))
+
+    _c1_tp_orig = top10_page_mod.Top10PeriodBackfillWorker
+    top10_page_mod.Top10PeriodBackfillWorker = _C1FakeBackfillWorker
+    _c1_changed.clear()
+    _c1_says.clear()
+    _c1_l_before = len(_c1_store.logs("2026-09-30", limit=999))
+    _C1FakeBackfillWorker.plan = {}
+    _C1FakeBackfillWorker.instances = []
+    try:
+        _c1_bf_start = _c1_page._start_backfill("2026-09-30", "floatholders")
+        _c1_wait(_c1_page)
+    finally:
+        top10_page_mod.Top10PeriodBackfillWorker = _c1_tp_orig
+    _c1_l1 = _c1_store.logs("2026-09-30", limit=1)
+    check("C组·C1·回填成功·hint「{end} 回填完成 · 9 页 · 40 行 · 45 s」；留痕 backfill（target=十大流通）；广播 1 次",
+          (_c1_bf_start, _c1_page.lb_hint.text(), _c1_page._write_running,
+           (_c1_l1[0].entity, _c1_l1[0].action, _c1_l1[0].target, _c1_l1[0].summary),
+           _c1_changed, len(_c1_store.logs("2026-09-30", limit=999))),
+          (True, "2026-09-30 回填完成 · 9 页 · 40 行 · 45 s", False,
+           ("period", "backfill", "十大流通", "回填 2026-09-30 · 9 页 · 40 行 · 45 s"),
+           ["periods"], _c1_l_before + 1))
+    check("C组·C1·回填·worker 参数（口径 floatholders / 期次）+ 状态栏含「回填 十大流通 2026-09-30 · 第 1/9 页」",
+          ((_C1FakeBackfillWorker.instances[0]._dataset,
+            _C1FakeBackfillWorker.instances[0]._end),
+           any(s.startswith("回填 十大流通 2026-09-30 · 第 1/9 页") for s in _c1_says)),
+          (("floatholders", "2026-09-30"), True))
+    check("C组·C1·回填·留痕 Tab 首行动作「回填」绿色 + 对象「十大流通」+ 摘要逐字",
+          (_c1_page.log_model.data(_c1_page.log_model.index(0, 3)),
+           _c1_page.log_model.data(_c1_page.log_model.index(0, 3), Qt.ForegroundRole),
+           _c1_page.log_model.data(_c1_page.log_model.index(0, 2)),
+           _c1_page.log_model.data(_c1_page.log_model.index(0, 4))),
+          ("回填", periods_page_mod.GREEN, "十大流通", "回填 2026-09-30 · 9 页 · 40 行 · 45 s"))
+
+    # 回填运行中 + 取消
+    _c1_changed.clear()
+    _c1_says.clear()
+    _c1_l_before = len(_c1_store.logs("2026-09-30", limit=999))
+    _C1FakeBackfillWorker.plan = {"hold": 0.6, "respect_cancel": True}
+    _C1FakeBackfillWorker.instances = []
+    top10_page_mod.Top10PeriodBackfillWorker = _C1FakeBackfillWorker
+    try:
+        _c1_page._start_backfill("2026-09-30", "floatholders")
+        _c1_run_state2 = (_c1_page._write_running, _c1_page._write_kind,
+                          _c1_page.btn_backfill.text(), _c1_page.btn_backfill.isEnabled(),
+                          _c1_page.btn_backfill.toolTip(), _c1_page.lb_write_state.text(),
+                          _c1_page.btn_freeze.isEnabled(), _c1_page.btn_fetch.isEnabled(),
+                          _c1_page.cb_write_ds.isEnabled())
+        _c1_page._on_backfill_clicked()      # 请求取消
+        _c1_cancel_state = (_c1_page._cancel_requested,
+                            _C1FakeBackfillWorker.instances[0]._cancelled,
+                            _c1_page.btn_backfill.text(), _c1_page.btn_backfill.isEnabled(),
+                            _c1_page.btn_backfill.toolTip(), _c1_page.lb_write_state.text(),
+                            _c1_page.lb_hint.text())
+        _c1_page._on_backfill_clicked()      # 取消中重复点：忽略（不抛）
+        _c1_wait(_c1_page)
+    finally:
+        top10_page_mod.Top10PeriodBackfillWorker = _c1_tp_orig
+    check("C组·C1·回填运行中：按钮「取消」可点、状态字「回填中… 可取消」、其余写控件禁用",
+          _c1_run_state2,
+          (True, "backfill", "取消", True, "点击取消：当前页返回后停止，本期不写入",
+           "回填中… 可取消", False, False, False))
+    check("C组·C1·回填取消请求：_cancel_requested / worker.cancel() 被调；按钮「取消中…」禁用；hint 逐字",
+          _c1_cancel_state,
+          (True, True, "取消中…", False, "正在取消：当前页返回后停止，本期不写入",
+           "回填中… 可取消", "正在取消…（当前页返回后停止，本期不写入）"))
+    check("C组·C1·回填已取消：hint「已取消 · {end} 未写入」；不留痕不广播；按钮回「刷新」；态机复位",
+          (_c1_page.lb_hint.text(), _c1_page._write_running, _c1_page.lb_write_state.text(),
+           _c1_page.btn_backfill.text(), _c1_page.btn_backfill.isEnabled(),
+           _c1_changed, len(_c1_store.logs("2026-09-30", limit=999))),
+          ("已取消 · 2026-09-30 未写入", False, "写操作只影响本期", "刷新", True, [],
+           _c1_l_before))
+
+    # 回填失败：失败文案、不留痕不广播
+    _c1_changed.clear()
+    _c1_l_before = len(_c1_store.logs("2026-09-30", limit=999))
+    _C1FakeBackfillWorker.plan = {"fail": "接口 500"}
+    top10_page_mod.Top10PeriodBackfillWorker = _C1FakeBackfillWorker
+    try:
+        _c1_page._start_backfill("2026-09-30", "holders")
+        _c1_wait(_c1_page)
+    finally:
+        top10_page_mod.Top10PeriodBackfillWorker = _c1_tp_orig
+    check("C组·C1·回填失败·hint「回填失败 · friendly_error」；不留痕不广播；复位",
+          (_c1_page.lb_hint.text(), _c1_page._write_running, _c1_page.lb_write_state.text(),
+           _c1_changed, len(_c1_store.logs("2026-09-30", limit=999))),
+          (f"回填失败 · {_c1_fe('接口 500')}", False, "写操作只影响本期", [], _c1_l_before))
+
+    # ---- C1-8) 互斥：写中禁体检 + 体检中禁写；窗口外程序调用拦截 ----
+    _c1_l_before = len(_c1_store.logs("2026-09-30", limit=999))
+    _c1_page.select_period("2024-06-30")
+    _c1_w_out = (_c1_page._start_backfill("2024-06-30", "floatholders"), _c1_page.lb_hint.text(),
+                 _c1_page._write_running)
+    _c1_page.select_period("2026-09-30")
+    check("C组·C1·互斥·窗口外期程序调用 _start_backfill → False + hint 逐字，不启动",
+          _c1_w_out,
+          (False, "2024-06-30 不在十大股东回填窗口内（最近 8 个已完成季末）", False))
+    _C1FakeBackfillWorker.plan = {"hold": 0.5, "respect_cancel": True}
+    top10_page_mod.Top10PeriodBackfillWorker = _C1FakeBackfillWorker
+    try:
+        _c1_page._start_backfill("2026-09-30", "floatholders")
+        _c1_m1 = (_c1_page._start_check("all"), _c1_page.lb_hint.text(),
+                  _c1_page._start_fetch("2026-09-30"), _c1_page._start_backfill("2026-09-30"),
+                  _c1_page._on_toggle_freeze(), _c1_page.lb_hint.text())
+        app.processEvents()
+        _c1_page._on_backfill_clicked()
+        _c1_wait(_c1_page)
+    finally:
+        top10_page_mod.Top10PeriodBackfillWorker = _c1_tp_orig
+    check("C组·C1·互斥·写运行中 _start_check → False + hint「写操作进行中，完成后再试」；_start_fetch/_start_backfill/_on_toggle_freeze 均被拦",
+          _c1_m1,
+          (False, "写操作进行中，完成后再试", False, False, None, "写操作进行中，完成后再试"))
+    check("C组·C1·互斥·写运行中被拦的写请求不留痕",
+          len(_c1_store.logs("2026-09-30", limit=999)), _c1_l_before)
+    _c1_page._check_running = True
+    _c1_page._apply_write_ui()
+    _c1_m2 = (_c1_page.btn_freeze.isEnabled(), _c1_page.btn_fetch.isEnabled(),
+              _c1_page.btn_backfill.isEnabled(), _c1_page.cb_write_ds.isEnabled(),
+              _c1_page.btn_freeze.toolTip(), _c1_page.btn_backfill.toolTip(),
+              _c1_page._start_fetch("2026-09-30"), _c1_page._start_backfill("2026-09-30"),
+              _c1_page.btn_check.text(), _c1_page.btn_check.isEnabled())
+    _c1_page._check_running = False
+    _c1_page._apply_write_ui()
+    check("C组·C1·互斥·体检运行中→写操作四控件禁用 + 提示「体检进行中，完成后再试」；_start_fetch/_start_backfill False；体检按钮「取消」可点",
+          _c1_m2,
+          (False, False, False, False, "体检进行中，完成后再试", "体检进行中，完成后再试",
+           False, False, "取消", True))
+    check("C组·C1·互斥·体检复位后写操作控件恢复可用",
+          (_c1_page.btn_freeze.isEnabled(), _c1_page.btn_fetch.isEnabled(),
+           _c1_page.btn_backfill.isEnabled(), _c1_page.cb_write_ds.isEnabled()),
+          (True, True, True, True))
+
+    # ---- C1-9) 跨页广播扇出（fake 宿主）+ 三页真实 refresh_from_peer / data_changed ----
+    class _C1FakeBroadcastPage:
+        def __init__(self, name, log, boom=False, emit_back=False):
+            self.name = name
+            self.log = log
+            self.boom = boom
+            self.emit_back = emit_back
+
+        def refresh_from_peer(self, source):
+            self.log.append((self.name, source))
+            if self.boom:
+                raise RuntimeError("peer boom")
+            if self.emit_back:
+                _c1_fake_win._broadcast_data_changed("loop")
+
+    class _C1FakeWin:
+        pass
+
+    _c1_fake_calls: list = []
+    _c1_fake_win = _C1FakeWin()
+    _c1_fake_win._broadcasting = False
+    _c1_fake_win._pages = {
+        "periods": _C1FakeBroadcastPage("periods", _c1_fake_calls),
+        "holders": _C1FakeBroadcastPage("holders", _c1_fake_calls),
+        "top10": _C1FakeBroadcastPage("top10", _c1_fake_calls),
+        "boom": _C1FakeBroadcastPage("boom", _c1_fake_calls, boom=True),
+        "loop": _C1FakeBroadcastPage("loop", _c1_fake_calls, emit_back=True),
+        "plain": object(),
+    }
+    _C1FakeWin._broadcast_data_changed = MainWindow._broadcast_data_changed
+    _c1_fake_win._broadcast_data_changed("periods")
+    check("C组·C1·广播扇出·跳过 source 自己；只调有 refresh_from_peer 的页；单页异常不打断；重入被 guard 挡下；_broadcasting 复位",
+          (sorted(_c1_fake_calls),
+           _c1_fake_win._broadcasting,
+           [c for c in _c1_fake_calls if c[0] == "periods"]),
+          (sorted([("holders", "periods"), ("top10", "periods"), ("boom", "periods"),
+                   ("loop", "periods")]),
+           False, []))
+    check("C组·C1·广播·重入 guard：扇出中再调用直接返回（loop 页仅被调 1 次）",
+          [c[0] for c in _c1_fake_calls].count("loop"), 1)
+
+    _c1_calls2: list = []
+    _c1_orig_reload = _c1_page.reload
+
+    def _c1_spy_reload(keep_end=None, hint=True):
+        _c1_calls2.append((keep_end, hint))
+        return _c1_orig_reload(keep_end=keep_end, hint=hint)
+
+    _c1_page.reload = _c1_spy_reload
+    try:
+        _c1_page.refresh_from_peer("holders")
+        _c1_r_a = list(_c1_calls2)
+        _c1_calls2.clear()
+        _c1_page._write_running = True
+        _c1_page.refresh_from_peer("holders")
+        _c1_r_b = list(_c1_calls2)
+        _c1_page._write_running = False
+        _c1_page._check_running = True
+        _c1_page.refresh_from_peer("holders")
+        _c1_r_c = list(_c1_calls2)
+    finally:
+        _c1_page._check_running = False
+        _c1_page.reload = _c1_orig_reload
+    check("C组·C1·PeriodsPage.refresh_from_peer·空闲→ reload(keep_end=当前期, hint=False)；写/体检运行中→ 直接 return",
+          (_c1_r_a, _c1_r_b, _c1_r_c),
+          ([("2026-09-30", False)], [], []))
+    check("C组·C1·广播接口·三页都有 data_changed（Signal）与 refresh_from_peer（callable）",
+          (hasattr(_c1_hp_mod.HoldersPage, "data_changed"),
+           callable(getattr(_c1_hp_mod.HoldersPage, "refresh_from_peer", None)),
+           hasattr(top10_page_mod.Top10Page, "data_changed"),
+           callable(getattr(top10_page_mod.Top10Page, "refresh_from_peer", None)),
+           hasattr(periods_page_mod.PeriodsPage, "data_changed"),
+           callable(getattr(periods_page_mod.PeriodsPage, "refresh_from_peer", None))),
+          (True, True, True, True, True, True))
+    # 真实页面：holders 拉取完成发 data_changed；top10 回填完成发 data_changed；接收只读不反发
+    _c1_hp_changed: list = []
+    _c1_hp = _c1_hp_mod.HoldersPage(store=_HStoreRoute(_c1_db))
+    _c1_hp.data_changed.connect(lambda s: _c1_hp_changed.append(s))
+    _c1_hp._on_fetch_done([])
+    _c1_hp.refresh_from_peer("periods")
+    check("C组·C1·HoldersPage._on_fetch_done 发 data_changed('holders')；refresh_from_peer 不反发",
+          _c1_hp_changed, ["holders"])
+    if hasattr(_c1_hp, "shutdown"):
+        _c1_hp.shutdown()
+    _c1_hp.deleteLater()
+    app.processEvents()
+    _c1_tp_changed: list = []
+    _c1_tp = top10_page_mod.Top10Page(store=top10_mod.Top10Store(_c1_db))
+    _c1_tp.data_changed.connect(lambda s: _c1_tp_changed.append(s))
+    _c1_tp._backfill = ("cur", "floatholders", "2026-09-30")
+    _c1_tp._backfill_cancel_requested = False
+    _c1_tp._on_backfill_done(_C1NS(pages=9, rows_fetched=40, elapsed_s=45.0, rows_new=0,
+                                   rows_refreshed=0, boards_changed=0, scope="2026-09-30"))
+    _c1_tp.refresh_from_peer("periods")
+    check("C组·C1·Top10Page._on_backfill_done 发 data_changed('top10')；refresh_from_peer 不反发",
+          _c1_tp_changed, ["top10"])
+    if hasattr(_c1_tp, "shutdown"):
+        _c1_tp.shutdown()
+    _c1_tp.deleteLater()
+    app.processEvents()
+
+    # ---- C1-10) apply_preset：清筛选 + 选期 + 设口径 ----
+    _c1_page.cb_year.setCurrentIndex(_c1_page.cb_year.findData("2024"))
+    _c1_page.cb_kind.setCurrentIndex(_c1_page.cb_kind.findData("FY"))
+    _c1_page.cb_status.setCurrentIndex(_c1_page.cb_status.findData("gap"))
+    _c1_page.chk_archive.setChecked(True)
+    _c1_page.ed_stock.setText("600519")
+    _c1_page.ed_search.setText("不存在关键词zzz")
+    _c1_page.select_period("2024-12-31")
+    _c1_preset = _c1_page.apply_preset(end_date="2026-09-30", dataset="holders")
+    check("C组·C1·apply_preset·清全部筛选（年份/类型/状态/仅有档案/股票/搜索）+ 选中 2026-09-30 + 口径切 holders",
+          (_c1_preset, _c1_page.cb_year.currentData() or "", _c1_page.cb_kind.currentData() or "",
+           _c1_page.cb_status.currentData() or "", _c1_page.chk_archive.isChecked(),
+           _c1_page.ed_stock.text(), _c1_page.ed_search.text(),
+           _c1_page._tag_filter, _c1_page._selected_end,
+           _c1_page.cb_write_ds.currentData()),
+          (True, "", "", "", False, "", "", "", "2026-09-30", "holders"))
+    _c1_preset_none = (_c1_page.apply_preset(end_date="1999-12-31"),
+                       _c1_page.lb_hint.text())
+    check("C组·C1·apply_preset·不存在的期 → False + hint「未找到报告期 …」",
+          _c1_preset_none, (False, "未找到报告期 1999-12-31"))
+    _c1_page.select_period("2026-06-30")
+    _c1_preset_empty = (_c1_page.apply_preset(), _c1_page._selected_end)
+    check("C组·C1·apply_preset·空 end_date → 不选期返回 True（保留当前期 2026-06-30）",
+          _c1_preset_empty, (True, "2026-06-30"))
+    _c1_page.select_period("2026-09-30")
+    _c1_page.apply_preset(end_date="2026-09-30", dataset="floatholders")
+    check("C组·C1·apply_preset·dataset 非法值不覆盖当前口径（仍 floatholders）",
+          _c1_page.cb_write_ds.currentData(), "floatholders")
+
+    # ---- C1-11) goto_operation 扩参（真实 MainWindow，临时 store 注入）----
+    _c1_pd_orig = periods_page_mod.default_store
+    periods_page_mod.default_store = lambda: _c1_store
+    _c1_win = None
+    try:
+        _c1_win = MainWindow()
+        app.processEvents()
+        _c1_g1 = _c1_win.goto_operation("periods", end_date="2026-06-30")
+        _c1_wpage = _c1_win._pages.get("periods")
+        _c1_g_state = (_c1_g1, _c1_win.stack.currentWidget() is _c1_wpage,
+                       _c1_wpage._selected_end if _c1_wpage is not None else "",
+                       _c1_wpage.cb_write_ds.currentData() if _c1_wpage is not None else "")
+        _c1_win.goto_operation("periods", end_date="2026-09-30", dataset="holders")
+        _c1_g_state2 = (_c1_win._pages["periods"]._selected_end,
+                        _c1_win._pages["periods"].cb_write_ds.currentData())
+        _c1_g3 = _c1_win.goto_operation("no_such_op")
+        _c1_g4 = _c1_win.goto_operation("periods")
+    finally:
+        if _c1_win is not None:
+            _c1_win.close()
+            _c1_win.deleteLater()
+            app.processEvents()
+        periods_page_mod.default_store = _c1_pd_orig
+    check("C组·C1·goto_operation·goto_operation('periods', end_date='2026-06-30') → 落页并预选 2026-06-30",
+          _c1_g_state[:3], (True, True, "2026-06-30"))
+    check("C组·C1·goto_operation·带 dataset='holders' → 落页并设口径 holders、选期 2026-09-30",
+          _c1_g_state2, ("2026-09-30", "holders"))
+    check("C组·C1·goto_operation·不存在 op → False；仅 op_id（旧调用形态）仍 True",
+          (_c1_g3, _c1_g4), (False, True))
+    # 既有 preset_code 路径保持兼容：未绑定方法 + 假 op_list / _pages
+    _c1_preset_seen: list = []
+    _c1_fake_page = QWidget()
+    _c1_fake_page.preset_code = lambda code: _c1_preset_seen.append(code)
+
+    class _C1OpItem:
+        def data(self, role):
+            return "fakeop"
+
+    class _C1OpList:
+        def count(self):
+            return 1
+
+        def item(self, row):
+            return _C1OpItem()
+
+        def setCurrentRow(self, row):
+            pass
+
+    class _C1FakeGotoWin:
+        pass
+
+    _c1_gw = _C1FakeGotoWin()
+    _c1_gw.op_list = _C1OpList()
+    _c1_gw._pages = {"fakeop": _c1_fake_page}
+    _c1_gw._broadcasting = False
+    _c1_g5 = MainWindow.goto_operation(_c1_gw, "fakeop", code="600519")
+    _c1_fake_page.deleteLater()
+    app.processEvents()
+    check("C组·C1·goto_operation·向后兼容：无 apply_preset 的页仍走 preset_code(code)",
+          (_c1_g5, _c1_preset_seen), (True, ["600519"]))
+
+    # ---- C1-12) 留痕 store 方法 log_period_event：白名单 / 截断 / 非法期次 ----
+    _c1_before = len(_c1_store.logs("2026-09-30", limit=999))
+    _c1_ok = _c1_store.log_period_event(
+        "2026-09-30", "backfill", target="十大股东",
+        summary="回填 2026-09-30 · " + "长" * 300)
+    _c1_tail = _c1_store.logs("2026-09-30", limit=1)[0]
+    check("C组·C1·log_period_event·成功 True；summary 经 _log_clip 截到 200 字（199+…）；ts_code 空 / entity period",
+          (_c1_ok, len(_c1_tail.summary), _c1_tail.summary.endswith("…"),
+           _c1_tail.entity, _c1_tail.ts_code, _c1_tail.target,
+           len(_c1_store.logs("2026-09-30", limit=999))),
+          (True, 200, True, "period", "", "十大股东", _c1_before + 1))
+    _c1_bad1 = _pa_err(lambda: _c1_store.log_period_event("2026-09-30", "activate"))
+    _c1_bad2 = _pa_err(lambda: _c1_store.log_period_event("2026-09-30", "create"))
+    _c1_bad3 = _pa_err(lambda: _c1_store.log_period_event("2026/13/40", "freeze"))
+    check("C组·C1·log_period_event·非法 action（activate / 档案动作 create）→ 留痕事件无效且 0 行；非法期次报错",
+          (_c1_bad1, _c1_bad2, _c1_bad3, len(_c1_store.logs("2026-09-30", limit=999))),
+          ("留痕事件无效：period/activate", "留痕事件无效：period/create",
+           "报告期格式无效：'2026/13/40'", _c1_before + 1))
+    _c1_upd = _c1_store.log_period_event(
+        "2026-09-30", "update", target="期级备注", field="memo",
+        old_value="", new_value="本期补录", summary="修改期级备注")
+    _c1_u = _c1_store.logs("2026-09-30", limit=1)[0]
+    check("C组·C1·log_period_event·update（A2 预留）：field=memo / old_value 空 / new_value / target=期级备注",
+          (_c1_upd, _c1_u.entity, _c1_u.action, _c1_u.target, _c1_u.field,
+           _c1_u.old_value, _c1_u.new_value),
+          (True, "period", "update", "期级备注", "memo", "", "本期补录"))
+    check("C组·C1·LOG_ACTION_COLORS·freeze/reopen → 深灰 DARK；fetch/backfill → 绿 GREEN（保持写→绿 / 改→深灰语义）",
+          (periods_page_mod.LOG_ACTION_COLORS["freeze"].name(),
+           periods_page_mod.LOG_ACTION_COLORS["reopen"].name(),
+           periods_page_mod.LOG_ACTION_COLORS["fetch"].name(),
+           periods_page_mod.LOG_ACTION_COLORS["backfill"].name()),
+          (periods_page_mod.DARK.name(), periods_page_mod.DARK.name(),
+           periods_page_mod.GREEN.name(), periods_page_mod.GREEN.name()))
+
+    # ---- C1-13) 守门：P1-7 零 DDL（C3 后为 5 表 7 显式索引）；文案同步 4 处；隔离 ----
+    _c1_con = sqlite3.connect(_c1_db)
+    _c1_tabs = sorted(r[0] for r in _c1_con.execute(
+        "SELECT name FROM sqlite_master WHERE type='table' AND name LIKE 'period_%'"))
+    _c1_idxs = sorted(r[0] for r in _c1_con.execute(
+        "SELECT name FROM sqlite_master WHERE type='index' AND tbl_name LIKE 'period_%' "
+        "AND name NOT LIKE 'sqlite_autoindex%'"))
+    _c1_con.close()
+    check("C组·C1·守门·P1-7 零 DDL（C3 后复核）：period_% 为 5 表 7 显式索引（period_item_log 未加列未加索引；period_memo 0 显式索引）",
+          (_c1_tabs, _c1_idxs),
+          (["period_file", "period_item_log", "period_link", "period_memo", "period_note"],
+           ["idx_period_file_archive", "idx_period_file_sha", "idx_period_link_archive",
+            "idx_period_log_code", "idx_period_log_end",
+            "uq_period_file_path", "uq_period_link_url"]))
+    _c1_footer = periods_page_mod.FOOTER_TEXT
+    _c1_footer_expect = ("本页管 期次 / 档案 / 写操作（封存·重开·拉取·回填）；"
+                         "托管副本存于 data/report_files/，请与 data/rating.db 一起备份")
+    check("C组·C1·文案·FOOTER_TEXT 新逐字 + 长度 ≤140 + 含 data/report_files 与 data/rating.db + 以「一起备份」结尾",
+          (_c1_footer == _c1_footer_expect,
+           len(_c1_footer) <= 140, "data/report_files" in _c1_footer,
+           "data/rating.db" in _c1_footer, _c1_footer.endswith("一起备份"),
+           _c1_page.lb_footer.text() == _c1_footer),
+          (True, True, True, True, True, True))
+    check("C组·C1·文案·覆盖 Tab 提示已改为「本页上方『本期写操作』」；留痕 Tab tooltip 追加封存/重开/拉取/回填（三关键词仍在）",
+          ("回填 / 拉取已可在本页上方「本期写操作」进行" in _c1_page.lb_coverage_note.text(),
+           "封存 / 重开 / 拉取 / 回填" in _c1_page.tabs.tabToolTip(4),
+           all(k in _c1_page.tabs.tabToolTip(4) for k in ("操作留痕", "修订日志", "period_item_log"))),
+          (True, True, True))
+    check("C组·C1·隔离·临时库/hosted_root 均在 _temp_paths；仓库 data/report_files 不存在",
+          (all(_p in _temp_paths for _p in (_c1_db, _c1_hosted)),
+           os.path.exists(os.path.join(_a2_repo, "data", "report_files"))),
+          (True, False))
+    _c1_page.shutdown()
+    _c1_page.deleteLater()
+    app.processEvents()
+
+    # ==== 11.12) 报告期档案 C 组 C2：两处【报告期管理】跳转（goto_operation）+ tooltip（旧对话框 C3 已退场）====
+    _c2_hp = _c1_hp_mod.HoldersPage(store=_HStoreRoute(_c1_db))
+    app.processEvents()
+    _c2_tp = top10_page_mod.Top10Page(store=top10_mod.Top10Store(_c1_db))
+    app.processEvents()
+
+    check("C组·C2·股东变化·【报告期管理】tooltip 改为「去新页…（自动选中当前报告期）」逐字",
+          _c2_hp.btn_periods.toolTip(),
+          "去【报告期管理】页：查看期次状态、拉取/刷新、封存/重开、修订日志（自动选中当前报告期）")
+    _c2_tip = _c2_tp.btn_periods.toolTip()
+    check("C组·C2·十大股东·【报告期管理】tooltip 追加第 3 行「点击后在新页选中该期次与当前口径」，旧三关键词保留",
+          (_c2_tip.splitlines(),
+           all(k in _c2_tip for k in ("报告期", "三视角", "不是只针对当前这只股票"))),
+          (["查看各报告期覆盖与回填状态、按期回填/刷新（只读写 top10_* 表）",
+            "三视角都可用：按「报告期 × 口径」操作，不是只针对当前这只股票",
+            "点击后在新页选中该期次与当前口径"], True))
+
+    def _c2_bind_window(page, fake):
+        """类级替换 page.window()（离屏单页没有 MainWindow 宿主），返回类以便改写/还原。"""
+        cls = type(page)
+        cls.window = lambda self: fake
+        return cls
+
+    def _c2_unbind_window(cls):
+        try:
+            delattr(cls, "window")
+        except AttributeError:
+            pass
+
+    # ---- C2-1) 股东变化：有 goto_operation → 跳转；_busy → return；无宿主 → 不做事不报错 ----
+    _c2_hcalls: list = []
+
+    class _C2HostOK:
+        def goto_operation(self, op_id, code="", **kw):
+            _c2_hcalls.append((op_id, code, kw))
+            return True
+
+    _c2_hp._cur_end = "2026-06-30"
+    _c2_hcls = _c2_bind_window(_c2_hp, _C2HostOK())
+    try:
+        _c2_hp.open_period_dialog()
+        _c2_h1 = list(_c2_hcalls)
+        _c2_hp._busy = True
+        _c2_hp.open_period_dialog()
+        _c2_h2 = list(_c2_hcalls)
+        _c2_hp._busy = False
+        _c2_hcls.window = lambda self: object()
+        _c2_hp.open_period_dialog()
+        _c2_h3 = list(_c2_hcalls)
+    finally:
+        _c2_unbind_window(_c2_hcls)
+        _c2_hp._busy = False
+    check("C组·C2·股东变化·点【报告期管理】→ 跳转 ('periods', end_date=当前期 2026-06-30)",
+          _c2_h1, [("periods", "", {"end_date": "2026-06-30"})])
+    check("C组·C2·股东变化·_busy=True 时 open_period_dialog 直接 return（不跳转）",
+          _c2_h2, _c2_h1)
+    check("C组·C2·股东变化·宿主无 goto_operation（单页离线构造）→ 不跳转、不抛异常（C3 旧对话框已退场）",
+          _c2_h3, _c2_h1)
+
+    # ---- C2-2) 十大股东：跳转带 dataset；_busy → return；无宿主 → 不做事不报错 ----
+    _c2_tcalls: list = []
+
+    class _C2THostOK:
+        def goto_operation(self, op_id, code="", **kw):
+            _c2_tcalls.append((op_id, code, kw))
+            return True
+
+    _c2_tp._cur_end = "2026-09-30"
+    _c2_tp._dataset = "floatholders"
+    _c2_tcls = _c2_bind_window(_c2_tp, _C2THostOK())
+    try:
+        _c2_tp.open_period_dialog()
+        _c2_t1 = list(_c2_tcalls)
+        _c2_tp._busy = True
+        _c2_tp.open_period_dialog()
+        _c2_t2 = list(_c2_tcalls)
+        _c2_tp._busy = False
+        _c2_tp._dataset = "holders"
+        _c2_tp._cur_end = "2026-06-30"
+        _c2_tp.open_period_dialog()
+        _c2_t3 = list(_c2_tcalls)[-1]
+        _c2_t3_all = list(_c2_tcalls)
+        _c2_tcls.window = lambda self: object()
+        _c2_tp.open_period_dialog()
+        _c2_t4 = list(_c2_tcalls)
+    finally:
+        _c2_unbind_window(_c2_tcls)
+        _c2_tp._busy = False
+    check("C组·C2·十大股东·点【报告期管理】→ 跳转 ('periods', end_date=当前期 2026-09-30, dataset=当前口径 floatholders)",
+          _c2_t1, [("periods", "", {"end_date": "2026-09-30", "dataset": "floatholders"})])
+    check("C组·C2·十大股东·口径切到 holders → 跳转带 dataset='holders' 与当前期 2026-06-30",
+          _c2_t3, ("periods", "", {"end_date": "2026-06-30", "dataset": "holders"}))
+    check("C组·C2·十大股东·_busy=True 时 open_period_dialog 直接 return（不跳转）",
+          _c2_t2, _c2_t1)
+    check("C组·C2·十大股东·宿主无 goto_operation → 不跳转、不抛异常（C3 旧对话框已退场）",
+          _c2_t4, _c2_t3_all)
+
+    # ---- C2-3) 真实 MainWindow 集成：从两页点按钮落到 periods 页并选中当前期 / 口径；无广播环 ----
+    _c2_pd_orig = periods_page_mod.default_store
+    _c2_hd_orig = _c1_hp_mod.default_store
+    _c2_td_orig = top10_page_mod.default_store
+    periods_page_mod.default_store = lambda: _c1_store
+    _c1_hp_mod.default_store = lambda: _HStoreRoute(_c1_db)
+    top10_page_mod.default_store = lambda: top10_mod.Top10Store(_c1_db)
+    _c2_win = None
+    try:
+        _c2_win = MainWindow()
+        app.processEvents()
+        _c2_ok_h = _c2_win.goto_operation("holders")
+        _c2_hw = _c2_win._pages.get("holders")
+        _c2_hw._cur_end = "2026-06-30"
+        _c2_hw.open_period_dialog()
+        app.processEvents()
+        _c2_pw = _c2_win._pages.get("periods")
+        _c2_r1 = (_c2_ok_h, _c2_hw is not None, _c2_pw is not None,
+                  _c2_win.stack.currentWidget() is _c2_pw,
+                  _c2_pw._selected_end if _c2_pw is not None else "",
+                  _c2_win._broadcasting)
+        _c2_ok_t = _c2_win.goto_operation("top10")
+        _c2_tw = _c2_win._pages.get("top10")
+        _c2_tw._cur_end = "2026-09-30"
+        _c2_tw._dataset = "holders"
+        _c2_tw.open_period_dialog()
+        app.processEvents()
+        _c2_r2 = (_c2_ok_t, _c2_tw is not None,
+                  _c2_win.stack.currentWidget() is _c2_pw,
+                  _c2_pw._selected_end if _c2_pw is not None else "",
+                  _c2_pw.cb_write_ds.currentData() if _c2_pw is not None else "",
+                  _c2_win._broadcasting)
+    finally:
+        if _c2_win is not None:
+            _c2_win.close()
+            _c2_win.deleteLater()
+            app.processEvents()
+        periods_page_mod.default_store = _c2_pd_orig
+        _c1_hp_mod.default_store = _c2_hd_orig
+        top10_page_mod.default_store = _c2_td_orig
+    check("C组·C2·集成·MainWindow 内从股东变化点【报告期管理】→ 当前页=periods、选中 2026-06-30、_broadcasting 未卡死",
+          _c2_r1, (True, True, True, True, "2026-06-30", False))
+    check("C组·C2·集成·MainWindow 内从十大股东点【报告期管理】→ 当前页=periods、选中 2026-09-30 且口径切到 holders",
+          _c2_r2, (True, True, True, "2026-09-30", "holders", False))
+
+    if hasattr(_c2_hp, "shutdown"):
+        _c2_hp.shutdown()
+    if hasattr(_c2_tp, "shutdown"):
+        _c2_tp.shutdown()
+    _c2_hp.deleteLater()
+    _c2_tp.deleteLater()
+    app.processEvents()
+
+
+    # ==== 11.13) 报告期档案 C 组 C3：A2 期级备注（period_memo）+ 旧对话框退场守门 ====
+    from pathlib import Path as _C3Path  # noqa: E402
+    import importlib.util as _c3_ilu  # noqa: E402
+    import inspect as _c3_inspect  # noqa: E402
+
+    _c3_db = _tmp("selfcheck_periods_c3.db")
+    for _ext in ("", "-wal", "-shm"):
+        if os.path.exists(_c3_db + _ext):
+            os.remove(_c3_db + _ext)
+    _HStoreRoute(_c3_db).ensure_schema()
+    top10_mod.Top10Store(_c3_db).ensure_schema()
+    _c3_con = sqlite3.connect(_c3_db)
+    _c3_con.executescript(
+        "CREATE TABLE IF NOT EXISTS dim_stock ("
+        "code TEXT PRIMARY KEY, name TEXT, exchange TEXT, first_seen TEXT, last_seen TEXT, "
+        "active INTEGER DEFAULT 1, list_date TEXT, delist_date TEXT, list_status TEXT);"
+        "DELETE FROM dim_stock; DELETE FROM dim_report_period; DELETE FROM holder_period_stat;"
+        "DELETE FROM holder_num_revision;"
+    )
+    _c3_con.execute(
+        "INSERT INTO dim_stock(code,name,exchange,active,list_status) VALUES ('600519','贵州茅台','SH',1,'L')")
+    for _e, _k, _y, _dl in (("2026-09-30", "Q3", 2026, "2026-10-31"),
+                            ("2026-06-30", "H1", 2026, "2026-08-31")):
+        _c3_con.execute(
+            "INSERT INTO dim_report_period(end_date,kind,fiscal_year,deadline,created_at,note) "
+            "VALUES (?,?,?,?,'2025-01-01 00:00:00','')", (_e, _k, _y, _dl))
+    _c3_con.execute(
+        "INSERT INTO holder_period_stat(end_date,fetched_at,run_id,pages,raw_rows,raw_codes,"
+        "valid_codes,valid_shsz,bj_codes,null_codes,multi_codes,revised_codes,max_ann_date,"
+        "state,frozen,new_after_freeze) VALUES "
+        "('2026-09-30','2026-10-29 10:00:00',7,3,400,5,5,5,0,1,2,1,'2026-10-28','stable',0,0)")
+    _c3_con.commit()
+
+    def _c3_old_sig():
+        out = {}
+        for _t in ("dim_stock", "dim_report_period", "holder_period_stat"):
+            _rows = _c3_con.execute(f"SELECT * FROM {_t} ORDER BY 1").fetchall()
+            out[_t] = (len(_rows), repr([tuple(r) for r in _rows]))
+        return out
+
+    _c3_old_before = _c3_old_sig()
+    _c3_con.close()
+    _c3_hosted = _tmp("selfcheck_report_files_hosted_c3")
+    _c3_store = pa_mod.PeriodArchiveStore(
+        _c3_db, now_fn=lambda: "2026-12-21 11:00:00", hosted_root=_c3_hosted)
+    _c3_store.ensure_schema()
+
+    # ---- C3-1) A2 数据层：period_memo 表 / 常量 / memo_of / set_memo ----
+    _c3_con = sqlite3.connect(_c3_db)
+    _c3_tabs = sorted(r[0] for r in _c3_con.execute(
+        "SELECT name FROM sqlite_master WHERE type='table' AND name LIKE 'period_%'"))
+    _c3_has_memo = _c3_con.execute(
+        "SELECT 1 FROM sqlite_master WHERE type='table' AND name='period_memo'").fetchone() is not None
+    _c3_info = _c3_con.execute("PRAGMA table_info(period_memo)").fetchall()
+    _c3_cols = [r[1] for r in _c3_info]
+    _c3_pk = [r[1] for r in _c3_info if r[5]]
+    _c3_fk = _c3_con.execute("PRAGMA foreign_key_list(period_memo)").fetchall()
+    _c3_idx_all = sorted(r[0] for r in _c3_con.execute(
+        "SELECT name FROM sqlite_master WHERE type='index' AND tbl_name LIKE 'period_%' "
+        "AND name NOT LIKE 'sqlite_autoindex%'"))
+    _c3_con.close()
+    check("C组·C3·A2·period_memo 存在（3 列 / end_date 主键 / 无外键）；period_% 共 5 表 7 显式索引（autoindex 不计）",
+          (_c3_has_memo, _c3_cols, _c3_pk, _c3_fk, _c3_tabs, len(_c3_idx_all)),
+          (True, ["end_date", "memo", "updated_at"], ["end_date"], [],
+           ["period_file", "period_item_log", "period_link", "period_memo", "period_note"], 7))
+    check("C组·C3·A2·常量 MAX_PERIOD_MEMO=500；clean_period_memo 去首尾空白、500 字通过、501 字报错逐字",
+          (pa_mod.MAX_PERIOD_MEMO, pa_mod.clean_period_memo("  补录说明  "),
+           len(pa_mod.clean_period_memo("长" * 500)),
+           _pa_err(lambda: pa_mod.clean_period_memo("长" * 501))),
+          (500, "补录说明", 500, "期级备注过长（≤500 字）"))
+
+    # 旧库（无 period_memo）：SCHEMA 切掉 period_memo 段 → ensure_schema 幂等补建，旧行保持
+    _c3_leg = _tmp("selfcheck_periods_c3_legacy.db")
+    for _ext in ("", "-wal", "-shm"):
+        if os.path.exists(_c3_leg + _ext):
+            os.remove(_c3_leg + _ext)
+    _c3_leg_con = sqlite3.connect(_c3_leg)
+    _c3_leg_con.executescript(
+        pa_mod.SCHEMA.split("CREATE TABLE IF NOT EXISTS period_memo")[0])
+    _c3_leg_con.execute(
+        "INSERT INTO period_note(ts_code,end_date,conclusion,tags,memo,thesis,created_at,updated_at) "
+        "VALUES ('600519','2026-09-30','ok','已读','旧备注','旧要点','2026-10-01 09:00:00','2026-10-02 10:00:00')")
+    _c3_leg_con.commit()
+    _c3_leg_tabs0 = sorted(r[0] for r in _c3_leg_con.execute(
+        "SELECT name FROM sqlite_master WHERE type='table' AND name LIKE 'period_%'"))
+    _c3_leg_con.close()
+    _c3_leg_store = pa_mod.PeriodArchiveStore(
+        _c3_leg, now_fn=lambda: "2026-12-21 11:00:00",
+        hosted_root=_tmp("selfcheck_report_files_hosted_c3_legacy"))
+    _c3_leg_store.ensure_schema()
+    _c3_leg_con = sqlite3.connect(_c3_leg)
+    _c3_leg_tabs1 = sorted(r[0] for r in _c3_leg_con.execute(
+        "SELECT name FROM sqlite_master WHERE type='table' AND name LIKE 'period_%'"))
+    _c3_leg_row = _c3_leg_con.execute(
+        "SELECT memo, thesis FROM period_note WHERE ts_code='600519'").fetchone()
+    _c3_leg_con.close()
+    check("C组·C3·A2·旧库（无 period_memo）ensure_schema 自动补建 period_memo 且旧行保持；再跑幂等",
+          (_c3_leg_tabs0, _c3_leg_tabs1, tuple(_c3_leg_row), _c3_leg_store.ensure_schema()),
+          (["period_file", "period_item_log", "period_link", "period_note"],
+           ["period_file", "period_item_log", "period_link", "period_memo", "period_note"],
+           ("旧备注", "旧要点"), None))
+
+    check("C组·C3·A2·memo_of 无行返回空串；非法期次报错「报告期格式无效」",
+          (_c3_store.memo_of("2026-09-30"), _pa_err(lambda: _c3_store.memo_of("2026/13/40"))),
+          ("", "报告期格式无效：'2026/13/40'"))
+    _c3_r1 = _c3_store.set_memo("2026-09-30", "  本期补录：口径调整  ")
+    _c3_con = sqlite3.connect(_c3_db)
+    _c3_row1 = _c3_con.execute(
+        "SELECT end_date, memo, updated_at FROM period_memo WHERE end_date='2026-09-30'").fetchone()
+    _c3_con.close()
+    check("C组·C3·A2·set_memo 往返：返回 True、去首尾空白、updated_at=now_fn；memo_of 读回",
+          (_c3_r1, _c3_store.memo_of("2026-09-30"), _c3_row1),
+          (True, "本期补录：口径调整", ("2026-09-30", "本期补录：口径调整", "2026-12-21 11:00:00")))
+    _c3_bad = _pa_err(lambda: _c3_store.set_memo("2026-09-30", "长" * 501))
+    check("C组·C3·A2·set_memo 501 字报错逐字且原备注不变",
+          (_c3_bad, _c3_store.memo_of("2026-09-30")),
+          ("期级备注过长（≤500 字）", "本期补录：口径调整"))
+    _c3_bad2 = _pa_err(lambda: _c3_store.set_memo("2026/13/40", "x"))
+    check("C组·C3·A2·set_memo 非法期次报错", _c3_bad2, "报告期格式无效：'2026/13/40'")
+    _c3_store.set_memo("2026-09-30", "第一行\n第二行")
+    check("C组·C3·A2·多行备注保留内部换行", _c3_store.memo_of("2026-09-30"), "第一行\n第二行")
+    _c3_clear = _c3_store.set_memo("2026-09-30", "   ")
+    _c3_con = sqlite3.connect(_c3_db)
+    _c3_cnt = _c3_con.execute("SELECT COUNT(*) FROM period_memo").fetchone()[0]
+    _c3_con.close()
+    check("C组·C3·A2·空串（含纯空白）= 删除该行：返回 True、memo_of 空、表 0 行",
+          (_c3_clear, _c3_store.memo_of("2026-09-30"), _c3_cnt), (True, "", 0))
+    check("C组·C3·A2·set_memo 不写留痕（0 行）", len(_c3_store.logs("2026-09-30", limit=999)), 0)
+
+    # ---- C3-2) A2 页面：覆盖 Tab 期级备注行 +【编辑期级备注】+ 留痕 update/memo ----
+    _c3_page = periods_page_mod.PeriodsPage(store=_c3_store)
+    app.processEvents()
+    _c3_changed: list[str] = []
+    _c3_page.data_changed.connect(lambda s: _c3_changed.append(s))
+    check("C组·C3·A2·页面·初始覆盖 Tab「期级备注：—」+ tooltip；按钮文案「编辑期级备注」可用",
+          (_c3_page._selected_end, _c3_page.lb_period_memo.text(), _c3_page.lb_period_memo.toolTip(),
+           _c3_page.btn_edit_memo.text(), _c3_page.btn_edit_memo.isEnabled()),
+          ("2026-09-30", "期级备注：—",
+           "本期暂无期级备注 · 点右侧【编辑期级备注】填写（≤500 字）",
+           "编辑期级备注", True))
+
+    class _C3FakeInput:
+        calls: list = []
+        reply: tuple = ("", True)
+
+        @staticmethod
+        def getMultiLineText(parent, title, label, text=""):
+            _C3FakeInput.calls.append((title, label, text))
+            return _C3FakeInput.reply
+
+    _c3_qi_orig = periods_page_mod.QInputDialog
+    periods_page_mod.QInputDialog = _C3FakeInput
+    try:
+        _C3FakeInput.calls = []
+        _C3FakeInput.reply = ("本期补录：口径调整", True)
+        _c3_page._on_edit_memo_clicked()
+        _c3_e1 = (_c3_page.lb_hint.objectName(), _c3_page.lb_hint.text(),
+                  _c3_page.lb_period_memo.text(), _c3_page.lb_period_memo.toolTip(),
+                  list(_C3FakeInput.calls))
+        _c3_l1 = _c3_store.logs("2026-09-30", limit=1)[0]
+        _c3_e1_log = (_c3_l1.entity, _c3_l1.action, _c3_l1.target, _c3_l1.field,
+                      _c3_l1.old_value, _c3_l1.new_value, _c3_l1.summary, _c3_l1.ts_code)
+        _c3_e1_model = (_c3_page.log_model.data(_c3_page.log_model.index(0, 3)),
+                        _c3_page.log_model.data(_c3_page.log_model.index(0, 3), Qt.ForegroundRole),
+                        _c3_page.log_model.data(_c3_page.log_model.index(0, 4)),
+                        _c3_page.lb_log_info.text().startswith("本期留痕 1 条（最多显示 200 条）"))
+    finally:
+        periods_page_mod.QInputDialog = _c3_qi_orig
+    check("C组·C3·A2·编辑保存：对话框标题/提示逐字（回填旧备注）→ hint「期级备注已保存」→ 覆盖 Tab 行与 tooltip 更新",
+          (_c3_e1[0], _c3_e1[1], _c3_e1[2], _c3_e1[3], _c3_e1[4]),
+          ("hint", "2026-09-30 期级备注已保存", "期级备注：本期补录：口径调整", "本期补录：口径调整",
+           [("期级备注", "2026-09-30 整期说明（≤500 字）：", "")]))
+    check("C组·C3·A2·编辑留痕：entity=period / action=update / target=期级备注 / field=memo / old 空 / new / summary=修改期级备注 / ts_code 空",
+          _c3_e1_log,
+          ("period", "update", "期级备注", "memo", "", "本期补录：口径调整", "修改期级备注", ""))
+    check("C组·C3·A2·留痕 Tab 首行=修改（深灰）+ 摘要；汇总含「本期留痕 1 条」；不广播 data_changed",
+          _c3_e1_model, ("修改", periods_page_mod.DARK, "修改期级备注", True))
+    check("C组·C3·A2·编辑备注不发 data_changed（其它页无需刷新）", _c3_changed, [])
+
+    periods_page_mod.QInputDialog = _C3FakeInput
+    try:
+        _C3FakeInput.calls = []
+        _C3FakeInput.reply = ("不应写入", False)
+        _c3_page._on_edit_memo_clicked()
+        _c3_e2 = (_C3FakeInput.calls[0][2], _c3_store.memo_of("2026-09-30"),
+                  len(_c3_store.logs("2026-09-30", limit=999)))
+        _C3FakeInput.reply = ("本期补录：口径调整", True)
+        _c3_page._on_edit_memo_clicked()
+        _c3_e3 = (_c3_page.lb_hint.text(), len(_c3_store.logs("2026-09-30", limit=999)))
+        _C3FakeInput.reply = ("", True)
+        _c3_page._on_edit_memo_clicked()
+        _c3_e4 = (_c3_page.lb_hint.objectName(), _c3_page.lb_hint.text(),
+                  _c3_page.lb_period_memo.text(), _c3_store.memo_of("2026-09-30"))
+        _c3_l4 = _c3_store.logs("2026-09-30", limit=1)[0]
+        _c3_e4_log = (_c3_l4.action, _c3_l4.old_value, _c3_l4.new_value, _c3_l4.summary)
+        _C3FakeInput.reply = ("长" * 501, True)
+        _c3_page._on_edit_memo_clicked()
+        _c3_e5 = (_c3_page.lb_hint.objectName(), _c3_page.lb_hint.text(),
+                  _c3_store.memo_of("2026-09-30"), len(_c3_store.logs("2026-09-30", limit=999)))
+    finally:
+        periods_page_mod.QInputDialog = _c3_qi_orig
+    check("C组·C3·A2·取消编辑（ok=False）→ 不改库、不留痕；对话框回填旧备注",
+          _c3_e2, ("本期补录：口径调整", "本期补录：口径调整", 1))
+    check("C组·C3·A2·未改动（同值再保存）→ hint「期级备注未变化」、不留痕",
+          _c3_e3, ("2026-09-30 期级备注未变化", 1))
+    check("C组·C3·A2·清空保存：hint「期级备注已清除」、Tab 回「期级备注：—」、留痕 summary=清除期级备注 / old→空",
+          (_c3_e4[0], _c3_e4[1], _c3_e4[2], _c3_e4[3], _c3_e4_log),
+          ("hint", "2026-09-30 期级备注已清除", "期级备注：—", "",
+           ("update", "本期补录：口径调整", "", "清除期级备注")))
+    check("C组·C3·A2·超长 501 字 → errorHint 逐字、库不变、不留痕",
+          (_c3_e5[0], _c3_e5[1], _c3_e5[2], _c3_e5[3]),
+          ("errorHint", "期级备注过长（≤500 字）", "", 2))
+
+    # 写/体检运行中：按钮禁用 + tooltip；程序调用被拦
+    _c3_page._write_running = True
+    _c3_page._apply_write_ui()
+    _c3_w1 = (_c3_page.btn_edit_memo.isEnabled(), _c3_page.btn_edit_memo.toolTip())
+    periods_page_mod.QInputDialog = _C3FakeInput
+    try:
+        _C3FakeInput.calls = []
+        _c3_page._on_edit_memo_clicked()
+        _c3_w2 = (_c3_page.lb_hint.text(), list(_C3FakeInput.calls))
+    finally:
+        periods_page_mod.QInputDialog = _c3_qi_orig
+    _c3_page._write_running = False
+    _c3_page._check_running = True
+    _c3_page._apply_write_ui()
+    _c3_w3 = (_c3_page.btn_edit_memo.isEnabled(), _c3_page.btn_edit_memo.toolTip())
+    _c3_page._check_running = False
+    _c3_page._apply_write_ui()
+    _c3_w4 = (_c3_page.btn_edit_memo.isEnabled(), _c3_page.btn_edit_memo.toolTip())
+    check("C组·C3·A2·写操作进行中→按钮禁用 tooltip「写操作进行中，完成后再试」；程序调用被拦（不开输入框）",
+          (_c3_w1, _c3_w2),
+          ((False, "写操作进行中，完成后再试"), ("写操作进行中，完成后再试", [])))
+    check("C组·C3·A2·体检进行中→按钮禁用 tooltip「体检进行中，完成后再试」；结束后恢复可用",
+          (_c3_w3, _c3_w4),
+          ((False, "体检进行中，完成后再试"),
+           (True, "为本期写一条整期说明（≤500 字；存 period_memo 表，不改 dim_report_period.note）")))
+
+    # 异常路径：set_memo 抛错 → errorHint；留痕失败 → 备注仍保存 + hint 尾缀「（留痕未记）」
+    _c3_orig_set = _c3_store.set_memo
+    _c3_store.set_memo = lambda e, m: (_ for _ in ()).throw(RuntimeError("磁盘只读"))
+    periods_page_mod.QInputDialog = _C3FakeInput
+    try:
+        _C3FakeInput.reply = ("异常路径", True)
+        _c3_page._on_edit_memo_clicked()
+        _c3_x1 = (_c3_page.lb_hint.objectName(),
+                  _c3_page.lb_hint.text().startswith("2026-09-30 期级备注保存失败 · "),
+                  _c3_store.memo_of("2026-09-30"))
+    finally:
+        _c3_store.set_memo = _c3_orig_set
+    _c3_orig_lpe = _c3_store.log_period_event
+    _c3_store.log_period_event = lambda *a, **k: (_ for _ in ()).throw(RuntimeError("log down"))
+    try:
+        _C3FakeInput.reply = ("留痕故障仍保存", True)
+        _c3_page._on_edit_memo_clicked()
+        _c3_x2 = (_c3_page.lb_hint.text(), _c3_store.memo_of("2026-09-30"))
+    finally:
+        periods_page_mod.QInputDialog = _c3_qi_orig
+        _c3_store.log_period_event = _c3_orig_lpe
+    check("C组·C3·A2·set_memo 异常 → errorHint「期级备注保存失败 · …」，库不变",
+          _c3_x1, ("errorHint", True, ""))
+    check("C组·C3·A2·留痕独立事务失败 → 备注仍保存 + hint 尾缀「（留痕未记）」",
+          (_c3_x2, _c3_store.memo_of("2026-09-30")),
+          (("2026-09-30 期级备注已保存（留痕未记）", "留痕故障仍保存"), "留痕故障仍保存"))
+    _c3_page.shutdown()
+    _c3_page.deleteLater()
+    app.processEvents()
+
+    # ---- C3-3) 旧表未动 + 旧对话框退场守门 ----
+    _c3_con = sqlite3.connect(_c3_db)
+    _c3_old_after = _c3_old_sig()
+    _c3_note_col = [r[1] for r in _c3_con.execute("PRAGMA table_info(dim_report_period)")]
+    _c3_note_vals = [tuple(r) for r in _c3_con.execute("SELECT note FROM dim_report_period")]
+    _c3_log_cols = [r[1] for r in _c3_con.execute("PRAGMA table_info(period_item_log)")]
+    _c3_con.close()
+    check("C组·C3·A2·守门·旧表指纹不变（dim_stock / dim_report_period 含 note / holder_period_stat）；period_item_log 仍 11 列",
+          (_c3_old_after == _c3_old_before, "note" in _c3_note_col,
+           all(v == ("",) for v in _c3_note_vals), len(_c3_log_cols)),
+          (True, True, True, 11))
+    _c3_repo = _a2_repo
+    check("C组·C3·退场·ui/holder_period_dialog.py 已删除（文件不存在 + importlib 找不到）",
+          (os.path.exists(os.path.join(_c3_repo, "ui", "holder_period_dialog.py")),
+           _c3_ilu.find_spec("ui.holder_period_dialog")),
+          (False, None))
+    from ui import top10_period_dialog as _c3_t10pd  # noqa: E402
+    _c3_t10_src = _c3_inspect.getsource(_c3_t10pd)
+    check("C组·C3·退场·top10_period_dialog 只留 helper：无 Top10PeriodDialog / Top10PeriodModel / QDialog，仍导出 period_state/period_cell/period_tooltip/PERIOD_COLUMNS/PERIOD_KEYS/STATE_COLORS",
+          (hasattr(_c3_t10pd, "Top10PeriodDialog"), hasattr(_c3_t10pd, "Top10PeriodModel"),
+           "QDialog" in _c3_t10_src, len(_c3_t10_src.splitlines()) <= 150,
+           all(hasattr(_c3_t10pd, n) for n in (
+               "period_state", "period_cell", "period_tooltip", "PERIOD_COLUMNS",
+               "PERIOD_KEYS", "STATE_COLORS", "STATE_FULL", "STATE_SAMPLE",
+               "STATE_NONE", "STATE_RUNNING"))),
+          (False, False, False, True, True))
+    _c3_hp_src = _C3Path(_c3_repo, "ui", "holders_page.py").read_text(encoding="utf-8")
+    _c3_tp_src = _C3Path(_c3_repo, "ui", "top10_page.py").read_text(encoding="utf-8")
+    _c3_pp_src = _C3Path(_c3_repo, "ui", "periods_page.py").read_text(encoding="utf-8")
+    check("C组·C3·退场·holders_page / top10_page 不再 import 或实例化旧对话框（仅注释提及历史）；periods_page 修订模型注释改口",
+          ("from ui.holder_period_dialog import" in _c3_hp_src,
+           "HolderPeriodDialog(" in _c3_hp_src,
+           "import Top10PeriodDialog" in _c3_tp_src,
+           "Top10PeriodDialog(" in _c3_tp_src,
+           "沿用原 holder_period_dialog.REVISION_COLUMNS" in _c3_pp_src),
+          (False, False, False, False, True))
+    check("C组·C3·隔离·临时库/hosted_root 均在 _temp_paths；仓库 data/report_files 不存在",
+          (all(_p in _temp_paths for _p in (_c3_db, _c3_hosted, _c3_leg)),
+           os.path.exists(os.path.join(_c3_repo, "data", "report_files"))),
           (True, False))
 
     # 12) 日志系统：分级、落盘、轮转参数、未捕获异常钩子
@@ -13318,14 +14359,6 @@ def main() -> int:
         holder_export_cell as _h_exp,
         period_warning_text as _h_warn,
     )
-    from ui.holder_period_dialog import (  # noqa: E402
-        PERIOD_COLUMNS as _HD_PERIOD_COL,
-        REVISION_COLUMNS as _HD_REV_COL,
-        HolderPeriodDialog as _HPeriodDialog,
-        RevisionDialog as _HRevisionDialog,
-        RevisionModel as _HRevisionModel,
-        period_cell as _hd_period_cell,
-    )
 
     # ---- 报告期纯函数（core/report_period.py）
     check(
@@ -13948,54 +14981,6 @@ def main() -> int:
            len(_hw_store.list_periods(only_fetched=True))),
           (["2026-06-30", "2026-09-30"], 2))
 
-    # ---- 报告期管理对话框与修订日志
-    _hdlg = _HPeriodDialog(_hs)
-    check("报告期对话框·期次表列数/行数",
-          (_hdlg.model.columnCount(), _hdlg.model.rowCount()),
-          (len(_HD_PERIOD_COL), len(_hs.list_periods())))
-    check("报告期对话框·默认停在最近已拉取期",
-          (_hdlg._selected() is not None, _hdlg._selected().end_date if _hdlg._selected() else ""),
-          (True, "2026-09-30"))
-    _hd_row = next(i for i, p in enumerate(_hdlg._periods) if p.end_date == "2026-09-30")
-    _hdlg._select_row(_hd_row)
-    _hdlg._sync_buttons()
-    check("报告期对话框·选中已拉取期的按钮文案",
-          (_hdlg._selected().end_date, _hdlg.btn_freeze.text(), _hdlg.btn_fetch.text()),
-          ("2026-09-30", "封存", "刷新该期"))
-    _hd_unfetched = next(p for p in _hdlg._periods if p.raw_rows == 0)
-    check("报告期对话框·未拉取期单元格",
-          (_hd_period_cell(_hd_unfetched, "state"), _hd_period_cell(_hd_unfetched, "coverage"),
-           _hd_period_cell(_hd_unfetched, "multi")),
-          ("未拉取", "—", "—"))
-    _hd_sig = []
-    _hdlg.periods_changed.connect(lambda: _hd_sig.append(1))
-    _hdlg._on_toggle_freeze()
-    check("报告期对话框·封存生效并外发信号",
-          (_hs.get_period("2026-09-30").state, _hdlg.btn_freeze.text(), len(_hd_sig),
-           "已封存" in _hdlg.lb_hint.text()),
-          ("frozen", "重开", 1, True))
-    _hdlg._on_toggle_freeze()
-    _hd_row = next(i for i, p in enumerate(_hdlg._periods) if p.end_date == "2026-09-30")
-    check("报告期对话框·重开回采集并刷新期次表",
-          (_hs.get_period("2026-09-30").state, _hdlg.btn_freeze.text(), len(_hd_sig),
-           _hdlg.model.data(_hdlg.model.index(_hd_row, 3), Qt.DisplayRole),
-           _hdlg.model.data(_hdlg.model.index(_hd_row, 4), Qt.DisplayRole)),
-          ("collecting", "封存", 2, "采集中", "沪深 4 只"))
-    _hd_revs = _hs.revisions("2026-09-30")
-    _hrev_model = _HRevisionModel(_hd_revs)
-    check("修订模型·列数/行数/最新在前",
-          (_hrev_model.columnCount(), _hrev_model.rowCount(), _hd_revs[0].new_num),
-          (len(_HD_REV_COL), 2, 420000))
-    check("修订模型·类型中文与数值千分位",
-          (_hrev_model.data(_hrev_model.index(0, 6), Qt.DisplayRole),
-           _hrev_model.data(_hrev_model.index(0, 5), Qt.DisplayRole),
-           _hrev_model.data(_hrev_model.index(0, 4), Qt.DisplayRole)),
-          ("数值修订", "420,000", "2026-12-01"))
-    _hrev_dlg = _HRevisionDialog("2026-09-30", _hd_revs)
-    check("修订日志对话框·表行数与标题",
-          (_hrev_dlg.model.rowCount(), "2026-09-30" in _hrev_dlg.windowTitle()), (2, True))
-    _hrev_dlg.deleteLater()
-    _hdlg.deleteLater()
     _hpage.deleteLater()
 
     for ext in ("", "-wal", "-shm"):

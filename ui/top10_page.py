@@ -913,6 +913,9 @@ def default_store() -> Top10Store:
 
 # ---------------------------------------------------------------- 页面
 class Top10Page(TablePage):
+    #: 跨页刷新广播（docs/46 C1）：本页拉取 / 回填成功后发自身 op_id
+    data_changed = Signal(str)
+
     PAGE_SIZES = PAGE_SIZES
     HINT_LIMIT = HINT_LIMIT
     # 类属性兜底（实际排序/列在 _apply_view_columns 写到实例上）
@@ -1168,7 +1171,8 @@ class Top10Page(TablePage):
         self.btn_periods.setFixedWidth(88)
         self.btn_periods.setToolTip(
             "查看各报告期覆盖与回填状态、按期回填/刷新（只读写 top10_* 表）\n"
-            "三视角都可用：按「报告期 × 口径」操作，不是只针对当前这只股票"
+            "三视角都可用：按「报告期 × 口径」操作，不是只针对当前这只股票\n"
+            "点击后在新页选中该期次与当前口径"
         )
         self.btn_periods.clicked.connect(self.open_period_dialog)
         row1.addWidget(self.btn_periods)
@@ -2265,6 +2269,7 @@ class Top10Page(TablePage):
         self._hint(text)
         self._say(f"十大股东已就绪 · {code} · 覆盖 {len(res.periods)} 期")
         self._sync_backfill_controls()
+        self.data_changed.emit("top10")
 
     def _on_fetch_failed(self, msg: str) -> None:
         self._emit_busy(False)
@@ -2353,6 +2358,7 @@ class Top10Page(TablePage):
         self._say(f"十大股东回填完成 · {end}")
         self._sync_backfill_controls()
         log.info("十大股东回填 · %s · %s", which, end)
+        self.data_changed.emit("top10")
 
     def _on_backfill_failed(self, msg: str) -> None:
         end = self._backfill[2] if self._backfill else ""
@@ -2387,21 +2393,31 @@ class Top10Page(TablePage):
                 self._reload_from_local()
             self._sync_backfill_controls()
 
-    def open_period_dialog(self) -> None:
-        """打开报告期管理对话框（懒 import，避免页面模块与对话框互相拖入）。"""
+    def refresh_from_peer(self, source: str) -> None:
+        """跨页刷新广播的接收端（docs/46 C1）：只读重读本地，绝不反发 data_changed。"""
         if self._busy:
             return
-        from ui.top10_period_dialog import Top10PeriodDialog
+        self._store.invalidate()
+        if self._view in {"cross", "multi"}:
+            if self._cur_end:
+                self._reload_from_local(cur=self._cur_end, prev=self._prev_end)
+            else:
+                self._reload_from_local()
+            self._sync_backfill_controls()
 
-        dlg = Top10PeriodDialog(
-            self._store,
-            self._dataset,
-            parent=self,
-            poster=self._poster,
-            universe=self._universe or None,
-        )
-        dlg.periods_changed.connect(self._on_periods_changed)
-        dlg.exec()
+    def open_period_dialog(self) -> None:
+        """【报告期管理】：切到【报告期管理】页并预选当前期次 + 当前口径（docs/46 C2/C3）。
+
+        旧对话框类 ``Top10PeriodDialog`` 已在 C3 退场（``ui/top10_period_dialog.py`` 只留
+        period_state / period_tooltip / PERIOD_COLUMNS 等纯函数与常量）；
+        宿主（MainWindow）没有 `goto_operation` 时（单页离线构造）本按钮不做事。
+        """
+        if self._busy:
+            return
+        win = self.window()
+        goto = getattr(win, "goto_operation", None)
+        if callable(goto):
+            goto("periods", end_date=self._cur_end or "", dataset=self._dataset)
 
     # ---------------- 筛选 ----------------
     def _stock_inputs(self) -> StockCriteria:
