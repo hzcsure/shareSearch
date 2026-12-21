@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import atexit
 import contextlib
+import csv
 import dataclasses
 import io
 import logging
@@ -72,6 +73,9 @@ import ui.tsdaily_page as ts_page_mod  # noqa: E402
 import core.top10_holder as top10_mod  # noqa: E402
 import ui.top10_detail_dialog as top10_dlg_mod  # noqa: E402
 import ui.top10_page as top10_page_mod  # noqa: E402
+import core.period_archive as pa_mod  # noqa: E402
+import ui.periods_page as periods_page_mod  # noqa: E402
+import ui.period_archive_dialog as pa_dlg_mod  # noqa: E402
 from ui.daily_page import COLUMNS as D_COLUMNS  # noqa: E402
 from ui.daily_page import DailyPage, format_cell  # noqa: E402
 from ui.main_window import MainWindow  # noqa: E402
@@ -3475,10 +3479,11 @@ def main() -> int:
     check("十大股东页·排序下拉 12 项且默认本期持股", (t10p.cb_sort.count(), t10p.cb_sort.currentData()),
           (12, "cur_amount"))
     check("十大股东页·默认筛选栈为单股", t10p.stack_filters.currentIndex(), 0)
-    # S4 起回填有真实行为：三枚按钮只在跨股视角出现（单股隐藏）
-    check("十大股东页·单股视角回填按钮隐藏（S4：仅跨股可见）",
+    # S4 起回填有真实行为：两枚回填按钮只在跨股/多股出现（单股隐藏）；
+    # 【报告期管理】三视角恒显（docs/45 P1-8）
+    check("十大股东页·单股视角回填按钮隐藏 · 报告期管理可见",
           (t10p.btn_backfill_cur.isHidden(), t10p.btn_backfill_prev.isHidden(),
-           t10p.btn_periods.isHidden()), (True, True, True))
+           t10p.btn_periods.isHidden()), (True, True, False))
     check("十大股东页·回填按钮 primary 样式", t10p.btn_backfill_cur.objectName(), "primary")
     check("十大股东页·口径下拉 2 项默认流通股东",
           (t10p.cb_dataset.count(), t10p.cb_dataset.currentData()), (2, "floatholders"))
@@ -3494,9 +3499,9 @@ def main() -> int:
     check("十大股东页·单股视角点回填不启动任务",
           (t10p._on_backfill_clicked("cur"), t10p._backfill, t10p._busy, t10p.lb_hint.text()),
           (None, None, False, top10_page_mod.NO_STOCK_TEXT))
-    check("十大股东页·报告期管理入口（文案/提示/单股隐藏）",
+    check("十大股东页·报告期管理入口（文案/提示/三视角可见）",
           (t10p.btn_periods.text(), "报告期" in t10p.btn_periods.toolTip(),
-           t10p.btn_periods.isHidden()), ("报告期管理", True, True))
+           t10p.btn_periods.isHidden()), ("报告期管理", True, False))
 
     # 选中 600519 → 默认 2026-09-30 vs 2026-06-30
     t10p.preset_code("600519.SH")
@@ -4526,9 +4531,9 @@ def main() -> int:
     # ---- B. 页面 Top10Page：三按钮显隐 / 空闲文案 / 回填 / 取消 / 警示 / 期次回传 ----
     t10s4 = top10_page_mod.Top10Page(store=s4store)
     t10s4._last_activate = 0.0
-    check("S4页·单股视角三按钮隐藏",
+    check("S4页·单股视角两回填按钮隐藏 · 报告期管理可见",
           (t10s4.btn_backfill_cur.isHidden(), t10s4.btn_backfill_prev.isHidden(),
-           t10s4.btn_periods.isHidden()), (True, True, True))
+           t10s4.btn_periods.isHidden()), (True, True, False))
     t10s4.btn_view_cross.click()
     app.processEvents()
     check("S4页·跨股显示回填本期与报告期管理",
@@ -6084,10 +6089,10 @@ def main() -> int:
                     t10m.cb_page.currentText(), t10m._cur_end, t10m._prev_end,
                     len(t10m._rows_all), t10m.cb_prev.isHidden(),
                     t10m.lb_state_multi.text())
-    check("多股回归·单股：列/排序/量词「名」/分页含全部/回填按钮隐藏",
+    check("多股回归·单股：列/排序/量词「名」/分页含全部/回填按钮隐藏·报告期管理可见",
           _m7reg_stock,
           ("stock", True, 12, "cur_amount", True, "名", "名", "100",
-           ["50", "100", "200", "500", "全部"], False, False, True, True))
+           ["50", "100", "200", "500", "全部"], False, False, True, False))
     check("多股回归·跨股：列/排序/量词「位」/分页含全部/对比期与回填按钮可见",
           _m7reg_cross,
           ("cross", True, 10, "total_amount", True, "位", "位", "100", False,
@@ -6152,7 +6157,764 @@ def main() -> int:
     t10m.deleteLater()
     app.processEvents()
 
-    # 多页路由：侧栏八项各自惰性构造，状态栏「当前操作」跟着走
+    # ---- 市场阶段：core 纯函数 + 页面默认参数（绝不触碰 data/rating.db、不联网） ----
+    from collections import Counter as _MSCounter  # noqa: E402
+
+    import core.market_stage as _ms  # noqa: E402
+    import ui.market_stage_page as _msp_mod  # noqa: E402
+    from core.market_stage import (  # noqa: E402
+        DailyRow as _MSDailyRow,
+        ScanRow as _MSScanRow,
+        StageResult as _MSStageResult,
+        TierSnapshot as _MSTierSnapshot,
+    )
+    from core.screen_engine import ScreenHit as _MSScreenHit  # noqa: E402
+    from core.tsdaily import SIZE_BUCKETS as _MS_SIZE_BUCKETS  # noqa: E402
+
+    check("市场阶段·常量与默认参数",
+          (_ms.TIERS, _ms.MISSING, _ms.TRAIL_WIN, _ms.BASE_DATE, _ms.DEFAULT_M,
+           _ms.DEFAULT_N, _ms.DEFAULT_THRESHOLD, _ms.THRESHOLDS),
+          (["微盘", "小盘", "中盘", "大盘", "超大盘"], "缺市值", 20, "2026-08-03",
+           22, 83, 3.0, (2.5, 3.0, 3.5, 4.0)))
+    check("市场阶段·五档与 tsdaily SIZE_BUCKETS 同源",
+          _ms.TIERS, [b[0] for b in _MS_SIZE_BUCKETS])
+    check("市场阶段·20 次扫描序列 (k+2, 4k+3) 且 N=4M-5",
+          (len(_ms.SCANS), _ms.SCANS[0], _ms.SCANS[-1],
+           all(n == 4 * m - 5 for m, n in _ms.SCANS)),
+          (20, (3, 7), (22, 83), True))
+    check("市场阶段·日级/扫描期特征清单",
+          (_ms.DAILY_FEATURES, _ms.SCAN_FEATURES),
+          (("R_t", "B_down", "B_crash5", "DISP", "DD20", "REB20"),
+           ("REB_start", "MDD", "MIN_R", "CUM", "AVG_DOWN")))
+
+    # 量级分档边界（左闭右开，亿元）
+    _ms_tier_cases = [
+        (None, "缺市值"), (0, "缺市值"), (-5, "缺市值"), (0.01, "微盘"),
+        (29.999, "微盘"), (30, "小盘"), (99.999, "小盘"), (100, "中盘"),
+        (299.999, "中盘"), (300, "大盘"), (999.999, "大盘"), (1000, "超大盘"),
+        (1e9, "超大盘"),
+    ]
+    check("市场阶段·量级边界 30/100/300/1000",
+          [_ms.tier_for_mv_yi(v) for v, _e in _ms_tier_cases],
+          [_e for _v, _e in _ms_tier_cases])
+
+    # Spearman：单调、并列取平均秩、常量
+    check("市场阶段·Spearman 单调/并列/常量",
+          (round(_ms.spearman5([1, 2, 3, 4, 5]), 6),
+           round(_ms.spearman5([5, 4, 3, 2, 1]), 6),
+           _ms.spearman5([2, 2, 2, 2, 2]),
+           round(_ms.spearman5([1, 1, 2, 3, 4]), 4),
+           _ms.spearman_5 is _ms.spearman5),
+          (1.0, -1.0, 0.0, 0.9747, True))
+
+    # 日级分档边界（含 REB20 阈值变化、DD20/R_t/B_down/B_crash5/DISP、空值）
+    _ms_daily_bucket_cases = [
+        ("REB20", 3.0, 3.0, "≤3%"), ("REB20", 3.0001, 3.0, "(3%,6%]"),
+        ("REB20", 6.0, 3.0, "(3%,6%]"), ("REB20", 6.0001, 3.0, "(6%,8%]"),
+        ("REB20", 8.0, 3.0, "(6%,8%]"), ("REB20", 8.0001, 3.0, ">8%"),
+        ("REB20", 3.4, 3.0, "(3%,6%]"), ("REB20", 3.4, 3.5, "≤3.5%"),
+        ("DD20", -15.0, 3.0, "≤-15%"), ("DD20", -14.9999, 3.0, "(-15%,-10%]"),
+        ("DD20", -10.0, 3.0, "(-15%,-10%]"), ("DD20", -9.9999, 3.0, "(-10%,-5%]"),
+        ("DD20", -5.0, 3.0, "(-10%,-5%]"), ("DD20", -4.9999, 3.0, ">-5%"),
+        ("R_t", -3.0, 3.0, "≤-3%"), ("R_t", -1.0, 3.0, "(-3%,-1%]"),
+        ("R_t", 1.0, 3.0, "(-1%,1%]"), ("R_t", 1.0001, 3.0, ">1%"),
+        ("B_down", 49.99, 3.0, "<50%"), ("B_down", 50.0, 3.0, "[50%,70%)"),
+        ("B_down", 85.0, 3.0, "≥85%"),
+        ("B_crash5", 4.99, 3.0, "<5%"), ("B_crash5", 5.0, 3.0, "[5%,30%)"),
+        ("B_crash5", 30.0, 3.0, "≥30%"),
+        ("DISP", 2.5, 3.0, "[2.5,3.0)"), ("DISP", 3.0, 3.0, "[3.0,4.0)"),
+        ("DISP", 4.0, 3.0, "≥4.0"), ("REB20", None, 3.0, ""),
+    ]
+    check("市场阶段·日级分档边界",
+          [_ms.daily_bucket_label(f, v, t) for f, v, t, _e in _ms_daily_bucket_cases],
+          [_e for _f, _v, _t, _e in _ms_daily_bucket_cases])
+
+    # 扫描期分档边界
+    _ms_scan_bucket_cases = [
+        ("REB_start", 3.0, 3.0, "≤3%"), ("REB_start", 3.0001, 3.0, "(3%,8%]"),
+        ("REB_start", 8.0, 3.0, "(3%,8%]"), ("REB_start", 8.0001, 3.0, ">8%"),
+        ("REB_start", 3.4, 3.5, "≤3.5%"), ("REB_start", 3.6, 3.5, "(3.5%,8%]"),
+        ("MDD", -2.0, 3.0, "[-6%,-2%]"), ("MDD", -6.0, 3.0, "[-6%,-2%]"),
+        ("MDD", -6.0001, 3.0, "<-6%"), ("MDD", -1.9999, 3.0, ">-2%"),
+        ("MIN_R", -5.0, 3.0, "[-5%,-2%]"), ("MIN_R", -2.0, 3.0, "[-5%,-2%]"),
+        ("MIN_R", -1.9999, 3.0, ">-2%"), ("MIN_R", -5.0001, 3.0, "<-5%"),
+        ("CUM", -2.0, 3.0, "[-2%,2%]"), ("CUM", 2.0, 3.0, "[-2%,2%]"),
+        ("CUM", 2.0001, 3.0, ">2%"), ("CUM", -2.0001, 3.0, "<-2%"),
+        ("AVG_DOWN", 49.99, 3.0, "<50%"), ("AVG_DOWN", 50.0, 3.0, "[50%,55%)"),
+        ("AVG_DOWN", 55.0, 3.0, "≥55%"), ("AVG_DOWN", None, 3.0, ""),
+    ]
+    check("市场阶段·扫描期分档边界",
+          [_ms.scan_bucket_label(f, v, t) for f, v, t, _e in _ms_scan_bucket_cases],
+          [_e for _f, _v, _t, _e in _ms_scan_bucket_cases])
+
+    # 阶段判定全部规则分支（含阈值变化优先于 DD20）
+    def _ms_verdict(reb, dd, thr=3.0):
+        return _ms.stage_verdict(_ms.DailyRow(rebound20=reb, dd20=dd), thr)
+
+    _ms_verdict_cases = [
+        ((None, -1.0, 3.0), "预热不足", "na"),
+        ((2.0, -1.0, 3.0), "低位", "low"), ((3.0, -1.0, 3.0), "低位", "low"),
+        ((3.0001, -20.0, 3.0), "深回撤", "low"),
+        ((3.0001, -15.0, 3.0), "深回撤", "low"),
+        ((3.0001, -14.9999, 3.0), "方向不稳", "mid"),
+        ((3.0001, -10.0, 3.0), "方向不稳", "mid"),
+        ((3.0001, -9.9999, 3.0), "中浅回撤", "high"),
+        ((3.0001, -5.0, 3.0), "中浅回撤", "high"),
+        ((3.0001, -4.9999, 3.0), "方向不稳", "mid"),
+        ((3.0001, None, 3.0), "方向不稳", "mid"),
+        ((8.0, -1.0, 3.0), "方向不稳", "mid"),
+        ((8.0001, -1.0, 3.0), "高位", "high"),
+        ((2.6, -1.0, 2.5), "方向不稳", "mid"),
+        ((2.6, -1.0, 3.5), "低位", "low"),
+        ((3.2, -1.0, 3.0), "方向不稳", "mid"),
+        ((3.2, -1.0, 3.5), "低位", "low"),
+        ((3.4, -16.0, 3.5), "低位", "low"),
+    ]
+    check("市场阶段·阶段判定全部分支与阈值变化",
+          [(_ms_verdict(*a).tag, _ms_verdict(*a).tone) for a, _t, _tn in _ms_verdict_cases],
+          [(_t, _tn) for _a, _t, _tn in _ms_verdict_cases])
+    check("市场阶段·判定依据带当前阈值",
+          (_ms_verdict(2.0, -1.0).rule, _ms_verdict(2.0, -1.0, 3.5).rule),
+          ("REB20 ≤ 3%", "REB20 ≤ 3.5%"))
+
+    # 05/01 日级 22 个判定日的 REB20/DD20 固定夹具（固定期望常量，不读实验目录）
+    _ms_daily_fixture = [
+        ("2026-11-19", -13.0323, 0.0000), ("2026-11-20", -17.0623, 0.0000),
+        ("2026-11-23", -13.6104, 2.4144), ("2026-11-24", -14.1882, 1.7294),
+        ("2026-11-25", -16.9171, 0.0000), ("2026-11-26", -17.5765, 0.0000),
+        ("2026-11-27", -11.8839, 6.9065), ("2026-11-30", -9.2211, 10.1371),
+        ("2026-12-01", -10.2172, 8.9286), ("2026-12-02", -9.4049, 9.9142),
+        ("2026-12-03", -8.6268, 10.5248), ("2026-12-04", -12.5876, 5.7339),
+        ("2026-12-07", -13.9897, 4.0379), ("2026-12-08", -11.0541, 7.5889),
+        ("2026-12-09", -10.8719, 6.0735), ("2026-12-10", -7.8911, 7.4286),
+        ("2026-12-11", -5.7380, 7.6138), ("2026-12-14", -3.8483, 8.3309),
+        ("2026-12-15", -3.0380, 7.9316), ("2026-12-16", -3.1695, 7.0217),
+        ("2026-12-17", -3.1695, 7.0217), ("2026-12-18", -3.8066, 6.3176),
+    ]
+    _ms_daily_rows = [
+        _MSDailyRow(date=d, dd20=dd, rebound20=reb,
+                    rates=[1.0, 2.0, 3.0, 4.0, 5.0], rho=0.0)
+        for d, dd, reb in _ms_daily_fixture
+    ]
+    check("市场阶段·05 日级夹具 22 个判定日首末/末行 REB20",
+          (len(_ms_daily_rows), _ms_daily_rows[0].date, _ms_daily_rows[-1].date,
+           _ms_daily_rows[-1].rebound20, _ms_daily_rows[-1].dd20),
+          (22, "2026-11-19", "2026-12-18", 6.3176, -3.8066))
+    _ms_bins30 = _ms.summarize_daily_bins(_ms_daily_rows, 3.0)
+    check("市场阶段·05 日级 REB20 分档天数 [6,2,9,5]",
+          ([b.count for b in _ms_bins30["REB20"]],
+           [b.bucket for b in _ms_bins30["REB20"]]),
+          ([6, 2, 9, 5], ["≤3%", "(3%,6%]", "(6%,8%]", ">8%"]))
+    check("市场阶段·05 日级 DD20 分档天数 [3,9,5,5]",
+          [b.count for b in _ms_bins30["DD20"]], [3,9,5,5])
+    check("市场阶段·05 日级判定分布（低位6/高位5/中浅回撤2/方向不稳9）",
+          dict(_MSCounter(_ms.stage_verdict(r, 3.0).tag for r in _ms_daily_rows)),
+          {"低位": 6, "高位": 5, "中浅回撤": 2, "方向不稳": 9})
+    check("市场阶段·阈值 3.5 重分档 REB20 仍 6/2/9/5 且标签随阈值",
+          ([b.count for b in _ms.summarize_daily_bins(_ms_daily_rows, 3.5)["REB20"]],
+           _ms.summarize_daily_bins(_ms_daily_rows, 3.5)["REB20"][0].bucket,
+           [b.count for b in _ms.summarize_daily_bins(_ms_daily_rows, 2.5)["REB20"]]),
+          ([6, 2, 9, 5], "≤3.5%", [6, 2, 9, 5]))
+    _ms_two = [
+        _MSDailyRow(date="d1", rebound20=2.6, dd20=-1.0, rates=[1, 2, 3, 4, 5], rho=-1.0),
+        _MSDailyRow(date="d2", rebound20=3.2, dd20=-1.0, rates=[1, 2, 3, 4, 5], rho=-1.0),
+    ]
+    check("市场阶段·阈值跨档移动（2.6/3.2：3.0 → 1/1，3.5 → 2/0）",
+          ([b.count for b in _ms.summarize_daily_bins(_ms_two, 3.0)["REB20"]][:2],
+           [b.count for b in _ms.summarize_daily_bins(_ms_two, 3.5)["REB20"]][:2]),
+          ([1, 1], [2, 0]))
+    _ms_b35 = _ms.summarize_daily_bins(_ms_two, 3.5)["REB20"]
+    check("市场阶段·空分档占位 BinRow（rates=[]/ratio=None/rho=None）",
+          (_ms_b35[1].count, _ms_b35[1].rates, _ms_b35[1].ratio,
+           _ms_b35[1].rho_mean, _ms_b35[1].rho_min, _ms_b35[1].rho_max),
+          (0, [], None, None, None, None))
+    _ms_zero = _ms.summarize_daily_bins(
+        [_MSDailyRow(date="z", rebound20=1.0, rates=[1.0, 0.0, 0.0, 0.0, 0.0], rho=1.0)],
+        3.0,
+    )["REB20"][0]
+    check("市场阶段·超大盘事件率为 0 时 ratio=None",
+          (_ms_zero.ratio, _ms_zero.count, _ms_zero.rho_mean, _ms_zero.span),
+          (None, 1, 1.0, "z~z"))
+
+    # 扫描期 REB_start 固定夹具（03 的 20 个取值）+ 06 四阈值分组
+    _ms_reb_fixture = [
+        7.0217, 7.9316, 8.3309, 7.6138, 7.4286, 6.0735, 7.5889, 4.0379, 5.7339, 10.5248,
+        9.9142, 8.9286, 10.1371, 6.9065, 0.0, 0.0, 1.7294, 2.4144, 0.0, 0.0,
+    ]
+    _ms_scans = [
+        _MSScanRow(k=k, m=k + 2, n=4 * k + 3, reb_start=v,
+                   rates=[10.0, 9.0, 8.0, 7.0, 5.0], ratio=2.0,
+                   rho=(-1.0 if k >= 15 else 0.5))
+        for k, v in enumerate(_ms_reb_fixture, start=1)
+    ]
+    _ms_sb30 = _ms.summarize_scan_bins(_ms_scans, 3.0)
+    check("市场阶段·05 扫描期 REB_start 分档 6/9/5 与低位序号 15-20",
+          ([b.count for b in _ms_sb30["REB_start"]],
+           _ms_sb30["REB_start"][0].items, _ms_sb30["REB_start"][0].bucket),
+          ([6, 9, 5], ["15", "16", "17", "18", "19", "20"], "≤3%"))
+    check("市场阶段·扫描期 REB_start@3.5 仍 6/9/5 且标签 ≤3.5%",
+          ([b.count for b in _ms.summarize_scan_bins(_ms_scans, 3.5)["REB_start"]],
+           _ms.summarize_scan_bins(_ms_scans, 3.5)["REB_start"][0].bucket),
+          ([6, 9, 5], "≤3.5%"))
+    _ms_sens = _ms.threshold_sensitivity(_ms_scans, _ms.THRESHOLDS)
+    check("市场阶段·06 四阈值低位组均 15–20（6 次）其余 14 次",
+          [(r.threshold, r.low_count, r.low_items, r.rest_count) for r in _ms_sens],
+          [(2.5, 6, ["15", "16", "17", "18", "19", "20"], 14),
+           (3.0, 6, ["15", "16", "17", "18", "19", "20"], 14),
+           (3.5, 6, ["15", "16", "17", "18", "19", "20"], 14),
+           (4.0, 6, ["15", "16", "17", "18", "19", "20"], 14)])
+    check("市场阶段·阈值敏感性比值与 rho 均值公式",
+          (_ms_sens[0].low_ratio, _ms_sens[0].low_rho_mean,
+           _ms_sens[0].rest_ratio, _ms_sens[0].rest_rho_mean),
+          (2.0, -1.0, 2.0, 0.5))
+
+    # hit_detail 纯夹具：所选日过滤 / 档位计数（含缺市值）/ 代表日≠所选日 / amp 排序
+    _ms_tier = _MSTierSnapshot(
+        snapshot_date="2026-12-18",
+        tier_of={"600001": "微盘", "600002": "超大盘", "600003": "缺市值", "600004": "小盘"},
+        tier_n={"微盘": 1, "小盘": 1, "中盘": 0, "大盘": 0, "超大盘": 1},
+        circ_mv_yi={"600001": 10.0, "600002": 2000.0, "600004": 50.0},
+        missing=1,
+    )
+    _ms_hits = [
+        _MSScreenHit(code="600001", name="甲", price=10.0, pct=-3.2, amp=1.5,
+                     ref=10.15, samples=80, sample_pct=100.0, brk_date="2026-12-18"),
+        _MSScreenHit(code="600002", name="乙", price=100.0, pct=-6.0, amp=9.9,
+                     ref=110.99, samples=60, sample_pct=75.0, brk_date="2026-12-17"),
+        _MSScreenHit(code="600004", name="丁", price=5.0, pct=-2.0, amp=None, ref=None,
+                     samples=30, sample_pct=37.5, brk_date="2026-12-16"),
+        _MSScreenHit(code="600009", name="未中", price=1.0, pct=0.0, amp=99.0,
+                     ref=1.0, brk_date="2026-12-18"),
+    ]
+    _ms_stage_fx = _MSStageResult(
+        hits=_ms_hits, tier=_ms_tier,
+        day_hit_set={
+            ("600001", "2026-12-18"), ("600002", "2026-12-18"),
+            ("600003", "2026-12-18"), ("600004", "2026-12-18"),
+            ("600001", "2026-12-17"),
+        },
+    )
+    _ms_det = _ms_stage_fx.hit_detail("2026-12-18")
+    check("市场阶段·hit_detail 只取所选日命中且按 amp 降序",
+          ([r.code for r in _ms_det.rows], _ms_det.total),
+          (["600002", "600001", "600003", "600004"], 4))
+    check("市场阶段·hit_detail 档位计数含缺市值单列",
+          _ms_det.tier_counts,
+          {"微盘": 1, "小盘": 1, "中盘": 0, "大盘": 0, "超大盘": 1, "缺市值": 1})
+    _ms_det_code = _ms_stage_fx.hit_detail("2026-12-18", sort="code")
+    check("市场阶段·hit_detail 按代码排序且与所选日命中集合一致",
+          ([r.code for r in _ms_det_code.rows],
+           {r.code for r in _ms_det_code.rows}
+           == {c for c, d in _ms_stage_fx.day_hit_set if d == "2026-12-18"}),
+          (["600001", "600002", "600003", "600004"], True))
+    check("市场阶段·hit_detail 代表日≠所选日 on_day=False 且取代表日字段",
+          [(r.code, r.on_day, r.brk_date, r.tier, r.price, r.amp)
+           for r in _ms_det_code.rows],
+          [("600001", True, "2026-12-18", "微盘", 10.0, 1.5),
+           ("600002", False, "2026-12-17", "超大盘", 100.0, 9.9),
+           ("600003", False, "", "缺市值", None, None),
+           ("600004", False, "2026-12-16", "小盘", 5.0, None)])
+    _ms_det_empty = _ms_stage_fx.hit_detail("2030-01-01")
+    check("市场阶段·hit_detail 无命中日 total=0 各档 0",
+          (_ms_det_empty.total, _ms_det_empty.tier_counts),
+          (0, {"微盘": 0, "小盘": 0, "中盘": 0, "大盘": 0, "超大盘": 0, "缺市值": 0}))
+    check("市场阶段·hit_detail 同一 code 只出一行（不因多日命中重复）",
+          len(_ms_stage_fx.hit_detail("2026-12-18").rows), 4)
+
+    # CSV 行函数（列头/列数/格式；utf-8-sig 由页面 _save_csv 落盘）
+    _ms_row = _MSDailyRow(
+        date="2026-12-18", n=5573, ret_med=-2.5514, ret_mean=-2.5463,
+        down_share=87.4912, crash5_share=13.1321, limit_share=2.21, disp=2.8163,
+        index=77.9952, r5=-8.8555, dd20=-13.0323, rebound20=0.0, vol20=1.793,
+        events=[1171, 1108, 239, 58, 8], missing_events=3, total_events=2587,
+        rates=[61.1808, 48.9399, 26.1488, 15.978, 6.5041], ratio=9.4065, rho=-1.0,
+    )
+    _ms_hd, _ms_hr = _ms.daily_csv_table([_ms_row])
+    check("市场阶段·日级 CSV 列头 27 列与固定格式（signed rho/4 位）",
+          (len(_ms_hd), _ms_hd[0], _ms_hd[-1], len(_ms_hr[0]), _ms_hr[0][0],
+           _ms_hr[0][1], _ms_hr[0][2], _ms_hr[0][12], _ms_hr[0][13], _ms_hr[0][14],
+           _ms_hr[0][19], _ms_hr[0][20], _ms_hr[0][25], _ms_hr[0][26]),
+          (27, "日期", "量级秩相关rho", 27, "2026-12-18", "5573", "-2.5514",
+           "1.7930", "2587", "1171", "3", "61.1808", "9.4065", "-1.0000"))
+    _ms_row_none = _MSDailyRow(
+        date="d", n=1, r5=None, dd20=None, rebound20=None, vol20=None,
+        events=[0] * 5, missing_events=0, total_events=0,
+        ratio=None, rates=[0.0] * 5, rho=0.0,
+    )
+    _ms_hn, _ms_hrn = _ms.daily_csv_table([_ms_row_none])
+    check("市场阶段·日级 CSV 预热空值留空",
+          [_ms_hrn[0][i] for i in (9, 10, 11, 12, 25)],
+          ["", "", "", "", ""])
+    _ms_hb, _ms_rb = _ms.daily_bin_csv_table(_ms_bins30["REB20"])
+    check("市场阶段·日级分档 CSV 列头 15 列/4 行与聚合值",
+          (len(_ms_hb), _ms_hb[0], _ms_hb[-1], len(_ms_rb), len(_ms_rb[0]),
+           _ms_rb[0][2], _ms_rb[0][5], _ms_rb[0][6], _ms_rb[0][11]),
+          (15, "特征", "秩相关最大", 4, 15, "6", "0", "1.0000", "0.2000"))
+    _ms_hb0, _ms_rb0 = _ms.daily_bin_csv_table([_ms_b35[1]])
+    check("市场阶段·日级分档 CSV 空档占位（0 与空）",
+          (len(_ms_rb0[0]), _ms_rb0[0][2], _ms_rb0[0][3], _ms_rb0[0][5]),
+          (15, "0", "", ""))
+    _ms_hsd, _ms_rsd = _ms.scan_detail_csv_table(_ms_scans[:1])
+    _ms_hsb, _ms_rsb = _ms.scan_bin_csv_table(_ms_sb30["REB_start"][:1])
+    _ms_hs, _ms_rs = _ms.threshold_sens_csv_table(_ms_sens[:1])
+    check("市场阶段·扫描明细/分档/敏感性 CSV 列头与列数",
+          (len(_ms_hsd), _ms_hsd[0], _ms_hsd[-1], len(_ms_rsd[0]),
+           len(_ms_hsb), _ms_hsb[0], _ms_hsb[-1], len(_ms_rsb[0]),
+           len(_ms_hs), _ms_hs[0], _ms_hs[-1], len(_ms_rs[0])),
+          (20, "扫描序号", "量级秩相关rho", 20,
+           13, "特征", "秩相关最大", 13,
+           8, "REB_start阈值(%)", "其余秩相关均值", 8))
+    check("市场阶段·扫描明细 CSV 行格式（4 位小数 + signed rho）",
+          _ms_rsd[0][:3] + [_ms_rsd[0][5], _ms_rsd[0][18], _ms_rsd[0][19]],
+          ["1", "3", "7", "7.0217", "2.0000", "+0.5000"])
+    import re as _ms_re  # noqa: E402
+    _ms_thousands = _ms_re.compile(r",\d{3}(?!\d)")
+    check("市场阶段·CSV 数值不带千分位",
+          [c for row in (_ms_hr[0], _ms_rb[0], _ms_rsd[0], _ms_rs[0])
+           for c in row if _ms_thousands.search(c)],
+          [])
+
+    # 页面默认参数 / 方向只读 / 脏标记（不 show → 不触发自动首屏，绝不触库）
+    _ms_page = _msp_mod.MarketStagePage()
+    check("市场阶段页·默认控件值（M=22/N=83/阈值3.0/主特征REB20）",
+          (_ms_page.sp_m.value(), _ms_page.sp_n.value(),
+           round(_ms_page.sp_thr.value(), 1), _ms_page.cb_feature.currentData(),
+           _ms_page.cb_feature.count(), _ms_page.cb_date.count(),
+           _ms_page._result, len(_ms_page._threads)),
+          (22, 83, 3.0, "REB20", 6, 0, None, 0))
+    check("市场阶段页·方向只读且无 high（无下拉/无常量/文案含跌破参照日新低）",
+          (hasattr(_ms_page, "cb_direction"), hasattr(_msp_mod, "DIR_HIGH"),
+           hasattr(_ms, "DIR_HIGH"), _msp_mod.DIRECTION_TEXT,
+           "方向：跌破参照日新低" in _ms_page.lb_scope.text(),
+           "跌破参照日新低" in _ms_page._notes_html()),
+          (False, False, False, "跌破参照日新低", True, True))
+    check("市场阶段页·三 Tab 标题",
+          [_ms_page.tabs.tabText(i) for i in range(_ms_page.tabs.count())],
+          ["阶段与日级", "扫描级基线（20 次）", "口径与说明"])
+    check("市场阶段页·未计算空态标题/提示",
+          (_ms_page.lb_card_tag.text(), "尚未计算" in _ms_page.lb_hint.text(),
+           _ms_page.btn_export_daily.isEnabled(), _ms_page.btn_export_bin.isEnabled()),
+          ("尚未计算", True, False, False))
+    _ms_page.sp_n.setValue(10)
+    check("市场阶段页·M>N 自动纠正为 M=N",
+          (_ms_page.sp_m.value(), _ms_page.sp_n.value()), (10, 10))
+    check("市场阶段页·改 M/N 只置脏不启动线程/不产生结果",
+          (_ms_page._dirty, not _ms_page.lb_dirty.isHidden(), _ms_page._result,
+           len(_ms_page._threads), len(_ms_page._workers)),
+          (True, True, None, 0, 0))
+    _ms_page.sp_n.setValue(83)
+    _ms_page.sp_m.setValue(21)
+    check("市场阶段页·改 M 后仍无结果/无线程", (_ms_page.sp_m.value(), _ms_page._result, len(_ms_page._threads)),
+          (21, None, 0))
+    _ms_page.sp_thr.setValue(3.5)
+    check("市场阶段页·阈值联动警示文案（3.5% 样本内）",
+          ("3.5%" in _ms_page.lb_warn.text(), "3.5%" in _ms_page.lb_warn.toolTip()),
+          (True, True))
+    check("市场阶段页·未计算导出返回空并提示",
+          (_ms_page.export_daily_csv(_tmp("selfcheck_stage_none.csv")),
+           "尚未计算" in _ms_page.lb_hint.text()),
+          ("", True))
+    _ms_csv = _tmp("selfcheck_stage.csv")
+    check("市场阶段页·CSV 以 utf-8-sig 落盘",
+          (_ms_page._save_csv(_ms_csv, ["列A", "列B"], [["1", "x"]]),
+           Path(_ms_csv).read_bytes()[:3],
+           Path(_ms_csv).read_text(encoding="utf-8-sig").splitlines()),
+          (True, b"\xef\xbb\xbf", ["列A,列B", "1,x"]))
+    _ms_hh, _ms_hhr = _msp_mod.hit_detail_csv_table(_ms_det)
+    check("市场阶段页·命中明细 CSV 13 列（数值 4 位/缺失空/on_day 是·否）",
+          (len(_ms_hh), len(_ms_hhr[0]), _ms_hhr[0][0], _ms_hhr[0][1], _ms_hhr[0][2],
+           _ms_hhr[0][3], _ms_hhr[0][7], _ms_hhr[0][12], _ms_hhr[2][2],
+           _ms_hhr[2][3], _ms_hhr[2][12]),
+          (13, 13, "600002", "乙", "超大盘", "2000.0000", "9.9000", "否",
+           "缺市值", "", "否"))
+    check("市场阶段页·命中明细 CSV 数值不带千分位",
+          [c for row in _ms_hhr for c in row if _ms_thousands.search(c)], [])
+    _ms_scan_base = _ms.ScanBaselineResult(
+        scans=_ms_scans,
+        threshold_sens=_ms.threshold_sensitivity(_ms_scans, _ms.THRESHOLDS),
+    )
+    _ms_page._baseline = _ms_scan_base
+    _ms_page.sp_thr.setValue(5.0)
+    check("市场阶段页·非默认阈值低位组≠15-20 时黄标复核提示",
+          (not _ms_page.lb_sens_warn.isHidden(),
+           "低位组 ≠ 15–20" in _ms_page.lb_sens_warn.text(),
+           "5.0%" in _ms_page.lb_sens_note.text()),
+          (True, True, True))
+    _ms_page._baseline = None
+    _ms_page.cancel_pending()
+    _ms_page.deleteLater()
+    app.processEvents()
+
+    # ---- 市场阶段 P1（N 敏感性 / 按扫描次 k 下钻 / k=20 复用）：纯函数 + 离屏夹具 ----
+    from types import SimpleNamespace as _MSNs  # noqa: E402
+
+    check("市场阶段·P1 N 敏感性常量/别名与 CSV 表头 12 列",
+          (_ms.NS_SENS_M, _ms.NS_SENS_NS, _ms.NS_FOR_SENS, _ms.FIXED_M_FOR_NS,
+           _ms.NS_REUSE_N, len(_ms.NSENS_HEADERS), _ms.NSENS_HEADERS[0],
+           _ms.NSENS_HEADERS[1], _ms.NSENS_HEADERS[-1],
+           len(_ms.SCAN_HIT_HEADERS), _ms.SCAN_HIT_HEADERS[0], _ms.SCAN_HIT_HEADERS[-1],
+           len(_ms.SCAN_DAY_EVENT_HEADERS)),
+          (22, (22, 41, 59, 83), (22, 41, 59, 83), 22, 83,
+           12, "参照日N", "20日低点反弹分档", "秩相关最大",
+           13, "代码", "区间命中次数", 14))
+
+    # events_from_day_hit_set：六类分桶（含缺市值）/ 未登记代码计入缺市值 / 判定期外事件忽略
+    _ms_ev_days = ["2026-12-17", "2026-12-18"]
+    _ms_ev_map = _ms.events_from_day_hit_set(
+        {("600001", "2026-12-18"), ("600002", "2026-12-18"), ("600003", "2026-12-18"),
+         ("600001", "2026-12-17"), ("600009", "2026-12-18"), ("600001", "2030-01-01")},
+        _ms_tier.tier_of, _ms_ev_days,
+    )
+    check("市场阶段·P1 events_from_day_hit_set 六类计数与期外事件忽略",
+          (_ms_ev_map["2026-12-18"], _ms_ev_map["2026-12-17"],
+           sorted(_ms_ev_map), sum(_ms_ev_map["2026-12-18"])),
+          ([1, 0, 0, 0, 1, 2], [1, 0, 0, 0, 0, 0], _ms_ev_days, 4))
+
+    # summarize_n_sensitivity 夹具（4 日：2.0/3.0/5.0/9.0；两档非空 + 一个空档 + >8%）
+    _ms_ns_tier_n = {"微盘": 10, "小盘": 10, "中盘": 10, "大盘": 10, "超大盘": 10}
+    _ms_ns_days = ["2026-12-15", "2026-12-16", "2026-12-17", "2026-12-18"]
+    _ms_ns_reb = {"2026-12-15": 2.0, "2026-12-16": 3.0,
+                  "2026-12-17": 5.0, "2026-12-18": 9.0}
+    _ms_ns_ev = {
+        22: {"2026-12-15": [10, 8, 6, 4, 2, 5], "2026-12-16": [9, 7, 5, 3, 1, 0],
+             "2026-12-17": [1, 2, 3, 4, 5, 0], "2026-12-18": [0, 0, 0, 0, 0, 7]},
+        83: {"2026-12-15": [5, 4, 3, 2, 1, 0], "2026-12-16": [1, 1, 1, 1, 1, 2],
+             "2026-12-17": [2, 4, 6, 8, 10, 1], "2026-12-18": [10, 10, 10, 10, 10, 0]},
+    }
+    _ms_ns_rows = _ms.summarize_n_sensitivity(
+        _ms_ns_ev, _ms_ns_reb, _ms_ns_days, _ms_ns_tier_n, 3.0, (22, 83)
+    )
+    check("市场阶段·P1 N 敏感性纯函数 8 行=2N×4 档/天数 2·1·0·1/空档占位",
+          (len(_ms_ns_rows), [r.days for r in _ms_ns_rows],
+           [r.bucket for r in _ms_ns_rows[:4]],
+           _ms_ns_rows[2].rates, _ms_ns_rows[2].ratio,
+           _ms_ns_rows[2].rho_mean, _ms_ns_rows[2].rho_min, _ms_ns_rows[2].rho_max,
+           _ms_ns_rows[2].dates),
+          (8, [2, 1, 0, 1, 2, 1, 0, 1],
+           ["≤3%", "(3%,6%]", "(6%,8%]", ">8%"], [], None, None, None, None, []))
+    check("市场阶段·P1 N 敏感性事件率/缺市值不入口/ratio 用未舍入值/rho 均值·极值",
+          ([round(x, 4) for x in _ms_ns_rows[0].rates], round(_ms_ns_rows[0].ratio, 6),
+           round(_ms_ns_rows[0].rho_mean, 6), round(_ms_ns_rows[0].rho_min, 6),
+           round(_ms_ns_rows[0].rho_max, 6),
+           [round(x, 4) for x in _ms_ns_rows[1].rates], round(_ms_ns_rows[1].ratio, 6),
+           round(_ms_ns_rows[1].rho_mean, 6),
+           [round(x, 4) for x in _ms_ns_rows[3].rates], _ms_ns_rows[3].ratio,
+           round(_ms_ns_rows[3].rho_mean, 6),
+           [round(x, 4) for x in _ms_ns_rows[4].rates], _ms_ns_rows[4].ratio,
+           round(_ms_ns_rows[4].rho_mean, 6), round(_ms_ns_rows[4].rho_min, 6),
+           round(_ms_ns_rows[4].rho_max, 6),
+           _ms_ns_rows[7].ratio, round(_ms_ns_rows[7].rho_mean, 6)),
+          ([95.0, 75.0, 55.0, 35.0, 15.0], round(95.0 / 15.0, 6),
+           -1.0, -1.0, -1.0,
+           [10.0, 20.0, 30.0, 40.0, 50.0], 0.2, 1.0,
+           [0.0, 0.0, 0.0, 0.0, 0.0], None, 0.0,
+           [30.0, 25.0, 20.0, 15.0, 10.0], 3.0, -0.5, -1.0, 0.0,
+           1.0, 0.0))
+
+    # nsens_csv_table：12 列 / 4 位小数 / 带符号 rho / 空档占位 / 无千分位
+    _ms_ns_h, _ms_ns_csv = _ms.nsens_csv_table(_ms_ns_rows)
+    check("市场阶段·P1 N 敏感性 CSV 12 列/4 位/空档占位/无千分位",
+          (len(_ms_ns_h), _ms_ns_csv[0][:3], _ms_ns_csv[0][3], _ms_ns_csv[0][8],
+           _ms_ns_csv[0][9], _ms_ns_csv[1][9], _ms_ns_csv[2][2], _ms_ns_csv[2][3],
+           _ms_ns_csv[2][8], _ms_ns_csv[3][8],
+           [c for row in _ms_ns_csv for c in row if _ms_thousands.search(c)]),
+          (12, ["22", "≤3%", "2"], "95.0000", "6.3333", "-1.0000", "+1.0000",
+           "0", "", "", "", []))
+
+    # NSensResult.rows_for_threshold：只换首边界、事件缓存不变（3.0 / 4.5 / 7.0 空档）
+    _ms_ns_res = _ms.NSensResult(
+        m=22, n_values=[22, 83], judge_dates=_ms_ns_days, rebound20=_ms_ns_reb,
+        events_by_n=_ms_ns_ev, tier_n=_ms_ns_tier_n,
+    )
+    _ms_ns_r30 = _ms_ns_res.rows_for_threshold(3.0)
+    _ms_ns_r45 = _ms_ns_res.rows_for_threshold(4.5)
+    _ms_ns_r70 = _ms_ns_res.rows_for_threshold(7.0)
+    check("市场阶段·P1 N 敏感性 rows_for_threshold 只换首边界（3.0/4.5/7.0）",
+          ([r.bucket for r in _ms_ns_r45[:4]], [r.days for r in _ms_ns_r45[:4]],
+           [r.bucket for r in _ms_ns_r70[:4]], [r.days for r in _ms_ns_r70[:4]],
+           _ms_ns_res.rows_for_threshold(3.0)[0].rates == _ms_ns_r30[0].rates,
+           sorted(_ms_ns_res.events_by_n), _ms_ns_r30[0].rates == _ms_ns_rows[0].rates),
+          (["≤4.5%", "(4.5%,6%]", "(6%,8%]", ">8%"], [2, 1, 0, 1],
+           ["≤7%", "(7%,6%]", "(6%,8%]", ">8%"], [3, 0, 0, 1], True, [22, 83], True))
+
+    # 复用守卫 stage_reuse_ok（同参真；异参/异 data_end/无 tier/异判定日/无 params 假）
+    _ms_stage_reuse = _MSStageResult(
+        params={"m": 22, "n": 83, "direction": "low", "min_samples_pct": 80,
+                "exclude_small": False, "agg_mode": "recent", "first_break_k": 0,
+                "include_live": False, "tier_snapshot_date": "2026-12-18",
+                "tier_n": {"微盘": 1, "小盘": 1, "中盘": 0, "大盘": 0, "超大盘": 1},
+                "threshold": 3.5},
+        data_end="2026-12-18", judge_dates=["2026-12-17", "2026-12-18"],
+        hits=_ms_hits, day_hit_set=_ms_stage_fx.day_hit_set, tier=_ms_tier,
+    )
+    _ms_base_stub = _MSNs(data_end="2026-12-18")
+    check("市场阶段·P1 复用守卫 stage_reuse_ok（同参真 / 异参·异日·缺 tier 假）",
+          (_ms.stage_reuse_ok(_ms_stage_reuse, _ms_base_stub, _ms_tier, 22, 83,
+                              ["2026-12-17", "2026-12-18"]),
+           _ms.stage_reuse_ok(_ms_stage_reuse, _ms_base_stub, _ms_tier, 22, 41),
+           _ms.stage_reuse_ok(_ms_stage_reuse, _MSNs(data_end="2026-12-19"), _ms_tier, 22, 83),
+           _ms.stage_reuse_ok(_ms_stage_reuse, _ms_base_stub, None, 22, 83),
+           _ms.stage_reuse_ok(_ms_stage_reuse, _ms_base_stub, _ms_tier, 22, 83,
+                              ["2026-12-16", "2026-12-18"]),
+           _ms.stage_reuse_ok(_ms_stage_reuse, _ms_base_stub, _ms_tier, 22, 83),
+           _ms.stage_reuse_ok(_MSStageResult(params={}), _ms_base_stub, _ms_tier, 22, 83),
+           _ms.stage_reuse_ok(None, _ms_base_stub, _ms_tier, 22, 83)),
+          (True, False, False, False, False, True, False, False))
+
+    # build_scan_hit_detail：一票一行 / 缺市值单列 / 首次命中日 / 逐日事件与合计
+    _ms_shd = _ms.build_scan_hit_detail(
+        20, 22, 83, _ms_ev_days, _ms_hits,
+        {("600001", "2026-12-18"), ("600002", "2026-12-18"),
+         ("600003", "2026-12-18"), ("600001", "2026-12-17"),
+         ("600099", "2030-01-01")},
+        _ms_tier, data_end="2026-12-18",
+    )
+    check("市场阶段·P1 build_scan_hit_detail 一票一行/缺市值单列/首次命中日",
+          ([r.code for r in _ms_shd.rows], _ms_shd.tier_counts, _ms_shd.hit_total,
+           _ms_shd.event_total, _ms_shd.first, _ms_shd.last, _ms_shd.data_end,
+           [(r.code, r.first_date, r.day_hits, r.tier) for r in _ms_shd.rows],
+           _ms_shd.day_rows is _ms_shd.day_events,
+           ("600001", "2026-12-17") in _ms_shd.day_hit_set,
+           ("600099", "2030-01-01") in _ms_shd.day_hit_set),
+          (["600009", "600002", "600001", "600004"],
+           {"微盘": 1, "小盘": 1, "中盘": 0, "大盘": 0, "超大盘": 1, "缺市值": 1},
+           4, 4, "2026-12-17", "2026-12-18", "2026-12-18",
+           [("600009", "", 0, "缺市值"), ("600002", "2026-12-18", 1, "超大盘"),
+            ("600001", "2026-12-17", 2, "微盘"), ("600004", "", 0, "小盘")],
+           True, True, False))
+    check("市场阶段·P1 逐判定日事件行（含缺市值单列/合计/事件率/rho）",
+          ([(d.day, d.events, d.missing_events, d.total_events) for d in _ms_shd.day_events],
+           _ms_shd.day_events[1].rates, _ms_shd.day_events[1].rho,
+           _ms_shd.day_events[0].rates),
+          ([("2026-12-17", [1, 0, 0, 0, 0], 0, 1),
+            ("2026-12-18", [1, 0, 0, 0, 1], 1, 3)],
+           [100.0, 0.0, 0.0, 0.0, 100.0], 0.0,
+           [100.0, 0.0, 0.0, 0.0, 0.0]))
+
+    # scan_hits_csv_table / scan_day_events_csv_table
+    _ms_shh, _ms_shr = _ms.scan_hits_csv_table(_ms_shd)
+    check("市场阶段·P1 扫描命中 CSV 13 列/4 位小数/缺市值行留空/无千分位",
+          (len(_ms_shh), _ms_shh[0], _ms_shh[-1], len(_ms_shr), len(_ms_shr[0]),
+           _ms_shr[0][:6], _ms_shr[0][8], _ms_shr[0][10], _ms_shr[0][11],
+           _ms_shr[0][12],
+           [c for row in _ms_shr for c in row if _ms_thousands.search(c)]),
+          (13, "代码", "区间命中次数", 4, 13,
+           ["600009", "未中", "缺市值", "", "1.0000", "0.0000"],
+           "0", "2026-12-18", "", "0", []))
+    _ms_deh, _ms_der = _ms.scan_day_events_csv_table(_ms_shd)
+    check("市场阶段·P1 逐日事件 CSV 14 列/缺市值单列/事件率与 rho 格式",
+          (len(_ms_deh), len(_ms_der), len(_ms_der[0]), _ms_der[1][:9],
+           _ms_der[1][8], _ms_der[1][13]),
+          (14, 2, 14, ["2026-12-18", "1", "0", "0", "0", "1", "1", "3", "100.0000"],
+           "100.0000", "+0.0000"))
+
+    # ---- 页面离屏夹具（不启真实线程、不读 rating.db） ----
+    _ms_page.sp_thr.setValue(3.0)
+    _ms_ns_res_full = _ms.NSensResult(
+        params={"m": 22, "n_values": [22, 41, 59, 83], "reused_ns": [83],
+                "tier_n": dict(_ms_ns_tier_n)},
+        data_end="2026-12-18", tier_snapshot_date="2026-12-18", m=22,
+        n_values=[22, 41, 59, 83], judge_dates=_ms_ns_days, rebound20=_ms_ns_reb,
+        events_by_n={22: _ms_ns_ev[22], 41: _ms_ns_ev[22],
+                     59: _ms_ns_ev[83], 83: _ms_ns_ev[83]},
+        tier_n=dict(_ms_ns_tier_n), rows=[],
+    )
+    _ms_page._nsens = _ms_ns_res_full
+    _ms_page._refresh_nsens_table()
+    check("市场阶段页·P1 N 敏感性表 16 行×12 列/固定 M=22 标题/无黄标",
+          (_ms_page.nsens_table.rowCount(), _ms_page.nsens_table.columnCount(),
+           _ms_page.nsens_table.item(0, 0).text(), _ms_page.nsens_table.item(0, 1).text(),
+           _ms_page.nsens_table.item(0, 2).text(), _ms_page.nsens_table.item(0, 3).text(),
+           _ms_page.nsens_table.item(0, 8).text(), _ms_page.nsens_table.item(0, 9).text(),
+           "固定 M=22" in _ms_page.lb_nsens_title.text(),
+           "与顶栏 M/N 无关" in _ms_page.lb_nsens_title.text(),
+           _ms_page.lb_nsens_warn.isHidden(), _ms_page.nsens_table.isHidden(),
+           _ms_page.btn_export_nsens.isEnabled(), _ms_page.nsens_default_name(),
+           len(_ms_page._threads)),
+          (16, 12, "22", "≤3%", "2", "95.00", "6.33", "-1.00",
+           True, True, True, False, True,
+           "市场阶段_N敏感性_M22_20261218.csv", 0))
+
+    _ms_page.sp_thr.setValue(3.5)
+    _ms_page.sp_thr.setValue(3.0)
+    _ms_page.sp_thr.setValue(3.5)
+    check("市场阶段页·P1 阈值 3.5 即时重分档（0 新线程/黄标/导出名 _thr3.5pct）",
+          (_ms_page.nsens_table.item(0, 1).text(),
+           not _ms_page.lb_nsens_warn.isHidden(),
+           "≠ 3.0%" in _ms_page.lb_nsens_warn.text(),
+           "仅首边界变化" in _ms_page.lb_nsens_warn.text(),
+           "_thr3.5pct" in _ms_page.lb_nsens_warn.text(),
+           _ms_page.nsens_default_name(), len(_ms_page._threads),
+           _ms_page._nsens is _ms_ns_res_full,
+           _ms_page.nsens_table.item(0, 8).text()),
+          ("≤3.5%", True, True, True, True,
+           "市场阶段_N敏感性_M22_thr3.5pct_20261218.csv", 0, True, "6.33"))
+    _ms_ns_export = _ms_page.export_nsens_csv(_tmp("selfcheck_nsens.csv"))
+    check("市场阶段页·P1 N 敏感性导出 BOM/12 列/16 行/阈值 3.5 首边界",
+          (_ms_ns_export != "", Path(_ms_ns_export).read_bytes()[:3],
+           len(Path(_ms_ns_export).read_text(encoding="utf-8-sig").splitlines()),
+           len(Path(_ms_ns_export).read_text(encoding="utf-8-sig").splitlines()[0].split(",")),
+           Path(_ms_ns_export).read_text(encoding="utf-8-sig").splitlines()[1]),
+          (True, b"\xef\xbb\xbf", 17, 12, "22,≤3.5%,2,95.0000,75.0000,55.0000,35.0000,15.0000,6.3333,-1.0000,-1.0000,-1.0000"))
+    _ms_page.sp_thr.setValue(3.0)
+    check("市场阶段页·P1 阈值回 3.0 黄标消失且导出名无 _thr 标记",
+          (_ms_page.lb_nsens_warn.isHidden(), _ms_page.nsens_table.item(0, 1).text(),
+           _ms_page.nsens_default_name()),
+          (True, "≤3%", "市场阶段_N敏感性_M22_20261218.csv"))
+
+    _ms_page._reset_nsens()
+    check("市场阶段页·P1 _reset_nsens 清空表/禁用导出/空态恢复",
+          (_ms_page._nsens, _ms_page._nsens_rows, _ms_page.nsens_table.rowCount(),
+           _ms_page.nsens_table.isHidden(), _ms_page.btn_export_nsens.isEnabled(),
+           _ms_page.lb_nsens_empty.isHidden(),
+           _ms_page.export_nsens_csv(_tmp("selfcheck_nsens_none.csv"))),
+          (None, [], 0, True, False, False, ""))
+
+    # 取消 / 失败分支保留旧结果
+    _ms_page._set_busy_ui("nsens", True)
+    _ms_page._on_nsens_failed({"code": "E04", "message": "已取消"})
+    check("市场阶段页·P1 N 敏感性取消复位忙态并保留旧结果",
+          (_ms_page._busy_kind, _ms_page._nsens, _ms_page.btn_nsens_cancel.isHidden(),
+           "已取消 N 敏感性" in _ms_page.lb_hint.text(), len(_ms_page._threads)),
+          ("", None, True, True, 0))
+    _ms_page._nsens = _ms_ns_res_full
+    _ms_page._set_busy_ui("nsens", True)
+    _ms_page._on_nsens_failed({"code": "E04", "message": "已取消"})
+    check("市场阶段页·P1 N 敏感性取消后旧结果仍可用（导出不受影响）",
+          (_ms_page._nsens is _ms_ns_res_full, _ms_page.btn_export_nsens.isEnabled(),
+           "保留上次结果" in _ms_page.lb_hint.text()),
+          (True, True, True))
+    _ms_page._reset_nsens()
+
+    # 忙态互斥 + k 下钻入口守卫（基线未就绪 / 忙态 / 越界 → 只提示不起线程）
+    _ms_page._result = _ms_stage_reuse
+    _ms_page._set_busy_ui("", False)
+    _ms_ns_ready = _ms_page.btn_nsens.isEnabled()
+    _ms_page._set_busy_ui("scan_k", True)
+    _ms_ns_busy = (_ms_page.btn_nsens.isEnabled(),
+                   _ms_page.btn_recompute.isEnabled(),
+                   not _ms_page.btn_scanhit_cancel.isHidden(),
+                   _ms_page.btn_scanhit_cancel.isEnabled())
+    _ms_page._set_busy_ui("", False)
+    check("市场阶段页·P1 忙态互斥（scan_k 时禁 N 敏感性/重算，取消按钮互斥可见）",
+          (_ms_ns_ready, _ms_ns_busy, _ms_page.btn_scanhit_cancel.isHidden(),
+           _ms_page.btn_nsens.isEnabled()),
+          (True, (False, False, True, True), True, True))
+
+    _ms_page._baseline = None
+    _ms_page._on_scan_detail_double_clicked(_ms_page.scan_detail_table.model().index(0, 0))
+    check("市场阶段页·P1 基线未就绪双击 k 行只提示不起线程",
+          ("尚未计算扫描级基线" in _ms_page.lb_hint.text(),
+           _ms_page._scanhit_worker, len(_ms_page._threads),
+           _ms_page._scanhit_cache),
+          (True, None, 0, {}))
+
+    _ms_page._baseline = _ms_scan_base
+    _ms_page._fill_scan_detail()
+    _ms_page._set_busy_ui("nsens", True)
+    _ms_page.open_scan_hits(20)
+    _ms_page._set_busy_ui("", False)
+    _ms_page.open_scan_hits(21)
+    check("市场阶段页·P1 忙态/越界 k 不启动 k 下钻线程",
+          (_ms_page._busy_kind, _ms_page._scanhit_worker, len(_ms_page._threads),
+           _ms_page._scanhit_cache),
+          ("", None, 0, {}))
+
+    # 缓存上限 3 条（淘汰最早）
+    for _ms_kk in (1, 2, 3, 4):
+        _ms_page._cache_scanhit(_ms.ScanHitDetail(k=_ms_kk, m=_ms_kk + 2, n=4 * _ms_kk + 3))
+    check("市场阶段页·P1 k 明细缓存上限 3 条（LRU 淘汰最早）",
+          (sorted(_ms_page._scanhit_cache), _msp_mod.SCANHIT_CACHE_LIMIT),
+          ([2, 3, 4], 3))
+
+    # 缓存命中 → 弹窗（0 线程）
+    _ms_page._scanhit_cache.clear()
+    _ms_page._scanhit_cache[20] = _ms_shd
+    _ms_page._scanhit_cache[9] = _ms.ScanHitDetail(k=9, m=11, n=39)
+    _ms_page.open_scan_hits(20)
+    _ms_dlg = _ms_page._scanhit_dialog
+    check("市场阶段页·P1 缓存命中开 ScanHitsDialog（两页签/标题/无新线程）",
+          (isinstance(_ms_dlg, _msp_mod.ScanHitsDialog), len(_ms_page._threads),
+           _ms_dlg.tabs.count(), _ms_dlg.tabs.tabText(0), _ms_dlg.tabs.tabText(1),
+           "第 20 次扫描命中明细" in _ms_dlg.windowTitle(),
+           "M=22 N=83" in _ms_dlg.windowTitle(),
+           _ms_dlg.hits_model.rowCount(), _ms_dlg.hits_model.columnCount(),
+           _ms_dlg.day_table.rowCount(), _ms_dlg.day_table.columnCount(),
+           _ms_dlg.hits_model.index(0, 2).data(),
+           _ms_dlg.hits_model.index(0, 6).data(),
+           _ms_dlg.day_table.item(1, 0).text(), _ms_dlg.day_table.item(1, 7).text(),
+           "命中只数合计 4" in _ms_dlg.lb_summary.text()),
+          (True, 0, 2, "命中股票（一票一行 · 4 只）", "逐判定日事件数（2 行）",
+           True, True, 4, 13, 2, 14, "缺市值", "+99.00",
+           "2026-12-18", "3", True))
+    _ms_k_path = _ms_dlg.export_csv(_tmp("selfcheck_scank.csv"))
+    _ms_kd_path = _ms_dlg.export_day_events_csv(_tmp("selfcheck_scankind.csv"))
+    check("市场阶段页·P1 ScanHitsDialog 导出 BOM/13 列/默认文件名含 k",
+          (_ms_k_path != "", _ms_kd_path != "",
+           Path(_ms_k_path).read_bytes()[:3], Path(_ms_kd_path).read_bytes()[:3],
+           len(Path(_ms_k_path).read_text(encoding="utf-8-sig").splitlines()),
+           Path(_ms_k_path).read_text(encoding="utf-8-sig").splitlines()[0],
+           len(Path(_ms_kd_path).read_text(encoding="utf-8-sig").splitlines()),
+           _ms_dlg.default_csv_name(), _ms_dlg.default_day_csv_name()),
+          (True, True, b"\xef\xbb\xbf", b"\xef\xbb\xbf", 5,
+           ",".join(_ms.SCAN_HIT_HEADERS), 3,
+           "市场阶段_扫描k明细_k20_20261218.csv",
+           "市场阶段_扫描k逐日事件_k20_20261218.csv"))
+    _ms_dlg.close()
+    app.processEvents()
+    check("市场阶段页·P1 弹窗关闭后引用清理且不影响主页",
+          (_ms_page._scanhit_dialog, _ms_page._scanhit_cache.get(20) is _ms_shd,
+           _ms_page._busy_kind, _ms_page._baseline is _ms_scan_base),
+          (None, True, "", True))
+
+    # 失效：刷新/数据变化路径 → 清 _nsens 与 _scanhit_cache 并关弹窗
+    _ms_page._nsens = _ms_ns_res_full
+    _ms_page._refresh_nsens_table()
+    _ms_page._show_scan_hit_dialog(_ms_shd)
+    _ms_page._reset_scanhit_cache()
+    _ms_page._reset_nsens()
+    check("市场阶段页·P1 失效复位（_nsens=None/缓存清空/弹窗关闭/导出禁用）",
+          (_ms_page._nsens, _ms_page._scanhit_cache, _ms_page._scanhit_dialog,
+           _ms_page.btn_export_nsens.isEnabled(), _ms_page.nsens_table.isHidden()),
+          (None, {}, None, False, True))
+
+    # cancel_pending 覆盖新增两个 worker；shutdown 关闭弹窗
+    class _MSDummyWorker:  # noqa: N801
+        def __init__(self) -> None:
+            self.cancelled = False
+
+        def cancel(self) -> None:
+            self.cancelled = True
+
+    _ms_dw1, _ms_dw2 = _MSDummyWorker(), _MSDummyWorker()
+    _ms_page._nsens_worker = _ms_dw1
+    _ms_page._scanhit_worker = _ms_dw2
+    _ms_page.cancel_pending()
+    check("市场阶段页·P1 cancel_pending 覆盖 nsens/scanhit worker 且无线程残留",
+          (_ms_dw1.cancelled, _ms_dw2.cancelled, len(_ms_page._threads),
+           _ms_page._threads),
+          (True, True, 0, []))
+    _ms_page._show_scan_hit_dialog(_ms_shd)
+    _ms_page.shutdown()
+    check("市场阶段页·P1 shutdown 关闭 k 明细弹窗并清空引用",
+          (_ms_page._scanhit_dialog, _ms_page._detail_dialog, len(_ms_page._threads)),
+          (None, None, 0))
+    check("市场阶段页·P1 口径说明含 N 敏感性与 k 下钻两条",
+          ("N 敏感性" in _ms_page._notes_html(),
+           "固定 M=22" in _ms_page._notes_html(),
+           "与顶栏 M/N 无关" in _ms_page._notes_html(),
+           "扫描次 k 下钻" in _ms_page._notes_html(),
+           "命中只数 ≠ 事件数" in _ms_page._notes_html()),
+          (True, True, True, True, True))
+    _ms_page._result = None
+    _ms_page._nsens = None
+    _ms_page._scanhit_cache.clear()
+    _ms_page._baseline = None
+    _ms_page.cancel_pending()
+    _ms_page.deleteLater()
+    app.processEvents()
+
+    # 多页路由：侧栏十项各自惰性构造，状态栏「当前操作」跟着走
     # 股东变化页同样注入临时库（自检绝不触碰 data/rating.db）
     from core.holder_num import HolderNumStore as _HStoreRoute  # noqa: E402
     import ui.holders_page as _hp_route  # noqa: E402
@@ -6167,21 +6929,37 @@ def main() -> int:
         if os.path.exists(_tmp_t10 + _ext):
             os.remove(_tmp_t10 + _ext)
     top10_page_mod.default_store = lambda: top10_mod.Top10Store(_tmp_t10)
-    check("操作项数量", win.op_list.count(), 8)
+    # 报告期管理页同样注入临时库（空库：验证路由后的空态；绝不触碰 data/rating.db）
+    _tmp_pr = _tmp("selfcheck_periods_route.db")
+    for _ext in ("", "-wal", "-shm"):
+        if os.path.exists(_tmp_pr + _ext):
+            os.remove(_tmp_pr + _ext)
+    _pr_hosted = _tmp("selfcheck_report_files_hosted")
+    periods_page_mod.default_store = lambda: pa_mod.PeriodArchiveStore(
+        _tmp_pr, hosted_root=_pr_hosted
+    )
+    check("操作项数量", win.op_list.count(), 10)
     check("操作项顺序", [win.op_list.item(i).data(Qt.UserRole)
                         for i in range(win.op_list.count())],
-          ["rating", "swlive", "swquote", "screen", "tsdaily", "holders", "top10", "daily"])
+          ["rating", "swlive", "swquote", "screen", "stage", "tsdaily", "holders", "top10",
+           "periods", "daily"])
     check("第二项名称", win.op_list.item(1).text(), "申万行业实时行情")
     check("第三项名称", win.op_list.item(2).text(), "全市场实时行情")
     check("第三项副标题", win.op_list.item(2).toolTip(), "5581 只 A 股 · 关键词 + 六维筛选 · 快照落库")
     check("第四项名称", win.op_list.item(3).text(), "股票筛选")
-    check("第五项名称", win.op_list.item(4).text(), "每日指标")
-    check("第六项名称", win.op_list.item(5).text(), "股东变化")
-    check("第六项副标题", win.op_list.item(5).toolTip(), "股东户数两期对比 · 报告期管理 · 修订留痕")
-    check("第七项名称", win.op_list.item(6).text(), "十大股东")
-    check("第七项副标题", win.op_list.item(6).toolTip(), "单股十大名单 · 两期变动 · 跨股大股东归集")
-    check("第八项名称", win.op_list.item(7).text(), "历史日线")
-    check("第八项副标题", win.op_list.item(7).toolTip(), "单股时间序列 · 前复权 · 逐日全市场入库")
+    check("第五项名称", win.op_list.item(4).text(), "市场阶段")
+    check("第五项副标题", win.op_list.item(4).toolTip(),
+          "判定日市场位置 · 量级×新低命中率 · 20 日窗口")
+    check("第六项名称", win.op_list.item(5).text(), "每日指标")
+    check("第七项名称", win.op_list.item(6).text(), "股东变化")
+    check("第七项副标题", win.op_list.item(6).toolTip(), "股东户数两期对比 · 报告期管理 · 修订留痕")
+    check("第八项名称", win.op_list.item(7).text(), "十大股东")
+    check("第八项副标题", win.op_list.item(7).toolTip(), "单股十大名单 · 两期变动 · 跨股大股东归集")
+    check("第九项名称", win.op_list.item(8).text(), "报告期管理")
+    check("第九项副标题", win.op_list.item(8).toolTip(),
+          "期次总览 · 数据集覆盖 · 股票×报告期 文件/链接/备注")
+    check("第十项名称", win.op_list.item(9).text(), "历史日线")
+    check("第十项副标题", win.op_list.item(9).toolTip(), "单股时间序列 · 前复权 · 逐日全市场入库")
     win.op_list.setCurrentRow(1)
     app.processEvents()
     check("切到实时行情页", win.stack.currentWidget() is win._pages.get("swlive"), True)
@@ -6196,8 +6974,16 @@ def main() -> int:
     check("全市场行情页空态状态栏", win.status.snap.text(), "无行情")
     check("全市场行情页空态文案", win._pages["swquote"].lb_stat.text(),
           "暂无数据 · 点【刷新全市场】加载 5581 只 A 股实时快照")
-    win.op_list.setCurrentRow(3)
-    app.processEvents()
+    # 筛选页构造时会只读探测 data/rating.db 的日线签名（_probe_data_end → open_ro）：
+    # 只读连接也会在真实库旁生成/更新 -shm、-wal，自检必须跳过该探测（路由断言不依赖它）
+    import ui.screen_page as _sp_probe  # noqa: E402
+    _sp_probe_orig = _sp_probe.ScreenPage._probe_data_end
+    _sp_probe.ScreenPage._probe_data_end = lambda self: None
+    try:
+        win.op_list.setCurrentRow(3)
+        app.processEvents()
+    finally:
+        _sp_probe.ScreenPage._probe_data_end = _sp_probe_orig
     check("切到股票筛选页", win.stack.currentWidget() is win._pages.get("screen"), True)
     check("筛选页动作名", win.status.op.text(), "当前操作：股票筛选")
     spage = win._pages["screen"]
@@ -6521,18 +7307,34 @@ def main() -> int:
     check("筛选页空态状态栏", win.status.snap.text(), "无结果")
     # 空态文案必须与「无匹配」不同：前者是没筛过，后者是筛了没有
     check("筛选页空态文案", spage.lb_stat.text(), "尚未筛选 · 设定条件后点【开始筛选】")
+    # 市场阶段页：屏蔽自动首屏（自检绝不触碰 data/rating.db），只验证路由与空态
+    import ui.market_stage_page as _msp_route  # noqa: E402
+    _msp_orig_auto = _msp_route.MarketStagePage._on_auto_load
+    _msp_route.MarketStagePage._on_auto_load = lambda self: None
     win.op_list.setCurrentRow(4)
+    app.processEvents()
+    _msp_route.MarketStagePage._on_auto_load = _msp_orig_auto
+    _mstage = win._pages.get("stage")
+    check("切到市场阶段页", win.stack.currentWidget() is _mstage, True)
+    check("市场阶段页动作名", win.status.op.text(), "当前操作：市场阶段")
+    check("市场阶段页空态状态栏", win.status.snap.text(), "无市场阶段")
+    check("市场阶段页初始未计算", _mstage._result, None)
+    check("市场阶段页默认参数", (_mstage.sp_m.value(), _mstage.sp_n.value(),
+                                round(_mstage.sp_thr.value(), 1)), (22, 83, 3.0))
+    check("市场阶段方向固定无下拉", hasattr(_mstage, "cb_direction"), False)
+    _mstage.cancel_pending()
+    win.op_list.setCurrentRow(5)
     app.processEvents()
     check("切到每日指标页", win.stack.currentWidget() is win._pages.get("tsdaily"), True)
     check("切页后状态栏动作名", win.status.op.text(), "当前操作：每日指标")
     check("切页后状态栏为主页空态", win.status.snap.text(), "无交易日")
-    win.op_list.setCurrentRow(5)
+    win.op_list.setCurrentRow(6)
     app.processEvents()
     check("切到股东变化页", win.stack.currentWidget() is win._pages.get("holders"), True)
     check("股东变化页动作名", win.status.op.text(), "当前操作：股东变化")
     check("股东变化页空态状态栏", win.status.snap.text(), "无股东户数")
     check("股东变化页空态标题", win._pages["holders"].lb_stat.text(), "本地暂无数据 · 等待拉取或读库")
-    win.op_list.setCurrentRow(6)
+    win.op_list.setCurrentRow(7)
     app.processEvents()
     check("切到十大股东页", win.stack.currentWidget() is win._pages.get("top10"), True)
     check("十大股东页动作名", win.status.op.text(), "当前操作：十大股东")
@@ -6542,10 +7344,23 @@ def main() -> int:
           "请选择股票 · 输入代码（如 600519）或从下拉选择 · 再点【拉取数据】")
     check("十大股东页路由后仍单股视角", win._pages["top10"]._view, "stock")
     check("十大股东页列数 12", win._pages["top10"].model.columnCount(), 12)
-    check("十大股东页·单股视角回填按钮隐藏",
+    check("十大股东页·单股视角回填按钮隐藏 · 报告期管理可见",
           (win._pages["top10"].btn_backfill_cur.isHidden(),
-           win._pages["top10"].btn_periods.isHidden()), (True, True))
-    win.op_list.setCurrentRow(7)
+           win._pages["top10"].btn_periods.isHidden()), (True, False))
+    win.op_list.setCurrentRow(8)
+    app.processEvents()
+    check("切到报告期管理页", win.stack.currentWidget() is win._pages.get("periods"), True)
+    check("报告期管理页动作名", win.status.op.text(), "当前操作：报告期管理")
+    check("报告期管理页空态状态栏", win.status.snap.text(), "无报告期")
+    check("报告期管理页空态标题", win._pages["periods"].lb_stat.text(),
+          "共 0 期 · 有档案 0 期 · 本期档案 0 只")
+    check("报告期管理页空态提示", win._pages["periods"].lb_hint.text(),
+          "暂无报告期数据 · 请先在【股东变化】拉取一期以生成期次")
+    check("报告期管理页空态三 Tab 均空", (
+        win._pages["periods"].archive_model.rowCount(),
+        win._pages["periods"].coverage_model.rowCount(),
+        win._pages["periods"].rev_model.rowCount()), (0, 0, 0))
+    win.op_list.setCurrentRow(9)
     app.processEvents()
     check("切到历史日线页", win.stack.currentWidget() is win._pages.get("daily"), True)
     check("日线页动作名", win.status.op.text(), "当前操作：历史日线")
@@ -6555,7 +7370,3770 @@ def main() -> int:
     check("切回诊股评分页", win.stack.currentWidget() is win._pages.get("rating"), True)
     tpage.deleteLater()
     win._pages["top10"].deleteLater()
+    win._pages["periods"].deleteLater()
     win._pages["daily"].deleteLater()
+
+    # ==== 11.8) 报告期管理页（docs/42 P0）：数据层 + 页面 + 档案弹窗 ====
+    # 只新建 3 张表（period_note / period_file / period_link），旧表只读；全离线、临时库，
+    # 不碰 data/rating.db、不联网（链接只做 scheme 白名单校验，不发请求）。
+    _pa_db = _tmp("selfcheck_periods.db")
+    for _ext in ("", "-wal", "-shm"):
+        if os.path.exists(_pa_db + _ext):
+            os.remove(_pa_db + _ext)
+    _HStorePA = _HStoreRoute  # 同款 HolderNumStore（旧表 schema 建在同一个临时库）
+    _HStorePA(_pa_db).ensure_schema()
+    top10_mod.Top10Store(_pa_db).ensure_schema()
+    _pa_con = sqlite3.connect(_pa_db)
+    _pa_con.executescript(
+        "CREATE TABLE IF NOT EXISTS dim_stock ("
+        "code TEXT PRIMARY KEY, name TEXT, exchange TEXT, first_seen TEXT, last_seen TEXT, "
+        "active INTEGER DEFAULT 1, list_date TEXT, delist_date TEXT, list_status TEXT);"
+        "DELETE FROM dim_stock; DELETE FROM dim_report_period; DELETE FROM holder_period_stat;"
+        "DELETE FROM top10_period_stat; DELETE FROM holder_num_revision;"
+    )
+    for _c, _n, _e in (("600519", "贵州茅台", "SH"), ("000858", "五粮液", "SZ"),
+                       ("000001", "平安银行", "SZ"), ("600000", "浦发银行", "SH"),
+                       ("300750", "宁德时代", "SZ")):
+        _pa_con.execute(
+            "INSERT INTO dim_stock(code,name,exchange,active,list_status) VALUES (?,?,?,1,'L')",
+            (_c, _n, _e))
+    _pa_con.execute(
+        "INSERT INTO dim_stock(code,name,exchange,active,list_status) "
+        "VALUES ('000003','PT金田A(退)','SZ',0,'D')")
+    for _e, _k, _y, _dl in (
+        ("2026-12-31", "FY", 2026, "2027-04-30"),
+        ("2026-09-30", "Q3", 2026, "2026-10-31"),
+        ("2026-06-30", "H1", 2026, "2026-08-31"),
+        ("2024-12-31", "FY", 2024, "2025-04-30"),
+        ("2024-09-30", "Q3", 2024, "2024-10-31"),
+    ):
+        _pa_con.execute(
+            "INSERT INTO dim_report_period(end_date,kind,fiscal_year,deadline,created_at,note) "
+            "VALUES (?,?,?,?,'2025-01-01 00:00:00','')", (_e, _k, _y, _dl))
+
+    def _pa_add_holder(end, raw, state="stable", fae=0):
+        _pa_con.execute(
+            "INSERT INTO holder_period_stat(end_date,fetched_at,run_id,pages,raw_rows,raw_codes,"
+            "valid_codes,valid_shsz,bj_codes,null_codes,multi_codes,revised_codes,max_ann_date,"
+            "state,frozen,new_after_freeze) VALUES (?,?,?,?,?,?,?,?,0,?,?,?,?,?,0,?)",
+            (end, "2026-10-29 10:00:00", 7, 3, raw, 5, 5, 5, 1, 2, 1, "2026-10-28", state, fae))
+
+    def _pa_add_top(ds, end, boards, shsz, raw):
+        _pa_con.execute(
+            "INSERT INTO top10_period_stat(dataset,end_date,fetched_at,run_id,pages,raw_rows,"
+            "raw_codes,shsz_codes,bj_codes,boards,multi_ann_codes,dup_name_codes,max_ann_date,"
+            "complete,updated_at) VALUES (?,?,?,?,?,?,?,?,0,?,?,?,'2026-10-28',1,"
+            "'2026-10-29 11:00:00')",
+            (ds, end, "2026-10-29 11:00:00", 5, 9, raw, boards, shsz, boards, 1, 0))
+
+    _pa_add_holder("2026-09-30", 400)
+    _pa_add_holder("2026-06-30", 390)
+    _pa_add_holder("2024-12-31", 380)
+    _pa_add_holder("2024-09-30", 370)
+    _pa_add_top("floatholders", "2026-09-30", 4, 4, 40)
+    _pa_add_top("holders", "2026-09-30", 4, 4, 40)
+    _pa_add_top("floatholders", "2026-06-30", 4, 4, 38)
+    _pa_add_top("floatholders", "2024-12-31", 4, 4, 38)
+    _pa_con.execute(
+        "INSERT INTO holder_num_revision(ts_code,end_date,old_ann_date,old_num,new_ann_date,"
+        "new_num,kind,detected_at) VALUES ('600519','2026-09-30','2026-10-25',100000,"
+        "'2026-10-28',100200,'revise','2026-10-29 10:05:00')")
+    _pa_con.commit()
+    _pa_tabs_before = {r[0] for r in _pa_con.execute(
+        "SELECT name FROM sqlite_master WHERE type='table'")}
+    _pa_con.close()
+
+    _pa_hosted = _tmp("selfcheck_report_files_hosted")
+    pa_store = pa_mod.PeriodArchiveStore(
+        _pa_db, now_fn=lambda: "2026-12-20 15:30:00", hosted_root=_pa_hosted
+    )
+    pa_store.ensure_schema()
+    _pa_con = sqlite3.connect(_pa_db)
+    _pa_tabs_after = {r[0] for r in _pa_con.execute(
+        "SELECT name FROM sqlite_master WHERE type='table'")}
+    check("报告期档案·只新建 4 张表（B3 追加 period_item_log）",
+          sorted(_pa_tabs_after - _pa_tabs_before),
+          ["period_file", "period_item_log", "period_link", "period_note"])
+    check("报告期档案·旧表一张未少", sorted(_pa_tabs_before - _pa_tabs_after), [])
+    _pa_idx = [r[0] for r in _pa_con.execute(
+        "SELECT name FROM sqlite_master WHERE type='index' AND tbl_name LIKE 'period_%' "
+        "AND name NOT LIKE 'sqlite_autoindex%'")]
+    check("报告期档案·新表索引 7 个（含 idx_period_file_sha 与 2 个留痕索引）", sorted(_pa_idx),
+          ["idx_period_file_archive", "idx_period_file_sha", "idx_period_link_archive",
+           "idx_period_log_code", "idx_period_log_end",
+           "uq_period_file_path", "uq_period_link_url"])
+    check("报告期档案·idx_period_file_sha 建在 sha256 列",
+          [r[2] for r in _pa_con.execute("PRAGMA index_info(idx_period_file_sha)")],
+          ["sha256"])
+    _pa_con.close()
+
+    # ---- 纯函数 ----
+    def _pa_err(fn):
+        try:
+            fn()
+        except pa_mod.PeriodArchiveError as exc:
+            return str(exc)
+        return ""
+
+    check("报告期档案·猜文件类别（半年报先于年报）", [
+        pa_mod.guess_doc_type(n) for n in (
+            "贵州茅台2026年年度报告.pdf", "2026年半年度报告.pdf", "2026年第一季度报告.pdf",
+            "三季报.pdf", "关于x的更正公告.pdf", "深度研报.pdf", "调研公告.pdf", "随机.bin")],
+        ["annual", "semi", "q1", "q3", "correction", "research", "announcement", "other"])
+    check("报告期档案·扩展名归一（白名单外归 other）",
+          (pa_mod.normalize_ext("X.PDF"), pa_mod.normalize_ext("a.xyz")), ("pdf", "other"))
+    check("报告期档案·URL 只认 http/https", [
+        pa_mod.is_valid_url(u) for u in (
+            "https://example.com/a", "http://a.cn", "javascript:alert(1)", "file:///C:/x",
+            "ftp://x", "https://")],
+        [True, True, False, False, False, False])
+    check("报告期档案·URL 去首尾空白", pa_mod.validate_url(" https://example.com/a "),
+          "https://example.com/a")
+    check("报告期档案·URL 校验文案", [
+        _pa_err(lambda: pa_mod.validate_url("javascript:alert(1)")),
+        _pa_err(lambda: pa_mod.validate_url("https://a b.com")),
+        _pa_err(lambda: pa_mod.validate_url("https://")),
+        _pa_err(lambda: pa_mod.validate_url("https://x.com/" + "a" * 2050)),
+    ], ["只支持 http/https 链接", "链接不能包含空白字符", "链接格式无效（缺少主机名）",
+        "链接过长（≤2048 字符）"])
+    check("报告期档案·标签归一（中英文逗号/去重/去空）",
+          pa_mod.normalize_tags("已读, 关键期,已读，自选"), ["已读", "关键期", "自选"])
+    check("报告期档案·标签过长拒绝",
+          "标签过长" in _pa_err(lambda: pa_mod.normalize_tags(["x" * 13])), True)
+    check("报告期档案·默认链接标题（主机·路径尾段）",
+          (pa_mod.default_link_title(
+              "https://static.cninfo.com.cn/finalpage/2026-10-28/1223456789.PDF"),
+           pa_mod.default_link_title("https://example.com/")),
+          ("static.cninfo.com.cn · 1223456789.PDF", "example.com"))
+    check("报告期档案·大小格式",
+          (pa_mod.fmt_size(800), pa_mod.fmt_size(1536), pa_mod.fmt_size(1234567),
+           pa_mod.fmt_size(2 * 1024 ** 3)), ("800 B", "1.5 KB", "1.2 MB", "2.0 GB"))
+    check("报告期档案·条目日期格式", (
+        pa_mod.clean_pub_date("2026-10-28"), pa_mod.clean_pub_date(""),
+        _pa_err(lambda: pa_mod.clean_pub_date("2026/13/40"))),
+        ("2026-10-28", "", "日期格式无效：2026/13/40（应为 YYYY-MM-DD，可留空）"))
+    check("报告期档案·核对结论四档", [lab for _, lab in pa_mod.CONCLUSIONS],
+          ["未核", "一致", "有修订", "存疑"])
+    check("报告期档案·户数状态文案（封存/采集/未拉取/稳定）", (
+        pa_mod.HolderStat("x", raw_rows=10, state="frozen", new_after_freeze=1).state_label,
+        pa_mod.HolderStat("x", raw_rows=10, state="frozen").short_state,
+        pa_mod.HolderStat("x", raw_rows=10, state="collecting").state_label,
+        pa_mod.HolderStat("x", raw_rows=10, state="collecting").short_state,
+        pa_mod.HolderStat("x", raw_rows=0, state="stable").short_state,
+        pa_mod.HolderStat("x", raw_rows=10, state="stable").short_state),
+        ("已封存·有修订", "封存", "采集中", "采集", "未拉取", "稳定"))
+
+    # ---- 总览（三数据集覆盖 + 缺口判定）----
+    pa_ov = pa_store.overview()
+    check("报告期档案·总览按期次降序", [o.end_date for o in pa_ov],
+          ["2026-12-31", "2026-09-30", "2026-06-30", "2024-12-31", "2024-09-30"])
+    pa_om = {o.end_date: o for o in pa_ov}
+    check("报告期档案·覆盖·齐备期", (
+        pa_om["2026-09-30"].holder_text, pa_om["2026-09-30"].float_text,
+        pa_om["2026-09-30"].holders_text, pa_om["2026-09-30"].is_complete,
+        pa_om["2026-09-30"].has_gap), ("稳定", "全市场", "全市场", True, False))
+    check("报告期档案·覆盖·窗口内缺十股=缺口", (
+        pa_om["2026-06-30"].holder_text, pa_om["2026-06-30"].float_text,
+        pa_om["2026-06-30"].holders_text, pa_om["2026-06-30"].gap_labels,
+        pa_om["2026-06-30"].has_gap),
+        ("稳定", "全市场", "未填", ["十大股东未回填"], True))
+    check("报告期档案·覆盖·未到期不算缺口", (
+        pa_om["2026-12-31"].holder_text, pa_om["2026-12-31"].float_text,
+        pa_om["2026-12-31"].holders_text, pa_om["2026-12-31"].due,
+        pa_om["2026-12-31"].has_gap), ("未拉取", "未到期", "未到期", False, False))
+    check("报告期档案·覆盖·窗口内第 8 期缺十股=缺口", (
+        pa_om["2024-12-31"].float_text, pa_om["2024-12-31"].holders_text,
+        pa_om["2024-12-31"].gap_labels),
+        ("全市场", "未填", ["十大股东未回填"]))
+    check("报告期档案·覆盖·窗口外不算缺口", (
+        pa_om["2024-09-30"].holder_text, pa_om["2024-09-30"].float_text,
+        pa_om["2024-09-30"].holders_text, pa_om["2024-09-30"].has_gap),
+        ("稳定", "窗口外", "窗口外", False))
+    check("报告期档案·全市场阈值=沪深 80%", (
+        pa_om["2026-09-30"].universe,
+        pa_mod.Top10Stat("floatholders", "2026-09-30", complete=True,
+                         shsz_stocks=4).is_full_market(5),
+        pa_mod.Top10Stat("floatholders", "2026-09-30", complete=True,
+                         shsz_stocks=3).is_full_market(5),
+        pa_mod.Top10Stat("floatholders", "2026-09-30", complete=False,
+                         shsz_stocks=5).is_full_market(5)),
+        (5, True, False, False))
+    check("报告期档案·股票池默认仅在册", (
+        [s.code for s in pa_store.stocks()],
+        [s.code for s in pa_store.stocks(active_only=False)]),
+        (["000001", "000858", "300750", "600000", "600519"],
+         ["000001", "000003", "000858", "300750", "600000", "600519"]))
+
+    # ---- 保存校验 + 落库 ----
+    _pa_dir = _tmp("selfcheck_periods_files")
+    os.makedirs(_pa_dir, exist_ok=True)
+
+    def _pa_file(name, data):
+        p = os.path.join(_pa_dir, name)
+        with open(p, "wb") as fh:
+            fh.write(data)
+        return p
+
+    pa_f1 = _pa_file("茅台2026三季报.pdf", b"%PDF-1.4" * 100)   # 800 B → 三季报
+    pa_f2 = _pa_file("调研公告.txt", b"x" * 2048)               # 2048 B → 公告
+
+    def _pa_save_err(**kw):
+        try:
+            pa_store.save_archive("600519", "2026-09-30", **kw)
+        except pa_mod.PeriodArchiveError as exc:
+            return str(exc)
+        return ""
+
+    check("报告期档案·空档案不保存", _pa_save_err(),
+          "空档案不保存（至少填结论 / 标签 / 备注 / 文件 / 链接 之一）")
+    check("报告期档案·未知结论拒绝", _pa_save_err(conclusion="xx"), "未知核对结论：xx")
+    check("报告期档案·备注超长拒绝", _pa_save_err(memo="x" * 2001), "备注过长（≤2000 字）")
+    check("报告期档案·相对路径拒绝", _pa_save_err(files=[{"path": "rel/a.pdf"}]),
+          "文件路径必须是绝对路径：rel/a.pdf")
+    check("报告期档案·文件标题超长拒绝",
+          _pa_save_err(files=[{"path": pa_f1, "title": "x" * 121}]), "文件标题过长（≤120 字）")
+    check("报告期档案·未知文件类别拒绝",
+          _pa_save_err(files=[{"path": pa_f1, "doc_type": "zzz"}]), "未知文件类别：zzz")
+    check("报告期档案·非法链接拒绝", _pa_save_err(links=[{"url": "javascript:alert(1)"}]),
+          "只支持 http/https 链接")
+    check("报告期档案·条目日期非法拒绝",
+          _pa_save_err(links=[{"url": "https://x.com", "pub_date": "2026/13/40"}]),
+          "日期格式无效：2026/13/40（应为 YYYY-MM-DD，可留空）")
+    try:
+        pa_store.save_archive("999999", "2026-09-30", conclusion="ok")
+        _pa_bad_stock = ""
+    except pa_mod.PeriodArchiveError as exc:
+        _pa_bad_stock = str(exc)
+    try:
+        pa_store.save_archive("600519", "2020-03-31", conclusion="ok")
+        _pa_bad_period = ""
+    except pa_mod.PeriodArchiveError as exc:
+        _pa_bad_period = str(exc)
+    check("报告期档案·股票不在 dim_stock 拒绝", _pa_bad_stock, "股票代码不在 dim_stock：999999")
+    check("报告期档案·报告期不在 dim_report_period 拒绝", _pa_bad_period,
+          "报告期不在 dim_report_period：2020-03-31")
+    check("报告期档案·校验失败不落库", (
+        pa_store.archives("2026-09-30"), pa_store.overview()[1].attachment_text), ([], "—"))
+
+    pa_r1 = pa_store.save_archive(
+        "600519", "2026-09-30", conclusion="ok", tags=["已读", "关键期"], memo="三季报已核对，营收…",
+        files=[{"path": pa_f1}, {"path": pa_f2, "doc_type": "announcement", "title": "调研公告"}],
+        links=[{"url": "https://static.cninfo.com.cn/a/1.PDF", "link_type": "cninfo",
+                "title": "2026 三季报公告"},
+               {"url": "https://example.com/report", "link_type": "research"}])
+    check("报告期档案·保存结果", (pa_r1.files, pa_r1.links, pa_r1.created, pa_r1.skipped_files,
+                                  pa_r1.skipped_links, pa_r1.summary),
+          (2, 2, True, 0, 0, "600519 · 2026-09-30：文件 2 · 链接 2"))
+    pa_det = pa_store.archive("600519", "2026-09-30")
+    check("报告期档案·文件条目元信息（类别/扩展名/大小）", [
+        (f.title, f.doc_type, f.ext, f.size_bytes, f.exists) for f in pa_det.files],
+        [("茅台2026三季报", "q3", "pdf", 800, True), ("调研公告", "announcement", "txt", 2048, True)])
+    check("报告期档案·链接默认标题与类型", [
+        (l.title, l.link_type, l.link_type_label) for l in pa_det.links],
+        [("2026 三季报公告", "cninfo", "巨潮"),
+         ("example.com · report", "research", "券商研报")])
+    check("报告期档案·备注/标签/结论回读",
+          (pa_det.conclusion, pa_det.tags, pa_det.memo, pa_det.name),
+          ("ok", ["已读", "关键期"], "三季报已核对，营收…", "贵州茅台"))
+    check("报告期档案·storage 恒 linked（P1 托管预留不启用）",
+          {f.storage for f in pa_det.files}, {"linked"})
+
+    pa_r2 = pa_store.save_archive("000858", "2026-09-30", conclusion="doubt", tags="待读")
+    check("报告期档案·仅备注档案", (pa_r2.created, pa_r2.files, pa_r2.links), (True, 0, 0))
+    check("报告期档案·附件列文案（多条目 2+2 / 仅备注 注 / 无 —）", (
+        [o.attachment_text for o in pa_store.overview()],
+        [o.attachment_text for o in pa_store.overview("000858")]),
+        (["—", "2+2", "—", "—", "—"], ["—", "注", "—", "—", "—"]))
+    check("报告期档案·本期档案列表（更新时间降序·同刻按代码）",
+          [(a.ts_code, a.name, a.conclusion_label, a.file_count, a.link_count, a.tags)
+           for a in pa_store.archives("2026-09-30")],
+          [("000858", "五粮液", "存疑", 0, 0, "待读"),
+           ("600519", "贵州茅台", "一致", 2, 2, "已读,关键期")])
+    check("报告期档案·关键词搜索（名称 / 文件标题）", (
+        [a.ts_code for a in pa_store.archives("2026-09-30", keyword="茅台")],
+        [a.ts_code for a in pa_store.archives("2026-09-30", keyword="调研公告")]),
+        (["600519"], ["600519"]))
+
+    pa_r3 = pa_store.save_archive(
+        "000001", "2026-09-30", conclusion="revised", memo="待核对",
+        files=[{"path": pa_f1}, {"path": pa_f1}],
+        links=[{"url": "https://example.com/x"}, {"url": "https://example.com/x"}])
+    check("报告期档案·同股同期重复文件/链接去重计数",
+          (pa_r3.files, pa_r3.skipped_files, pa_r3.links, pa_r3.skipped_links), (1, 1, 1, 1))
+    pa_del = pa_store.delete_archive("000001", "2026-09-30")
+    check("报告期档案·删除档案级联 3 表",
+          (pa_del.note, pa_del.files, pa_del.links, pa_del.total), (1, 1, 1, 3))
+    check("报告期档案·删除只删登记不删磁盘文件",
+          (os.path.exists(pa_f1), pa_store.archive("000001", "2026-09-30"),
+           pa_store.delete_archive("000001", "2026-09-30").total), (True, None, 0))
+
+    pa_det = pa_store.archive("600519", "2026-09-30")
+    check("报告期档案·移除单个文件登记", (
+        pa_store.remove_file(pa_det.files[0].id, "600519", "2026-09-30"),
+        pa_store.remove_file(pa_det.files[0].id, "600519", "2026-09-30")), (True, False))
+    check("报告期档案·移除单个链接登记", (
+        pa_store.remove_link(pa_det.links[1].id, "600519", "2026-09-30"),
+        pa_store.remove_link(pa_det.links[1].id, "600519", "2026-09-30")), (True, False))
+    pa_det = pa_store.archive("600519", "2026-09-30")
+    check("报告期档案·移除后剩余条目", (
+        [f.path for f in pa_det.files], [l.url for l in pa_det.links]),
+        ([os.path.normpath(pa_f2)], ["https://static.cninfo.com.cn/a/1.PDF"]))
+    check("报告期档案·移除后附件文案 1+1", pa_store.overview()[1].attachment_text, "1+1")
+
+    # ---- 页面：期次总览表 + 三 Tab + 筛选 + 导出 + 打开/移除 ----
+    pa_page = periods_page_mod.PeriodsPage(store=pa_store)
+    check("报告期管理页·期次表行数/默认选中最近有数据期", (
+        pa_page.period_model.rowCount(), pa_page._selected_end, pa_page._selected_code),
+        (5, "2026-09-30", "000858"))
+    check("报告期管理页·档案列表", [a.ts_code for a in pa_page._archives],
+          ["000858", "600519"])
+    check("报告期管理页·摘要条", pa_page.lb_summary.text(),
+          "2026-09-30 · 三季报 · 法定截止 2026-10-31 · 户数 稳定 · 十流 全市场 · 十股 全市场")
+    check("报告期管理页·标题计数与范围", (pa_page.lb_stat.text(), pa_page.lb_scope.text()),
+          ("共 5 期 · 有档案 1 期 · 本期档案 2 只", "本期档案 2 只 · 文件 1 · 链接 1"))
+    check("报告期管理页·初始提示", (pa_page.lb_hint.objectName(), pa_page.lb_hint.text()),
+          ("hint", "已读取 5 期 · 有档案 1 期 · 本期档案 2 只"))
+    check("报告期管理页·底部口径说明", pa_page.lb_footer.text(),
+          periods_page_mod.FOOTER_TEXT)
+    check("报告期管理页·状态栏载荷", pa_page.status_payload(),
+          {"label": "报告期", "snap_at": "", "rows": 5, "hits": 5, "criteria": "", "unit": "期"})
+    check("报告期管理页·仅备注档案明细空态", (
+        pa_page.detail_model.rowCount(), pa_page.detail_table.empty_text),
+        (0, "该档案暂无文件或链接（仅结论 / 标签 / 备注）"))
+
+    def _pa_grid(model, r):
+        return [model.data(model.index(r, c)) for c in range(model.columnCount())]
+
+    check("报告期管理页·覆盖 Tab 三行", (
+        pa_page.coverage_model.rowCount(),
+        _pa_grid(pa_page.coverage_model, 0),
+        _pa_grid(pa_page.coverage_model, 1),
+        _pa_grid(pa_page.coverage_model, 2)),
+        (3,
+         ["股东户数", "已稳定", "沪深 5 只", "400", "2", "1", "1", "2026-10-28",
+          "2026-10-29 10:00:00", "3"],
+         ["十大流通股东", "全市场", "沪深 4 只", "40", "1", "0", "—", "2026-10-28",
+          "2026-10-29 11:00:00", "9"],
+         ["十大股东", "全市场", "沪深 4 只", "40", "1", "0", "—", "2026-10-28",
+          "2026-10-29 11:00:00", "9"]))
+    check("报告期管理页·修订 Tab（只读 holder_num_revision）", (
+        pa_page.rev_model.rowCount(),
+        [pa_page.rev_model.data(pa_page.rev_model.index(0, c)) for c in range(8)],
+        pa_page.rev_info.text()),
+        (1,
+         [1, "600519", "2026-10-25", "100,000", "2026-10-28", "100,200", "数值修订",
+          "2026-10-29 10:05:00"],
+         "2026-09-30 · 共 1 条值变更记录（空值补数 / 数值修订 / 同日冲突；同值重复公告不记）"))
+
+    check("报告期管理页·选中有条目档案", pa_page.select_archive("600519"), True)
+    check("报告期管理页·明细表（文件+链接合并）",
+          [_pa_grid(pa_page.detail_model, i) for i in range(pa_page.detail_model.rowCount())],
+          [["文件", "公告", "调研公告", "—", "正常", "2.0 KB"],
+           ["链接", "巨潮", "2026 三季报公告", "—", "已登记", "static.cninfo.com.cn"]])
+    check("报告期管理页·明细标题", pa_page.lb_detail_title.text(),
+          "条目明细 · 600519 贵州茅台（文件 1 · 链接 1）")
+
+    # 筛选：状态 / 年份 / 类型 / 股票 / 仅有档案
+    pa_page.cb_status.setCurrentIndex(pa_page.cb_status.findData("complete"))
+    check("报告期管理页·状态筛选·齐备", (
+        pa_page.period_model.rowCount(), pa_page.status_payload()["hits"],
+        pa_page.status_payload()["criteria"]), (1, 1, "状态 齐备"))
+    pa_page.cb_status.setCurrentIndex(pa_page.cb_status.findData("gap"))
+    check("报告期管理页·状态筛选·有缺口", (
+        pa_page.period_model.rowCount(),
+        [pa_page.period_model.row_at(i).end_date for i in range(pa_page.period_model.rowCount())]),
+        (2, ["2026-06-30", "2024-12-31"]))
+    pa_page.cb_status.setCurrentIndex(pa_page.cb_status.findData("archive"))
+    check("报告期管理页·状态筛选·有档案", (
+        pa_page.period_model.rowCount(),
+        [pa_page.period_model.row_at(i).end_date for i in range(pa_page.period_model.rowCount())]),
+        (1, ["2026-09-30"]))
+    pa_page.cb_status.setCurrentIndex(pa_page.cb_status.findData(""))
+    pa_page.cb_year.setCurrentIndex(pa_page.cb_year.findData("2026"))
+    check("报告期管理页·年份筛选 2026", pa_page.period_model.rowCount(), 3)
+    pa_page.cb_year.setCurrentIndex(pa_page.cb_year.findData(""))
+    pa_page.cb_kind.setCurrentIndex(pa_page.cb_kind.findData("FY"))
+    check("报告期管理页·类型筛选·年报", (
+        pa_page.period_model.rowCount(),
+        [pa_page.period_model.row_at(i).end_date for i in range(pa_page.period_model.rowCount())]),
+        (2, ["2026-12-31", "2024-12-31"]))
+    pa_page.cb_kind.setCurrentIndex(pa_page.cb_kind.findData(""))
+    check("报告期管理页·恢复全量并回选期次", (
+        pa_page.period_model.rowCount(), pa_page.select_period("2026-09-30")), (5, True))
+
+    pa_page.ed_stock.setText("600")
+    check("报告期管理页·股票筛选·多只候选", (
+        pa_page.period_model.rowCount(), pa_page.lb_hint.objectName(), pa_page.lb_hint.text()),
+        (0, "warnHint", "匹配到多只股票（600）· 请补全代码或名称"))
+    check("报告期管理页·无期时不建档案", (
+        pa_page.btn_new.isEnabled(), pa_page.btn_export.isEnabled(),
+        pa_page._on_new_archive(), pa_page.lb_hint.text()),
+        (False, False, False, "请先在左侧选择报告期"))
+    pa_page.ed_stock.setText("不存在的股票")
+    check("报告期管理页·股票筛选·无此股", (
+        pa_page.period_model.rowCount(), pa_page.lb_hint.objectName(), pa_page.lb_hint.text()),
+        (0, "warnHint", "未找到在册股票：不存在的股票"))
+    pa_page.ed_stock.setText("茅台")
+    check("报告期管理页·股票筛选·唯一命中只看其有档案期", (
+        pa_page.period_model.rowCount(), pa_page.period_model.row_at(0).end_date,
+        pa_page.period_model.data(pa_page.period_model.index(0, 5)), pa_page.lb_scope.text()),
+        (1, "2026-09-30", "1+1", "命中档案 1 只 · 文件 1 · 链接 1"))
+    pa_page.ed_stock.setText("000858")
+    check("报告期管理页·股票筛选·仅备注股附件列=注", (
+        pa_page.period_model.rowCount(),
+        pa_page.period_model.data(pa_page.period_model.index(0, 5)), pa_page.lb_scope.text()),
+        (1, "注", "命中档案 1 只 · 文件 0 · 链接 0"))
+    pa_page.ed_stock.setText("")
+    check("报告期管理页·清空股票筛选恢复 5 期", pa_page.period_model.rowCount(), 5)
+    pa_page.chk_archive.setChecked(True)
+    check("报告期管理页·仅有档案筛出 1 期", (
+        pa_page.period_model.rowCount(), pa_page.status_payload()["criteria"]),
+        (1, "仅有档案"))
+    pa_page.chk_archive.setChecked(False)
+    pa_page.select_period("2026-09-30")
+
+    # 搜索 / 排序
+    pa_page.ed_search.setText("不存在xyz")
+    check("报告期管理页·档案搜索无命中", (
+        pa_page.archive_model.rowCount(), "无匹配档案" in pa_page.archive_table.empty_text,
+        pa_page.detail_model.rowCount()), (0, True, 0))
+    pa_page.ed_search.setText("茅台")
+    check("报告期管理页·档案搜索命中", [a.ts_code for a in pa_page._archives], ["600519"])
+    pa_page.ed_search.setText("")
+    check("报告期管理页·清空搜索恢复全量", sorted(a.ts_code for a in pa_page._archives),
+          ["000858", "600519"])
+    pa_page._on_archive_header(3)   # 「文件」列：默认降序（1 文件在前）
+    check("报告期管理页·表头排序·文件降序", [a.ts_code for a in pa_page._archives],
+          ["600519", "000858"])
+    pa_page._on_archive_header(3)   # 再点一次 → 升序
+    check("报告期管理页·表头排序·文件升序", [a.ts_code for a in pa_page._archives],
+          ["000858", "600519"])
+
+    # 导出 CSV（明细级）
+    pa_csv = os.path.join(_pa_dir, "export.csv")
+    pa_out = pa_page.export_csv(pa_csv)
+    with open(pa_csv, "rb") as _fh:
+        _pa_rawcsv = _fh.read()
+    _pa_csvrows = list(csv.reader(_pa_rawcsv.decode("utf-8-sig").splitlines()))
+    check("报告期管理页·导出 CSV 路径与 UTF-8 BOM", (
+        pa_out == pa_csv, _pa_rawcsv.startswith(b"\xef\xbb\xbf")), (True, True))
+    check("报告期管理页·导出表头 16 列与明细行数（备注 1 + 文件 1 + 链接 1）", (
+        _pa_csvrows[0], len(_pa_csvrows)),
+        (["报告期", "代码", "名称", "核对结论", "标签", "备注", "条目类型", "类别", "标题",
+          "日期", "状态", "路径 / URL", "条目备注", "存储方式", "托管路径", "研报要点"], 4))
+    check("报告期管理页·导出条目类型/状态列与提示", (
+        [_r[6] for _r in _pa_csvrows[1:]], [_r[10] for _r in _pa_csvrows[1:]],
+        pa_page.lb_hint.text() == f"已导出 3 行 → {pa_csv}"),
+        (["备注", "文件", "链接"], ["—", "正常", "已登记"], True))
+
+    # 文件缺失：标缺失 / 打开只提示不删登记 / 移除只删登记
+    os.remove(pa_f2)
+    pa_page.select_archive("600519")
+    check("报告期管理页·文件缺失标缺失且大小置—",
+          _pa_grid(pa_page.detail_model, 0), ["文件", "公告", "调研公告", "—", "缺失", "—"])
+    _pa_missing_item = pa_page._detail_items[0]
+    _pa_open_ok = pa_page.open_detail_item(_pa_missing_item)
+    check("报告期管理页·打开缺失文件只提示不删登记", (
+        _pa_open_ok, pa_page.lb_hint.objectName(),
+        "文件不存在（可能已移动）" in pa_page.lb_hint.text(),
+        os.path.normpath(pa_f2) in pa_page.lb_hint.toolTip()),
+        (False, "warnHint", True, True))
+    check("报告期管理页·移除登记（只删登记，不删磁盘文件）", (
+        pa_page._remove_detail_item(_pa_missing_item), pa_page.lb_hint.objectName(),
+        pa_page.lb_hint.text()), (True, "hint", "已移除登记（只删登记，不删磁盘文件）"))
+    check("报告期管理页·移除后档案表与明细联动", (
+        [(a.ts_code, a.file_count, a.link_count) for a in pa_page._archives],
+        pa_page._selected_code, pa_page.detail_model.rowCount()),
+        ([("000858", 0, 0), ("600519", 0, 1)], "600519", 1))
+
+    _pa_clip = QApplication.clipboard()
+    if _pa_clip is not None:
+        _pa_cp = (pa_page._copy_period(), _pa_clip.text())
+        _pa_cc = (pa_page._copy_code("600519"), _pa_clip.text())
+        check("报告期管理页·复制报告期/复制代码", (_pa_cp, _pa_cc),
+              ((True, "2026-09-30"), (True, "600519")))
+
+    pa_page.select_archive("000858")
+    check("报告期管理页·删除档案（只删登记）", (
+        pa_page.delete_archive(), pa_page.lb_hint.text(),
+        pa_store.archive("000858", "2026-09-30"), len(pa_page._archives)),
+        (True, "已删除 000858 · 2026-09-30 的档案（只删登记，不删磁盘文件；共 1 条记录）",
+         None, 1))
+
+    pa_page.select_period("2026-06-30")
+    check("报告期管理页·缺口在摘要条显式列出", pa_page.lb_summary.text(),
+          "2026-06-30 · 半年报 · 法定截止 2026-08-31 · 户数 稳定 · 十流 全市场 · 十股 未填 · "
+          "待补：十大股东未回填")
+    check("报告期管理页·空档案期次", (
+        pa_page.archive_model.rowCount(), pa_page.archive_table.empty_text,
+        pa_page.lb_scope.text(), pa_page.btn_export.isEnabled(), pa_page.btn_export.toolTip(),
+        pa_page.btn_new.isEnabled()),
+        (0, "本期暂无档案 · 点【+ 新建档案】挂 文件 / 链接 / 备注",
+         "本期档案 0 只 · 文件 0 · 链接 0", False, "本期没有可导出的内容", True))
+    check("报告期管理页·空期导出早退", (
+        pa_page.export_csv(os.path.join(_pa_dir, "empty.csv")), pa_page.lb_hint.text()),
+        ("", "本期没有可导出的内容"))
+
+    # ---- 弹窗：新建 / 校验 / 文件链接标签备注 / 保存 / 编辑态 / dirty ----
+    pa_f3 = _pa_file("dlg公告.md", "# note".encode("utf-8"))
+    pa_f4 = _pa_file("dlg_d4.pdf", b"%PDF-1.4" + b"0" * 1500)
+    pa_dlg = pa_dlg_mod.ArchiveDialog(pa_store, "2026-09-30", stocks=pa_store.stocks())
+    check("档案弹窗·新建态标题/未脏/预置标签", (
+        pa_dlg.windowTitle(), pa_dlg.is_dirty(), list(pa_dlg.tag_btns)),
+        ("新建档案 · 2026-09-30", False, ["已读", "待读", "有更正", "关键期"]))
+    check("档案弹窗·未选股票不保存", (
+        pa_dlg.save(), pa_dlg.lb_hint.objectName(), pa_dlg.lb_hint.text()),
+        (False, "errorHint", "请先选择股票（输入代码或名称片段后从候选选择）"))
+    check("档案弹窗·选股", (pa_dlg.select_stock("600000"), pa_dlg.ts_code, pa_dlg.is_dirty()),
+          (True, "600000", False))
+    check("档案弹窗·空档案不保存", (
+        pa_dlg.save(), pa_dlg.lb_hint.objectName(), pa_dlg.lb_hint.text()),
+        (False, "errorHint", "空档案不保存（至少填结论 / 标签 / 备注 / 文件 / 链接 之一）"))
+    check("档案弹窗·添加文件（不存在跳过并提示）", (
+        pa_dlg.add_paths([pa_f3, os.path.join(_pa_dir, "no_such.pdf")]),
+        pa_dlg.lb_hint.objectName(), pa_dlg.lb_hint.text()),
+        (1, "warnHint", "已添加 1 个文件；已跳过 1 个：文件不存在（可能已移动）"))
+    check("档案弹窗·重复添加同一文件跳过", (
+        pa_dlg.add_paths([pa_f3]), pa_dlg.lb_hint.objectName(), pa_dlg.lb_hint.text()),
+        (0, "warnHint", "已跳过 1 个：该期该股已登记过这个文件，已跳过"))
+    check("档案弹窗·非 http/https 链接拒绝", (
+        pa_dlg.add_link("javascript:alert(1)"), pa_dlg.lb_hint.objectName(),
+        pa_dlg.lb_hint.text()), (False, "errorHint", "只支持 http/https 链接"))
+    check("档案弹窗·添加链接（默认标题=主机·尾段）", (
+        pa_dlg.add_link("https://www.sse.com.cn/600000/notice/123.html"),
+        [(l.title, l.link_type) for l in pa_dlg.links]),
+        (True, [("www.sse.com.cn · 123.html", "announcement")]))
+    check("档案弹窗·重复链接跳过", (
+        pa_dlg.add_link("https://www.sse.com.cn/600000/notice/123.html"),
+        pa_dlg.lb_hint.objectName(), pa_dlg.lb_hint.text()),
+        (False, "warnHint", "该期该股已登记过这个链接，已跳过"))
+    pa_dlg.tag_btns["关键期"].click()
+    pa_dlg.tag_btns["关键期"].click()
+    check("档案弹窗·预置标签 chip 点击增删", list(pa_dlg.tags), [])
+    pa_dlg.ed_tag.setText("自选")
+    pa_dlg._on_add_tag()
+    check("档案弹窗·自定义标签（chip 样式）", (
+        list(pa_dlg.tags), "自选" in pa_dlg.tag_btns,
+        pa_dlg.tag_btns["自选"].objectName(), pa_dlg.tag_btns["已读"].objectName()),
+        (["自选"], True, "chip", "chip"))
+    pa_dlg.ed_tag.setText("")
+    pa_dlg._on_add_tag()
+    check("档案弹窗·空标签忽略", list(pa_dlg.tags), ["自选"])
+    pa_dlg.cb_conclusion.setCurrentIndex(pa_dlg.cb_conclusion.findData("revised"))
+    pa_dlg.ed_memo.setPlainText("x" * 2005)
+    check("档案弹窗·备注 2000 字上限截断", (
+        len(pa_dlg.ed_memo.toPlainText()), pa_dlg.lb_count.text(),
+        pa_dlg.lb_hint.objectName(), "备注最多 2000 字" in pa_dlg.lb_hint.text()),
+        (2000, "2000/2000", "warnHint", True))
+    check("档案弹窗·保存成功", (
+        pa_dlg.save(), pa_dlg.saved, pa_dlg.last_result.summary, pa_dlg.windowTitle(),
+        pa_dlg.btn_save.objectName()),
+        (True, True, "600000 · 2026-09-30：文件 1 · 链接 1",
+         "编辑档案 · 600000 浦发银行 · 2026-09-30", "primary"))
+    pa_det2 = pa_store.archive("600000", "2026-09-30")
+    check("档案弹窗·保存后落库内容", (
+        pa_det2.conclusion, pa_det2.tags, len(pa_det2.memo),
+        [(f.title, f.doc_type, f.ext) for f in pa_det2.files],
+        [(l.title, l.link_type) for l in pa_det2.links]),
+        ("revised", ["自选"], 2000, [("dlg公告", "announcement", "md")],
+         [("www.sse.com.cn · 123.html", "announcement")]))
+
+    pa_dlg2 = pa_dlg_mod.ArchiveDialog(pa_store, "2026-09-30", ts_code="600519",
+                                       stocks=pa_store.stocks())
+    check("档案弹窗·编辑态（选股锁死/不脏/载入条目）", (
+        pa_dlg2.windowTitle(), pa_dlg2.cb_stock.isEnabled(), pa_dlg2.is_dirty(),
+        len(pa_dlg2.files), len(pa_dlg2.links)),
+        ("编辑档案 · 600519 贵州茅台 · 2026-09-30", False, False, 0, 1))
+    check("档案弹窗·编辑态添加文件后变脏", (
+        pa_dlg2.add_paths([pa_f4]), pa_dlg2.is_dirty(), pa_dlg2.lb_hint.text()),
+        (1, True, "已添加 1 个文件（仅登记路径，不复制）"))
+    pa_dlg2._remove_file(0)
+    check("档案弹窗·移除待保存文件回到基准不脏", (len(pa_dlg2.files), pa_dlg2.is_dirty()),
+          (0, False))
+    pa_dlg2.cb_conclusion.setCurrentIndex(pa_dlg2.cb_conclusion.findData("doubt"))
+    check("档案弹窗·改结论变脏（标题加 *）", (
+        pa_dlg2.is_dirty(), pa_dlg2.windowTitle().startswith("* ")), (True, True))
+    pa_dlg2.cb_conclusion.setCurrentIndex(pa_dlg2.cb_conclusion.findData("ok"))
+    check("档案弹窗·改回原值不脏", (
+        pa_dlg2.is_dirty(), pa_dlg2.windowTitle().startswith("* ")), (False, False))
+    check("档案弹窗·编辑态重复链接跳过", (
+        pa_dlg2.add_link("https://static.cninfo.com.cn/a/1.PDF"),
+        pa_dlg2.lb_hint.objectName(), pa_dlg2.lb_hint.text()),
+        (False, "warnHint", "该期该股已登记过这个链接，已跳过"))
+    pa_dlg2.cb_conclusion.setCurrentIndex(pa_dlg2.cb_conclusion.findData("doubt"))
+    pa_dlg2.reject()
+    check("档案弹窗·脏态取消经确认后关闭且未落库", (
+        pa_dlg2._force_close, pa_store.archive("600519", "2026-09-30").conclusion,
+        pa_dlg2.isVisible()), (True, "ok", False))
+
+    pa_dlg3 = pa_dlg_mod.ArchiveDialog(pa_store, "2026-09-30", stocks=pa_store.stocks())
+    pa_dlg4 = pa_dlg_mod.ArchiveDialog(pa_store, "2026-09-30", stocks=pa_store.stocks())
+    check("档案弹窗·不在册股票拒绝", (
+        pa_dlg4.select_stock("999999"), pa_dlg4.lb_hint.objectName(), pa_dlg4.lb_hint.text()),
+        (False, "errorHint", "股票代码不在 dim_stock（在册股）：999999"))
+    check("档案弹窗·选到已有档案的股票转入编辑态", (
+        pa_dlg3.select_stock("600000"), pa_dlg3.ts_code, pa_dlg3._edit_mode,
+        pa_dlg3.cb_stock.isEnabled(), pa_dlg3.windowTitle()),
+        (True, "600000", True, False, "编辑档案 · 600000 浦发银行 · 2026-09-30"))
+    pa_dlg4.cb_stock.setEditText("贵州茅台")
+    _pa_by_name = pa_dlg4._code_from_combo()
+    pa_dlg4.cb_stock.setEditText("300750 宁德时代")
+    check("档案弹窗·候选框解析（全名→代码 / 代码 名称→代码）", (
+        _pa_by_name, pa_dlg4._code_from_combo()), ("600519", "300750"))
+
+    check("报告期档案·打开缺失文件只返回提示",
+          pa_dlg_mod.open_local_path(os.path.join(_pa_dir, "nope.pdf")),
+          (False, f"文件不存在（可能已移动）：{os.path.join(_pa_dir, 'nope.pdf')}"))
+    check("报告期档案·打开链接前再次校验白名单",
+          pa_dlg_mod.open_external_url("javascript:alert(1)"), (False, "只支持 http/https 链接"))
+
+    # ---- 旧表只读守门：全程行数未变、dim_report_period.note 未改 ----
+    _pa_con = sqlite3.connect(_pa_db)
+    check("报告期档案·旧表行数全程未变", [
+        _pa_con.execute(f"SELECT COUNT(*) FROM {_t}").fetchone()[0]
+        for _t in ("holder_period_stat", "top10_period_stat", "dim_report_period",
+                   "holder_num_revision", "dim_stock")], [4, 4, 5, 1, 6])
+    check("报告期档案·dim_report_period.note 未改",
+          _pa_con.execute("SELECT COUNT(*) FROM dim_report_period WHERE note<>''").fetchone()[0],
+          0)
+    check("报告期档案·档案只落在 3 张新表", (
+        _pa_con.execute("SELECT COUNT(*) FROM period_note").fetchone()[0],
+        _pa_con.execute("SELECT COUNT(*) FROM period_file").fetchone()[0],
+        _pa_con.execute("SELECT COUNT(*) FROM period_link").fetchone()[0]), (2, 1, 2))
+    _pa_con.close()
+
+    pa_dlg.deleteLater()
+    pa_dlg2.deleteLater()
+    pa_dlg3.deleteLater()
+    pa_dlg4.deleteLater()
+    pa_page.deleteLater()
+    app.processEvents()
+
+    # ==== 11.9) 报告期档案 A 组（托管副本 / 体检 / 批量导入 / 去重）docs/44 ====
+    # 全部落临时库 + 临时 hosted_root；阈值类临时改模块常量（try/finally 还原）；
+    # 确认框录制用局部 _FakeMB（只在本段临时替换 pa_dlg_mod / periods_page_mod 的 QMessageBox）。
+    import hashlib as _hashlib
+    import re as _re
+    import ui.period_check_worker as pcw_mod
+    _a2_repo = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+    _a2_tmp_rf = os.path.join(tempfile.gettempdir(), "report_files")
+    _a2_tmp_rf_before = os.path.exists(_a2_tmp_rf)
+
+    _a2_db = _tmp("selfcheck_periods_a.db")
+    for _ext in ("", "-wal", "-shm"):
+        if os.path.exists(_a2_db + _ext):
+            os.remove(_a2_db + _ext)
+    _HStoreRoute(_a2_db).ensure_schema()
+    top10_mod.Top10Store(_a2_db).ensure_schema()
+    _a2_con = sqlite3.connect(_a2_db)
+    _a2_con.executescript(
+        "CREATE TABLE IF NOT EXISTS dim_stock ("
+        "code TEXT PRIMARY KEY, name TEXT, exchange TEXT, first_seen TEXT, last_seen TEXT, "
+        "active INTEGER DEFAULT 1, list_date TEXT, delist_date TEXT, list_status TEXT);"
+        "DELETE FROM dim_stock; DELETE FROM dim_report_period; DELETE FROM holder_period_stat;"
+        "DELETE FROM top10_period_stat; DELETE FROM holder_num_revision;"
+    )
+    for _c, _n, _e in (("600519", "贵州茅台", "SH"), ("000858", "五粮液", "SZ"),
+                       ("300750", "宁德时代", "SZ"), ("000001", "平安银行", "SZ")):
+        _a2_con.execute(
+            "INSERT INTO dim_stock(code,name,exchange,active,list_status) VALUES (?,?,?,1,'L')",
+            (_c, _n, _e))
+    for _e, _k, _y, _dl in (
+        ("2026-12-31", "FY", 2026, "2027-04-30"),
+        ("2026-09-30", "Q3", 2026, "2026-10-31"),
+        ("2026-06-30", "H1", 2026, "2026-08-31"),
+    ):
+        _a2_con.execute(
+            "INSERT INTO dim_report_period(end_date,kind,fiscal_year,deadline,created_at,note) "
+            "VALUES (?,?,?,?,'2025-01-01 00:00:00','')", (_e, _k, _y, _dl))
+    _a2_con.commit()
+
+    def _a2_old_counts():
+        out = {}
+        for _t in ("dim_stock", "dim_report_period", "holder_period_stat",
+                   "top10_period_stat", "holder_num_revision"):
+            out[_t] = _a2_con.execute(f"SELECT COUNT(*) FROM {_t}").fetchone()[0]
+        return out
+
+    _a2_old_before = _a2_old_counts()
+    _a2_tabs_before = {r[0] for r in _a2_con.execute(
+        "SELECT name FROM sqlite_master WHERE type='table'")}
+    _a2_con.close()
+
+    _a2_hosted = _tmp("selfcheck_report_files_hosted_a")
+    _a2_store = pa_mod.PeriodArchiveStore(
+        _a2_db, now_fn=lambda: "2026-12-20 15:30:00", hosted_root=_a2_hosted
+    )
+    _a2_store.ensure_schema()
+    _a2_con = sqlite3.connect(_a2_db)
+    _a2_tabs_after = {r[0] for r in _a2_con.execute(
+        "SELECT name FROM sqlite_master WHERE type='table'")}
+    _a2_idx_names = sorted(
+        r[0] for r in _a2_con.execute(
+            "SELECT name FROM sqlite_master WHERE type='index' AND tbl_name LIKE 'period_%' "
+            "AND name NOT LIKE 'sqlite_autoindex%'")
+    )
+    _a2_idx_info = [r[2] for r in _a2_con.execute("PRAGMA index_info(idx_period_file_sha)")]
+    _a2_pf_uniq = {r[1]: r[2] for r in _a2_con.execute("PRAGMA index_list(period_file)")}
+    _a2_link_uniq = {r[1]: r[2] for r in _a2_con.execute("PRAGMA index_list(period_link)")}
+    _a2_pf_cols = [r[1] for r in _a2_con.execute("PRAGMA table_info(period_file)") if r[1] != "id"]
+    _a2_con.close()
+    _a2_store.ensure_schema()
+    _a2_store.ensure_schema()
+    _a2_con = sqlite3.connect(_a2_db)
+    _a2_tabs_again = {r[0] for r in _a2_con.execute(
+        "SELECT name FROM sqlite_master WHERE type='table'")}
+    _a2_idx_again = sorted(
+        r[0] for r in _a2_con.execute(
+            "SELECT name FROM sqlite_master WHERE type='index' AND tbl_name LIKE 'period_%' "
+            "AND name NOT LIKE 'sqlite_autoindex%'")
+    )
+    _a2_con.close()
+
+    check("A组·schema·只新增 4 张新表（B3 追加 period_item_log）",
+          sorted(_a2_tabs_after - _a2_tabs_before),
+          ["period_file", "period_item_log", "period_link", "period_note"])
+    check("A组·schema·旧表一张未少", sorted(_a2_tabs_before - _a2_tabs_after), [])
+    check("A组·schema·新表索引 7 个且 idx_period_file_sha 在 sha256 列",
+          (_a2_idx_names, _a2_idx_info),
+          (["idx_period_file_archive", "idx_period_file_sha", "idx_period_link_archive",
+            "idx_period_log_code", "idx_period_log_end",
+            "uq_period_file_path", "uq_period_link_url"], ["sha256"]))
+    check("A组·schema·period_file 16 个数据列名单不变", _a2_pf_cols,
+          ["ts_code", "end_date", "doc_type", "title", "path", "ext", "size_bytes", "mtime",
+           "storage", "hosted_rel", "sha256", "pub_date", "source", "added_at", "updated_at",
+           "note"])
+    check("A组·schema·ensure_schema 连跑两次幂等（表集合/索引集合不变）",
+          (_a2_tabs_again == _a2_tabs_after, _a2_idx_again == _a2_idx_names), (True, True))
+    check("A组·schema·唯一约束（path/url 唯一，idx_period_file_sha 仅普通索引）",
+          (_a2_pf_uniq.get("uq_period_file_path"), _a2_pf_uniq.get("idx_period_file_sha"),
+           _a2_link_uniq.get("uq_period_link_url")),
+          (1, 0, 1))
+
+    # 旧库无 idx_period_file_sha：ensure_schema() 幂等补建、旧行保持
+    _a2_leg = _tmp("selfcheck_periods_a_legacy.db")
+    for _ext in ("", "-wal", "-shm"):
+        if os.path.exists(_a2_leg + _ext):
+            os.remove(_a2_leg + _ext)
+    _a2_leg_con = sqlite3.connect(_a2_leg)
+    _a2_leg_con.executescript(
+        pa_mod.SCHEMA.replace(
+            "CREATE INDEX IF NOT EXISTS idx_period_file_sha ON period_file(sha256);", "")
+    )
+    _a2_leg_con.execute(
+        "INSERT INTO period_file(ts_code,end_date,title,path,sha256) "
+        "VALUES ('600519','2026-09-30','旧行','/x/old.pdf','abc')")
+    _a2_leg_con.commit()
+    _a2_leg_before = [r[0] for r in _a2_leg_con.execute(
+        "SELECT name FROM sqlite_master WHERE type='index' AND name='idx_period_file_sha'")]
+    _a2_leg_con.close()
+    _a2_leg_store = pa_mod.PeriodArchiveStore(
+        _a2_leg, hosted_root=_tmp("selfcheck_report_files_hosted_legacy")
+    )
+    _a2_leg_store.ensure_schema()
+    _a2_leg_con = sqlite3.connect(_a2_leg)
+    _a2_leg_idx = [r[0] for r in _a2_leg_con.execute(
+        "SELECT name FROM sqlite_master WHERE type='index' AND name='idx_period_file_sha'")]
+    _a2_leg_row = _a2_leg_con.execute(
+        "SELECT COUNT(*), MIN(title) FROM period_file").fetchone()
+    _a2_leg_tabs = sorted(r[0] for r in _a2_leg_con.execute(
+        "SELECT name FROM sqlite_master WHERE type='table' AND name LIKE 'period_%'"))
+    _a2_leg_con.close()
+    check("A组·schema·旧库补建 idx_period_file_sha 且旧行/新表保持",
+          (_a2_leg_before, _a2_leg_idx, _a2_leg_row, _a2_leg_tabs),
+          ([], ["idx_period_file_sha"], (1, "旧行"),
+           ["period_file", "period_item_log", "period_link", "period_note"]))
+
+    # ---- 夹具：源文件 / 通用工具 ----
+    _a2_dir = _tmp("selfcheck_periods_a_files")
+    os.makedirs(_a2_dir, exist_ok=True)
+
+    def _a2_file(name, data):
+        p = os.path.join(_a2_dir, name)
+        with open(p, "wb") as fh:
+            fh.write(data)
+        return p
+
+    def _a2_err(fn):
+        try:
+            fn()
+        except pa_mod.PeriodArchiveError as exc:
+            return str(exc)
+        return ""
+
+    def _a2_wipe():
+        c = sqlite3.connect(_a2_db)
+        for t in ("period_note", "period_file", "period_link", "period_item_log"):
+            c.execute(f"DELETE FROM {t}")
+        c.commit()
+        c.close()
+
+    _RealQMB = QMessageBox
+    _mb_state = {"answer": _RealQMB.Yes, "calls": []}
+
+    class _FakeMB:
+        Yes = _RealQMB.Yes
+        No = _RealQMB.No
+        Ok = _RealQMB.Ok
+
+        @staticmethod
+        def question(_parent, title="", body="", buttons=None, default=None):
+            _mb_state["calls"].append((title, body, buttons, default))
+            return _mb_state["answer"]
+
+        @staticmethod
+        def warning(*_a, **_k):
+            return _RealQMB.Ok
+
+        @staticmethod
+        def information(*_a, **_k):
+            return _RealQMB.Ok
+
+    def _a2_ask(answer, fn, *args, **kwargs):
+        _mb_state["answer"] = answer
+        _mb_state["calls"] = []
+        _orig_dlg_mb = pa_dlg_mod.QMessageBox
+        _orig_page_mb = periods_page_mod.QMessageBox
+        pa_dlg_mod.QMessageBox = _FakeMB
+        periods_page_mod.QMessageBox = _FakeMB
+        try:
+            res = fn(*args, **kwargs)
+        finally:
+            pa_dlg_mod.QMessageBox = _orig_dlg_mb
+            periods_page_mod.QMessageBox = _orig_page_mb
+        return res, list(_mb_state["calls"])
+
+    _a2_a = _a2_file("a.pdf", b"%PDF-1.4 aaaa")
+    _a2_a_copy = _a2_file("a_copy.pdf", b"%PDF-1.4 aaaa")
+    _a2_b = _a2_file("b.txt", b"bbb-content")
+    _a2_c = _a2_file("c.pdf", b"%PDF-1.4 c")
+    _a2_q1 = _a2_file("600519_2026年第一季度报告.pdf", b"%PDF-1.4 q1")
+    _a2_q3s = _a2_file("600519_2026年第三季度报告_摘要.pdf", b"%PDF-1.4 q3")
+    _a2_x2025 = _a2_file("x_2025年度报告.pdf", b"%PDF-1.4 x")
+    _a2_ann = _a2_file("2026-04-28公告.pdf", b"%PDF-1.4 ann")
+    _a2_x = _a2_file("a_other_period.pdf", b"%PDF-1.4 aaaa")
+    _digest = _hashlib.sha256(b"%PDF-1.4 aaaa").hexdigest()
+    _digest_b = _hashlib.sha256(b"bbb-content").hexdigest()
+
+    # ---- G2 纯函数：根目录 / 命名 / 哈希 / 路径校验 / 打开目标 / 状态文案 ----
+    check("A组·hosted_root·默认库同级 report_files / override 优先",
+          (pa_mod.resolve_hosted_root(_a2_db),
+           pa_mod.resolve_hosted_root(_a2_db, "/tmp/xyz-hosted")),
+          (Path(_a2_db).resolve().parent / "report_files",
+           Path("/tmp/xyz-hosted").resolve()))
+    check("A组·safe_stem·非法字符→_ / 中文保留 / 空白压缩 / 去首尾点",
+          (pa_mod.safe_stem('a/b:c*d?e"f<g>h|i'), pa_mod.safe_stem("贵州茅台 2026 三季报"),
+           pa_mod.safe_stem("a   b"), pa_mod.safe_stem("  a. ")),
+          ("a_b_c_d_e_f_g_h_i", "贵州茅台 2026 三季报", "a b", "a"))
+    check("A组·safe_stem·截断 60 / 保留名前缀 _ / 空→file",
+          (len(pa_mod.safe_stem("x" * 80)), pa_mod.safe_stem("CON"), pa_mod.safe_stem("con"),
+           pa_mod.safe_stem(""), pa_mod.safe_stem("  . ")),
+          (60, "_CON", "_con", "file", "file"))
+    _sha_ok = "ab12cd34" + "0" * 56
+    check("A组·hosted_rel_for·恒 / 相对且 ext 白名单外→other / 短 sha 抛错",
+          (pa_mod.hosted_rel_for("2026-09-30", "600519", "q3", "标题", "PDF", _sha_ok),
+           pa_mod.hosted_rel_for("2026-09-30", "600519", "q3", "标题", "exe", _sha_ok),
+           _a2_err(lambda: pa_mod.hosted_rel_for(
+               "2026-09-30", "600519", "q3", "标题", "pdf", "abc"))),
+          ("2026-09-30/600519_q3_标题_ab12cd34.pdf",
+           "2026-09-30/600519_q3_标题_ab12cd34.other", "托管指纹无效"))
+    _ha_bad_rels = ("../x", "C:/x", "a/../b", "/abs/x", "")
+    check("A组·hosted_abs·合法路径落根内 / 五类非法一律拒绝",
+          (os.path.normcase(str(pa_mod.hosted_abs("2026-09-30/x.pdf", _a2_hosted)))
+           == os.path.normcase(str(Path(_a2_hosted).resolve() / "2026-09-30" / "x.pdf")),
+           [_a2_err(lambda r=r: pa_mod.hosted_abs(r, _a2_hosted)) for r in _ha_bad_rels]),
+          (True, [f"托管路径非法：{r}" for r in _ha_bad_rels]))
+    check("A组·sha256_file·小文件=hashlib / 超限空 / 不存在空",
+          (pa_mod.sha256_file(_a2_a), pa_mod.sha256_file(_a2_a, limit_bytes=4),
+           pa_mod.sha256_file(os.path.join(_a2_dir, "nope_sha.bin"))),
+          (_digest, "", ""))
+    _a2_probe_dst = os.path.join(_a2_hosted, "probe_copy.bin")
+    _cw_size, _cw_sha = pa_mod.copy_with_sha256(_a2_b, _a2_probe_dst)
+    check("A组·copy_with_sha256·返回 size+sha / 字节一致 / 无 tmp 残留",
+          (_cw_size, _cw_sha, Path(_a2_probe_dst).read_bytes(),
+           [n for n in os.listdir(_a2_hosted) if n.endswith(".tmp")]),
+          (os.path.getsize(_a2_b), _digest_b, b"bbb-content", []))
+    _a2_fail_dst = os.path.join(_a2_hosted, "failprobe", "fail.bin")
+    _orig_replace = os.replace
+
+    def _deny_replace(_src, _dst):
+        raise OSError(28, "No space left on device")
+
+    os.replace = _deny_replace
+    try:
+        _a2_cw_fail = _a2_err(lambda: pa_mod.copy_with_sha256(_a2_b, _a2_fail_dst))
+    finally:
+        os.replace = _orig_replace
+    check("A组·copy_with_sha256·replace 失败→磁盘空间不足且无终文件无 tmp",
+          (_a2_cw_fail, os.path.exists(_a2_fail_dst),
+           os.listdir(os.path.join(_a2_hosted, "failprobe"))),
+          ("磁盘空间不足", False, []))
+    _e_linked_ok = pa_mod.PeriodFile(path=_a2_c)
+    _e_linked_missing = pa_mod.PeriodFile(path=os.path.join(_a2_dir, "absent_2.pdf"))
+    _e_hosted_ok = pa_mod.PeriodFile(path=_a2_b, storage="hosted", hosted_rel="probe_copy.bin")
+    _e_hosted_cm = pa_mod.PeriodFile(path=_a2_b, storage="hosted", hosted_rel="absent_copy.bin")
+    _e_hosted_bad_rel = pa_mod.PeriodFile(path=_a2_b, storage="hosted", hosted_rel="../evil.bin")
+    _rot = [
+        pa_mod.resolve_open_target(_e_linked_ok, _a2_hosted),
+        pa_mod.resolve_open_target(_e_linked_missing, _a2_hosted),
+        pa_mod.resolve_open_target(_e_hosted_ok, _a2_hosted),
+        pa_mod.resolve_open_target(_e_hosted_cm, _a2_hosted),
+        pa_mod.resolve_open_target(
+            pa_mod.PeriodFile(path=os.path.join(_a2_dir, "absent_3.pdf"),
+                              storage="hosted", hosted_rel="absent_copy.bin"),
+            _a2_hosted),
+        pa_mod.resolve_open_target(_e_hosted_bad_rel, _a2_hosted),
+    ]
+    check("A组·resolve_open_target·linked 正常/缺失 / hosted 副本优先",
+          (_rot[0], _rot[1], _rot[2][1], Path(_rot[2][0]) == Path(_a2_probe_dst).resolve()),
+          ((_a2_c, "ok"), ("", "missing"), "ok", True))
+    check("A组·resolve_open_target·副本缺→回退原文件 / 双缺→missing / 非法 rel 不抛",
+          (_rot[3], _rot[4], _rot[5]),
+          ((_a2_b, "copy_missing"), ("", "missing"), (_a2_b, "copy_missing")))
+    check("A组·entry_status·四态文案", [
+        pa_mod.entry_status(e, _a2_hosted) for e in (
+            _e_hosted_ok, _e_linked_ok, _e_hosted_cm, _e_hosted_bad_rel, _e_linked_missing)],
+        [("ok", "正常"), ("ok", "正常"), ("copy_missing", "副本缺失"),
+         ("copy_missing", "副本缺失"), ("missing", "缺失")])
+    check("A组·check_label·hosted ok→托管 / linked ok→正常 / changed→已变更 / 副本缺失",
+          [pa_mod.check_label(*a) for a in (
+              ("ok", "hosted"), ("ok", "linked"), ("changed", "linked"),
+              ("missing", "hosted"), ("copy_missing", "hosted"))],
+          ["托管", "正常", "已变更", "缺失", "副本缺失"])
+    _old_hash_max = pa_mod.HASH_SYNC_MAX_BYTES
+    pa_mod.HASH_SYNC_MAX_BYTES = 4
+    try:
+        _mfe_small = pa_mod.make_file_entry(_a2_a)
+    finally:
+        pa_mod.HASH_SYNC_MAX_BYTES = _old_hash_max
+    _nf_explicit, _ = _a2_store._normalize_files([{"path": _a2_a, "sha256": "f" * 64}])
+    _nf_auto, _ = _a2_store._normalize_files([{"path": _a2_a}])
+    check("A组·指纹·make_file_entry 带 sha / 打阈值后空 / _normalize_files 保留显式、补算空",
+          (pa_mod.make_file_entry(_a2_a).sha256, _mfe_small.sha256,
+           _nf_explicit[0].sha256, _nf_auto[0].sha256),
+          (_digest, "", "f" * 64, _digest))
+
+    # ---- G3 托管落盘：host_file ----
+    _st_before = os.stat(_a2_a)
+    _bytes_before = Path(_a2_a).read_bytes()
+    _g3_res = _a2_store.host_file(_a2_a, "600519", "2026-09-30", doc_type="q3", title="标题", ext="pdf")
+    _g3_res2 = _a2_store.host_file(_a2_a, "600519", "2026-09-30", doc_type="q3", title="标题", ext="pdf")
+    _st_after = os.stat(_a2_a)
+    _g3_rel = f"2026-09-30/600519_q3_标题_{_digest[:8]}.pdf"
+    _g3_copy = _a2_store.hosted_abs(_g3_res.hosted_rel)
+    _g3_mtime_text = time.strftime("%Y-%m-%d %H:%M:%S", time.localtime(_st_before.st_mtime))
+    check("A组·host_file·HostedCopy 与命名 / 副本字节一致",
+          (_g3_res.hosted_rel, _g3_res.sha256, _g3_res.size_bytes, _g3_res.ext,
+           _g3_copy.is_file(), _g3_copy.read_bytes()),
+          (_g3_rel, _digest, os.path.getsize(_a2_a), "pdf", True, _bytes_before))
+    check("A组·host_file·重复托管同 rel / 原文件字节与 mtime_ns 不变 / mtime 文本一致",
+          (_g3_res2.hosted_rel == _g3_res.hosted_rel,
+           Path(_a2_a).read_bytes() == _bytes_before,
+           _st_after.st_mtime_ns == _st_before.st_mtime_ns,
+           _g3_res.mtime == _g3_mtime_text, len(_g3_res.sha256) == 64),
+          (True, True, True, True, True))
+    _g3_c_res = _a2_store.host_file(_a2_c, "600519", "2026-09-30", doc_type="q3", title="标题", ext="pdf")
+    check("A组·host_file·同标题不同内容→rel 不同（sha8 区分）", _g3_c_res.hosted_rel != _g3_res.hosted_rel, True)
+    _old_hash_max = pa_mod.HASH_SYNC_MAX_BYTES
+    pa_mod.HASH_SYNC_MAX_BYTES = 4
+    try:
+        _g3_big = _a2_store.host_file(
+            _a2_q3s, "600519", "2026-09-30", doc_type="q3", title="大文件样本", ext="pdf")
+    finally:
+        pa_mod.HASH_SYNC_MAX_BYTES = _old_hash_max
+    check("A组·host_file·同步哈希阈值不截断托管 sha",
+          _g3_big.sha256 == _hashlib.sha256(Path(_a2_q3s).read_bytes()).hexdigest(), True)
+    check("A组·host_file·源文件不存在→含「源文件不存在」",
+          _a2_err(lambda: _a2_store.host_file(
+              os.path.join(_a2_dir, "host_nope.pdf"), "600519", "2026-09-30")),
+          "源文件不存在（可能已移动）：host_nope.pdf")
+    _old_limit = pa_mod.HOSTED_PATH_LIMIT
+    pa_mod.HOSTED_PATH_LIMIT = 10
+    try:
+        _g3_long = _a2_err(lambda: _a2_store.host_file(
+            _a2_b, "600519", "2026-09-30", doc_type="q3", title="过长", ext="pdf"))
+    finally:
+        pa_mod.HOSTED_PATH_LIMIT = _old_limit
+    check("A组·host_file·路径超限→托管路径过长", _g3_long, "托管路径过长（>10 字符），无法托管")
+    _g3_fail_rel = pa_mod.hosted_rel_for("2026-09-30", "600519", "q3", "失败注入", "pdf", _digest_b)
+    _g3_fail_abs = _a2_store.hosted_abs(_g3_fail_rel)
+    _orig_replace = os.replace
+    os.replace = _deny_replace
+    try:
+        _g3_fail_msg = _a2_err(lambda: _a2_store.host_file(
+            _a2_b, "600519", "2026-09-30", doc_type="q3", title="失败注入", ext="pdf"))
+    finally:
+        os.replace = _orig_replace
+    _g3_dir = os.path.dirname(str(_g3_fail_abs))
+    check("A组·host_file·replace 失败→无终文件无 tmp 残留",
+          (_g3_fail_msg, _g3_fail_abs.exists(),
+           [n for n in os.listdir(_g3_dir) if n.endswith(".tmp")] if os.path.isdir(_g3_dir) else []),
+          ("磁盘空间不足", False, []))
+
+    # ---- G4 去重：find_same_content / 文案 / add_paths 提示 ----
+    _g4_r1 = _a2_store.save_archive(
+        "600519", "2026-09-30", conclusion="ok",
+        files=[{"path": _a2_a}, {"path": _a2_a_copy}])
+    check("A组·去重·同股同期不同路径同内容可保存 2 行", (_g4_r1.files, _g4_r1.skipped_files), (2, 0))
+    _g4_hits_same = _a2_store.find_same_content(
+        _digest, ts_code="600519", end_date="2026-09-30", exclude_paths=[_a2_a])
+    check("A组·find_same_content·同档命中 scope=same 且排除自身",
+          [(h.path, h.scope, h.ts_code, h.end_date, h.title) for h in _g4_hits_same],
+          [(_a2_a_copy, "same", "600519", "2026-09-30", "a_copy")])
+    _g4_r2 = _a2_store.save_archive(
+        "600519", "2026-06-30", conclusion="ok",
+        files=[{"path": _a2_a}, {"path": _a2_x}])
+    _g4_hits_other = _a2_store.find_same_content(
+        _digest, ts_code="600519", end_date="2026-09-30", exclude_paths=[_a2_a, _a2_a_copy])
+    check("A组·find_same_content·跨档命中 scope=other 带代码/期次/标题",
+          [(h.ts_code, h.end_date, h.title, h.scope) for h in _g4_hits_other],
+          [("600519", "2026-06-30", "a_other_period", "other")])
+    check("A组·find_same_content·空 sha→[]",
+          _a2_store.find_same_content("", ts_code="600519", end_date="2026-09-30"), [])
+    _g4_plan_con = sqlite3.connect(_a2_db)
+    _g4_plan_txt = " ".join(
+        str(x) for r in _g4_plan_con.execute(
+            "EXPLAIN QUERY PLAN SELECT ts_code, end_date, title, path FROM period_file "
+            "WHERE sha256=? ORDER BY id LIMIT 3", (_digest,)).fetchall()
+        for x in r)
+    _g4_plan_con.close()
+    check("A组·find_same_content·查询计划走 idx_period_file_sha",
+          "idx_period_file_sha" in _g4_plan_txt, True)
+    _dh_same = pa_mod.DuplicateHit("600519", "2026-09-30", "a_copy", "/x/a_copy.pdf", "same")
+    _dh_other = pa_mod.DuplicateHit("600519", "2026-06-30", "a_other_period", "/x/x.pdf", "other")
+    _dh_other2 = pa_mod.DuplicateHit("000858", "2026-06-30", "b", "/x/b.pdf", "other")
+    check("A组·去重文案·无命中/同档/跨档/多处/合并",
+          (pa_mod.format_duplicate_note([]),
+           pa_mod.format_duplicate_note([_dh_same]),
+           pa_mod.format_duplicate_note([_dh_other]),
+           pa_mod.format_duplicate_note([_dh_other, _dh_other2]),
+           pa_mod.format_duplicate_note([_dh_same, _dh_other])),
+          ("",
+           "内容相同：该期该股已有『a_copy』（路径不同，仍可保存）",
+           "与 600519 · 2026-06-30 的『a_other_period』相同",
+           "与 600519 · 2026-06-30 的『a_other_period』等 2 处相同",
+           "内容相同：该期该股已有『a_copy』（路径不同，仍可保存）；"
+           "与 600519 · 2026-06-30 的『a_other_period』相同"))
+    _a2_new_same = _a2_file("a_new_same.pdf", b"%PDF-1.4 aaaa")
+    _g4_dlg = pa_dlg_mod.ArchiveDialog(
+        _a2_store, "2026-09-30", ts_code="600519", stocks=_a2_store.stocks())
+    _g4_added = _g4_dlg.add_paths([_a2_new_same])
+    check("A组·弹窗 add_paths 去重命中→#warnHint 含内容相同（P0 前缀+去重文案）",
+          (_g4_added, _g4_dlg.lb_hint.objectName(), _g4_dlg.lb_hint.text(),
+           "内容相同" in _g4_dlg.lb_hint.toolTip()),
+          (1, "warnHint",
+           "已添加 1 个文件（仅登记路径，不复制）；内容相同：该期该股已有『a』（路径不同，仍可保存）",
+           True))
+
+    # ---- G5 回收与引用：save/delete/remove/hosted_ref_count/unlink_hosted ----
+    _a2_wipe()
+
+    def _a2_hosted_entry(src, code, end, doc_type, title, ext="pdf"):
+        hc = _a2_store.host_file(src, code, end, doc_type=doc_type, title=title, ext=ext)
+        ent = dataclasses.replace(
+            pa_mod.make_file_entry(src),
+            storage="hosted",
+            hosted_rel=hc.hosted_rel,
+            sha256=hc.sha256,
+            size_bytes=hc.size_bytes,
+            mtime=hc.mtime,
+            title=title,
+            doc_type=doc_type,
+            ext=ext,
+        )
+        return ent, hc
+
+    _g5_a = _a2_file("g5_a.pdf", b"%PDF-1.4 g5-a")
+    _g5_b = _a2_file("g5_b.pdf", b"%PDF-1.4 g5-b")
+    _g5_c = _a2_file("g5_c.pdf", b"%PDF-1.4 g5-c")
+    _g5_ent1, _g5_h1 = _a2_hosted_entry(_g5_a, "600519", "2026-09-30", "q3", "吊销样本")
+    _g5_r1 = _a2_store.save_archive("600519", "2026-09-30", conclusion="ok", files=[_g5_ent1])
+    _g5_copy1 = _a2_store.hosted_abs(_g5_h1.hosted_rel)
+    check("A组·回收·托管条目落库且 hosted_count/ref_count=1",
+          (_g5_r1.files, _a2_store.hosted_count("600519", "2026-09-30"),
+           _a2_store.hosted_ref_count(_g5_h1.hosted_rel)), (1, 1, 1))
+    _g5_del1 = _a2_store.delete_archive("600519", "2026-09-30")
+    check("A组·回收·delete_archive 返回 hosted=1 且 total=note+files",
+          (_g5_del1.note, _g5_del1.files, _g5_del1.hosted, _g5_del1.total), (1, 1, 1, 2))
+    check("A组·回收·删除后副本已删/原文件仍在/行清零",
+          (_g5_copy1.exists(), os.path.exists(_g5_a),
+           _a2_store.archive("600519", "2026-09-30"),
+           _a2_store.hosted_count("600519", "2026-09-30")), (False, True, None, 0))
+    _g5_ent2a, _g5_h2 = _a2_hosted_entry(_g5_b, "600519", "2026-09-30", "q3", "共享样本")
+    _g5_ent2b = dataclasses.replace(
+        pa_mod.make_file_entry(_g5_b), storage="hosted", hosted_rel=_g5_h2.hosted_rel,
+        sha256=_g5_h2.sha256, size_bytes=_g5_h2.size_bytes, mtime=_g5_h2.mtime,
+        title="共享样本", doc_type="q3", ext="pdf")
+    _a2_store.save_archive("600519", "2026-09-30", conclusion="ok", files=[_g5_ent2a])
+    _a2_store.save_archive("000858", "2026-09-30", conclusion="ok", files=[_g5_ent2b])
+    _g5_copy2 = _a2_store.hosted_abs(_g5_h2.hosted_rel)
+    check("A组·回收·hosted_ref_count 全量 2 / 排除自身 1",
+          (_a2_store.hosted_ref_count(_g5_h2.hosted_rel),
+           _a2_store.hosted_ref_count(
+               _g5_h2.hosted_rel, exclude_ts_code="600519", exclude_end_date="2026-09-30")),
+          (2, 1))
+    _g5_del_a = _a2_store.delete_archive("600519", "2026-09-30")
+    _g5_ref_after_a = _a2_store.hosted_ref_count(_g5_h2.hosted_rel)
+    check("A组·回收·两档引用同一 rel→删其一不删副本",
+          (_g5_del_a.hosted, _g5_ref_after_a, _g5_copy2.exists()), (0, 1, True))
+    _g5_del_b = _a2_store.delete_archive("000858", "2026-09-30")
+    check("A组·回收·删其二才回收副本且原文件永在",
+          (_g5_del_b.hosted, _g5_copy2.exists(), os.path.exists(_g5_b)), (1, False, True))
+    _g5_ent3, _g5_h3 = _a2_hosted_entry(_g5_c, "600519", "2026-09-30", "q3", "保留样本")
+    _a2_store.save_archive("600519", "2026-09-30", conclusion="ok", files=[_g5_ent3])
+    _g5_added_at = _a2_store.archive("600519", "2026-09-30").files[0].added_at
+    _g5_copy3 = _a2_store.hosted_abs(_g5_h3.hosted_rel)
+    _g5_r_keep = _a2_store.save_archive(
+        "600519", "2026-09-30", conclusion="doubt", files=[_g5_ent3])
+    _g5_det_keep = _a2_store.archive("600519", "2026-09-30")
+    check("A组·回收·重写保留托管→hosted_removed=0/副本在/added_at 不变",
+          (_g5_r_keep.hosted_removed, _g5_copy3.exists(),
+           _g5_det_keep.files[0].added_at == _g5_added_at, _g5_det_keep.files[0].storage),
+          (0, True, True, "hosted"))
+    _g5_r_drop = _a2_store.save_archive(
+        "600519", "2026-09-30", conclusion="doubt", files=[{"path": _g5_c}])
+    _g5_det_drop = _a2_store.archive("600519", "2026-09-30")
+    check("A组·回收·重写剔除托管→hosted_removed=1/副本删/原文件在/字段回 linked",
+          (_g5_r_drop.hosted_removed, _g5_copy3.exists(), os.path.exists(_g5_c),
+           _g5_det_drop.files[0].storage, _g5_det_drop.files[0].hosted_rel),
+          (1, False, True, "linked", ""))
+    _g5_ent4, _g5_h4 = _a2_hosted_entry(_g5_a, "000001", "2026-09-30", "q3", "移除样本")
+    _a2_store.save_archive("000001", "2026-09-30", conclusion="ok", files=[_g5_ent4])
+    _g5_fid = _a2_store.archive("000001", "2026-09-30").files[0].id
+    _g5_copy4 = _a2_store.hosted_abs(_g5_h4.hosted_rel)
+    _g5_rm1 = _a2_store.remove_file(_g5_fid, "000001", "2026-09-30")
+    _g5_rm2 = _a2_store.remove_file(_g5_fid, "000001", "2026-09-30")
+    check("A组·回收·remove_file hosted→副本事后删/原文件在/二次 False",
+          (_g5_rm1, _g5_rm2, _g5_copy4.exists(), os.path.exists(_g5_a)), (True, False, False, True))
+    _a2_store.save_archive("000858", "2026-09-30", conclusion="doubt", files=[{"path": _g5_b}])
+    _g5_del_l = _a2_store.delete_archive("000858", "2026-09-30")
+    check("A组·回收·linked 档案删除不碰原文件",
+          (_g5_del_l.files, _g5_del_l.hosted, os.path.exists(_g5_b)), (1, 0, True))
+    _g5_ext = _a2_file("external.pdf", b"external")
+    check("A组·unlink_hosted·越界/盘符/不存在一律 False 且不删外部文件",
+          (_a2_store.unlink_hosted("../selfcheck_periods_a_files/external.pdf"),
+           _a2_store.unlink_hosted("C:/Windows/win.ini"),
+           _a2_store.unlink_hosted("no/such/file.pdf"),
+           os.path.exists(_g5_ext)),
+          (False, False, False, True))
+    _g5_ent5, _g5_h5 = _a2_hosted_entry(_g5_b, "000001", "2026-09-30", "q3", "失败注入副本")
+    _a2_store.save_archive("000001", "2026-09-30", conclusion="ok", files=[_g5_ent5])
+    _g5_copy5 = _a2_store.hosted_abs(_g5_h5.hosted_rel)
+    _orig_path_unlink = Path.unlink
+
+    def _deny_unlink(self, *a, **k):
+        raise PermissionError(13, "denied")
+
+    Path.unlink = _deny_unlink
+    try:
+        _g5_del5 = _a2_store.delete_archive("000001", "2026-09-30")
+    finally:
+        Path.unlink = _orig_path_unlink
+    check("A组·回收·unlink 失败不抛且 delete 仍成功（hosted=0）",
+          (_g5_del5.files, _g5_del5.hosted, _g5_copy5.exists(),
+           _a2_store.archive("000001", "2026-09-30")), (1, 0, True, None))
+
+    # ---- G6 体检数据层：fetch_check_targets / classify_check_target / CheckReport ----
+    _a2_wipe()
+    _c_ok = _a2_file("chk_ok.pdf", b"chk-ok-content")
+    _c_gone = _a2_file("chk_gone.pdf", b"chk-gone-content")
+    _c_size = _a2_file("chk_size.pdf", b"chk-size-content")
+    _c_mtime = _a2_file("chk_mtime.pdf", b"chk-mtime-content")
+    _c_hok = _a2_file("chk_hosted_ok.pdf", b"chk-hosted-ok")
+    _c_hchg = _a2_file("chk_hosted_chg.pdf", b"chk-hosted-chg")
+    _c_hmiss = _a2_file("chk_hosted_miss.pdf", b"chk-hosted-miss")
+    _c_hboth = _a2_file("chk_hosted_both.pdf", b"chk-hosted-both")
+    _digest_ok = _hashlib.sha256(b"chk-ok-content").hexdigest()
+
+    def _a2_hosted_from(src, hc, title, doc_type="q3", ext="pdf"):
+        return dataclasses.replace(
+            pa_mod.make_file_entry(src), storage="hosted", hosted_rel=hc.hosted_rel,
+            sha256=hc.sha256, size_bytes=hc.size_bytes, mtime=hc.mtime,
+            title=title, doc_type=doc_type, ext=ext)
+
+    _hc_ok = _a2_store.host_file(_c_hok, "600519", "2026-06-30", doc_type="q3", title="体检托管正常", ext="pdf")
+    _hc_chg = _a2_store.host_file(_c_hchg, "600519", "2026-06-30", doc_type="q3", title="体检托管变更", ext="pdf")
+    _hc_miss = _a2_store.host_file(_c_hmiss, "600519", "2026-06-30", doc_type="q3", title="体检副本缺失", ext="pdf")
+    _hc_both = _a2_store.host_file(_c_hboth, "600519", "2026-06-30", doc_type="q3", title="体检双缺", ext="pdf")
+    _g6_saved = _a2_store.save_archive(
+        "600519", "2026-06-30", conclusion="ok",
+        files=[
+            pa_mod.make_file_entry(_c_ok),
+            pa_mod.make_file_entry(_c_gone),
+            pa_mod.make_file_entry(_c_size),
+            pa_mod.make_file_entry(_c_mtime),
+            _a2_hosted_from(_c_hok, _hc_ok, "体检托管正常"),
+            _a2_hosted_from(_c_hchg, _hc_chg, "体检托管变更"),
+            _a2_hosted_from(_c_hmiss, _hc_miss, "体检副本缺失"),
+            _a2_hosted_from(_c_hboth, _hc_both, "体检双缺"),
+        ])
+    check("A组·体检夹具·8 条文件登记落库", _g6_saved.files, 8)
+    os.remove(_c_gone)
+    os.remove(_a2_store.hosted_abs(_hc_miss.hosted_rel))
+    os.remove(_a2_store.hosted_abs(_hc_both.hosted_rel))
+    os.remove(_c_hboth)
+    _g6_con = sqlite3.connect(_a2_db)
+    _g6_con.execute(
+        "UPDATE period_file SET size_bytes = size_bytes + 5 WHERE path=? AND end_date='2026-06-30'",
+        (_c_size,))
+    _g6_con.execute(
+        "UPDATE period_file SET size_bytes = size_bytes + 5 WHERE hosted_rel=? AND end_date='2026-06-30'",
+        (_hc_chg.hosted_rel,))
+    _g6_con.execute(
+        "UPDATE period_file SET mtime='2000-01-01 00:00:00' WHERE path=? AND end_date='2026-06-30'",
+        (_c_mtime,))
+    _g6_con.commit()
+    _g6_targets = pa_mod.fetch_check_targets(_g6_con, "2026-06-30")
+    _g6_all = pa_mod.fetch_check_targets(_g6_con, "")
+    _g6_other = pa_mod.fetch_check_targets(_g6_con, "2026-09-30")
+    _g6_con.close()
+    _g6_empty_con = sqlite3.connect(":memory:")
+    _g6_none = pa_mod.fetch_check_targets(_g6_empty_con)
+    _g6_empty_con.close()
+    check("A组·fetch_check_targets·按期 8 / 全量 8 / 空期 0 / 无表 []",
+          (len(_g6_targets), len(_g6_all), len(_g6_other), _g6_none), (8, 8, 0, []))
+    _g6_t0 = _g6_targets[0]
+    check("A组·fetch_check_targets·字段映射（id/代码/期次/标题/路径/storage/sha/size/mtime）",
+          (_g6_t0.id > 0, _g6_t0.ts_code, _g6_t0.end_date, _g6_t0.title, _g6_t0.path,
+           _g6_t0.storage, _g6_t0.sha256 == _digest_ok, _g6_t0.size_bytes, _g6_t0.mtime != ""),
+          (True, "600519", "2026-06-30", "chk_ok", _c_ok, "linked", True,
+           os.path.getsize(_c_ok), True))
+    _g6_items = [pa_mod.classify_check_target(t, _a2_store.hosted_root) for t in _g6_targets]
+    check("A组·classify·linked 4 情形（ok/missing/大小变时间变）",
+          [it.state for it in _g6_items[:4]], ["ok", "missing", "changed", "changed"])
+    check("A组·classify·hosted 4 情形（ok/大小变/副本缺失/双缺）",
+          [it.state for it in _g6_items[4:]], ["ok", "changed", "copy_missing", "missing"])
+    check("A组·classify·实测大小/mtime 取被探查路径",
+          (_g6_items[0].actual_size, _g6_items[1].actual_size, _g6_items[1].actual_mtime,
+           _g6_items[2].actual_size, _g6_items[3].actual_size, _g6_items[4].actual_size,
+           _g6_items[6].actual_size, _g6_items[6].actual_mtime != "",
+           _g6_items[7].actual_size),
+          (os.path.getsize(_c_ok), 0, "", os.path.getsize(_c_size),
+           os.path.getsize(_c_mtime), os.path.getsize(_c_hok),
+           os.path.getsize(_c_hmiss), True, 0))
+    _g6_t_pos = pa_mod.CheckTarget(
+        id=9001, ts_code="600519", end_date="2026-06-30", path=_c_ok, size_bytes=0, mtime="")
+    _g6_t_hostm = pa_mod.CheckTarget(
+        id=9002, ts_code="600519", end_date="2026-06-30", path=_c_hok, storage="hosted",
+        hosted_rel=_hc_ok.hosted_rel, size_bytes=_hc_ok.size_bytes, mtime="1900-01-01 00:00:00")
+    _g6_t_badrel = pa_mod.CheckTarget(
+        id=9003, ts_code="600519", end_date="2026-06-30", path=_c_ok, storage="hosted",
+        hosted_rel="../evil.pdf", size_bytes=10)
+    check("A组·classify·size=0/mtime 空不误报 / 托管不比 mtime / 非法 rel→copy_missing",
+          tuple(pa_mod.classify_check_target(t, _a2_store.hosted_root).state
+                for t in (_g6_t_pos, _g6_t_hostm, _g6_t_badrel)),
+          ("ok", "ok", "copy_missing"))
+    _g6_rep = pa_mod.CheckReport(ok=2, missing=2, changed=3, copy_missing=1)
+    check("A组·CheckReport·bad 与 counts_text", (_g6_rep.bad, _g6_rep.counts_text()),
+          (6, "正常 2 · 缺失 2 · 已变更 3 · 副本缺失 1"))
+    check("A组·CheckReport·无异常 counts_text 只列正常",
+          (pa_mod.CheckReport(ok=3).counts_text(), pa_mod.CheckReport().bad), ("正常 3", 0))
+    _g6_rep2 = pa_mod.CheckReport(ok=1, changed=2, copy_missing=1)
+    check("A组·CheckReport·仅异常项按序入 counts_text（缺失为 0 不列）",
+          (_g6_rep2.bad, _g6_rep2.counts_text()),
+          (3, "正常 1 · 已变更 2 · 副本缺失 1"))
+
+    # ---- G7 worker：信号 / 取消 / 只读 / A13 ----
+    def _a2_db_sha():
+        h = _hashlib.sha256()
+        with open(_a2_db, "rb") as fh:
+            for blk in iter(lambda: fh.read(1 << 20), b""):
+                h.update(blk)
+        return h.hexdigest()
+
+    def _a2_table_sig():
+        c = sqlite3.connect(_a2_db)
+        try:
+            rows = c.execute("SELECT * FROM period_file ORDER BY id").fetchall()
+        finally:
+            c.close()
+        return _hashlib.sha256(repr(rows).encode("utf-8")).hexdigest()
+
+    def _a2_disk_sig():
+        found = []
+        for dp, dns, fns in os.walk(_a2_hosted):
+            dns.sort()
+            for fn in sorted(fns):
+                found.append(os.path.relpath(os.path.join(dp, fn), _a2_hosted).replace("\\", "/"))
+        return sorted(found)
+
+    _cc = sqlite3.connect(_a2_db)
+    _cc.execute("PRAGMA wal_checkpoint(TRUNCATE)")
+    _cc.close()
+    _a2_db_sig_before = _a2_db_sha()
+    _a2_tab_sig_before = _a2_table_sig()
+    _a2_disk_sig_before = _a2_disk_sig()
+
+    _w1 = pcw_mod.PeriodCheckWorker(
+        _a2_db, end_date="2026-06-30", scope="period", hosted_root=_a2_hosted)
+    _w1_done, _w1_fail, _w1_prog = [], [], []
+    _w1.done.connect(_w1_done.append)
+    _w1.failed.connect(_w1_fail.append)
+    _w1.progress.connect(_w1_prog.append)
+    _w1.run()
+    _w1_report = _w1_done[0] if _w1_done else None
+    check("A组·worker·同步 run 发一次 done 且无 failed", (len(_w1_done), _w1_fail), (1, []))
+    check("A组·worker·报告 scope/end_date/total/计数/bad/periods",
+          None if _w1_report is None else (
+              _w1_report.scope, _w1_report.end_date, _w1_report.total, _w1_report.ok,
+              _w1_report.missing, _w1_report.changed, _w1_report.copy_missing,
+              _w1_report.bad, _w1_report.periods),
+          ("period", "2026-06-30", 8, 2, 2, 3, 1, 6, 1))
+    _w1_ids = {t.id for t in _g6_targets}
+    check("A组·worker·items 以 period_file.id 为键且全覆盖",
+          None if _w1_report is None else (
+              set(_w1_report.items) == _w1_ids, len(_w1_report.items)), (True, 8))
+    check("A组·worker·checked_at 为 YYYY-MM-DD HH:MM:SS 文本",
+          bool(_re.match(r"^\d{4}-\d{2}-\d{2} \d{2}:\d{2}:\d{2}$",
+                         _w1_report.checked_at if _w1_report is not None else "")), True)
+    check("A组·worker·进度文案与条数上界",
+          (len(_w1_prog) >= 1, len(_w1_prog) <= 8,
+           _w1_prog[0] if _w1_prog else None,
+           all(d.get("text") == f"正在体检 {d.get('done')}/{d.get('total')}…"
+               for d in _w1_prog)),
+          (True, True, {"done": 1, "total": 8, "text": "正在体检 1/8…"}, True))
+    _w2 = pcw_mod.PeriodCheckWorker(
+        _a2_db, end_date="2026-06-30", scope="period", hosted_root=_a2_hosted)
+    _w2_done, _w2_fail = [], []
+    _w2.done.connect(_w2_done.append)
+    _w2.failed.connect(_w2_fail.append)
+    _w2.cancel()
+    _w2.run()
+    check("A组·worker·前置 cancel→E04 已检查 0/N 且无 done", (_w2_done, _w2_fail),
+          ([], [{"code": "E04", "message": "已取消体检（已检查 0/8）"}]))
+    _w3 = pcw_mod.PeriodCheckWorker(
+        _a2_db, end_date="2026-06-30", scope="period", hosted_root=_a2_hosted)
+    _w3_done, _w3_fail = [], []
+    _w3.done.connect(_w3_done.append)
+    _w3.failed.connect(_w3_fail.append)
+    _w3.progress.connect(lambda _d, _w=_w3: _w.cancel())
+    _w3.run()
+    _w3_msg = _w3_fail[0]["message"] if _w3_fail else ""
+    _w3_match = _re.search(r"已检查 (\d+)/(\d+)", _w3_msg)
+    _w3_k = int(_w3_match.group(1)) if _w3_match else -1
+    check("A组·worker·progress 槽内 cancel→E04 且 k<N",
+          (_w3_done, len(_w3_fail), _w3_fail[0]["code"] if _w3_fail else "",
+           0 <= _w3_k < 8, _w3_msg),
+          ([], 1, "E04", True, "已取消体检（已检查 1/8）"))
+    _w4_path = os.path.join(_a2_dir, "no_such_db_a.db")
+    _w4 = pcw_mod.PeriodCheckWorker(
+        _w4_path, end_date="2026-06-30", scope="period", hosted_root=_a2_hosted)
+    _w4_done, _w4_fail = [], []
+    _w4.done.connect(_w4_done.append)
+    _w4.failed.connect(_w4_fail.append)
+    _w4.run()
+    check("A组·worker·库不存在→E01", (_w4_done, _w4_fail),
+          ([], [{"code": "E01", "message": f"数据库不存在：{Path(_w4_path)}"}]))
+    _w5 = pcw_mod.PeriodCheckWorker(
+        _a2_db, end_date="2026-13-40", scope="period", hosted_root=_a2_hosted)
+    _w5_done, _w5_fail = [], []
+    _w5.done.connect(_w5_done.append)
+    _w5.failed.connect(_w5_fail.append)
+    _w5.run()
+    check("A组·worker·非法期末→E02", (_w5_done, _w5_fail),
+          ([], [{"code": "E02", "message": "报告期格式无效：2026-13-40"}]))
+    _w6 = pcw_mod.PeriodCheckWorker(
+        _a2_db, end_date="", scope="all", hosted_root=_a2_hosted)
+    _w6_done, _w6_fail = [], []
+    _w6.done.connect(_w6_done.append)
+    _w6.failed.connect(_w6_fail.append)
+    _w6.run()
+    check("A组·worker·scope=all→报告 scope/end_date 空/期数",
+          None if not _w6_done else (
+              len(_w6_done), _w6_fail, _w6_done[0].scope, _w6_done[0].end_date,
+              _w6_done[0].total, _w6_done[0].periods),
+          (1, [], "all", "", 8, 1))
+    check("A组·worker·run 前后主库字节/表内容/磁盘文件集合不变",
+          (_a2_db_sha() == _a2_db_sig_before,
+           _a2_table_sig() == _a2_tab_sig_before,
+           _a2_disk_sig() == _a2_disk_sig_before), (True, True, True))
+    _w7_bad_db = _a2_file("not_a_db.db", b"this file is not a sqlite database")
+    _w7 = pcw_mod.PeriodCheckWorker(
+        _w7_bad_db, end_date="2026-06-30", scope="period", hosted_root=_a2_hosted)
+    _w7_done, _w7_fail = [], []
+    _w7.done.connect(_w7_done.append)
+    _w7.failed.connect(_w7_fail.append)
+    _w7.run()
+    check("A组·worker·库文件非 SQLite→E02 读取数据库失败且无 done",
+          (_w7_done, len(_w7_fail), _w7_fail[0]["code"] if _w7_fail else "",
+           (_w7_fail[0]["message"].startswith("读取数据库失败：") if _w7_fail else False)),
+          ([], 1, "E02", True))
+    _w8_orig_fetch = pcw_mod.fetch_check_targets
+    _w8_orig_log = pcw_mod.log
+
+    class _A2SilentLog:
+        @staticmethod
+        def exception(*_a, **_k):
+            return None
+
+    def _w8_boom(*_a, **_k):
+        raise RuntimeError("模拟体检异常")
+
+    pcw_mod.fetch_check_targets = _w8_boom
+    pcw_mod.log = _A2SilentLog()
+    try:
+        _w8 = pcw_mod.PeriodCheckWorker(
+            _a2_db, end_date="2026-06-30", scope="period", hosted_root=_a2_hosted)
+        _w8_done, _w8_fail = [], []
+        _w8.done.connect(_w8_done.append)
+        _w8.failed.connect(_w8_fail.append)
+        _w8.run()
+    finally:
+        pcw_mod.fetch_check_targets = _w8_orig_fetch
+        pcw_mod.log = _w8_orig_log
+    check("A组·worker·意外异常兜底→E03 体检异常且无 done", (_w8_done, _w8_fail),
+          ([], [{"code": "E03", "message": "体检异常：模拟体检异常"}]))
+
+    def _a13_hits(path):
+        with open(path, encoding="utf-8") as fh:
+            text = fh.read()
+        hits = [tok for tok in ("requests", "urllib.request", "socket", "subprocess",
+                                "os.system") if tok in text]
+        if _re.search(r"(?<![.\w])(?:eval|exec)\(", text):
+            hits.append("eval(/exec(")
+        return hits
+
+    for _f in ("core/period_archive.py", "ui/period_check_worker.py",
+               "ui/period_archive_dialog.py", "ui/periods_page.py"):
+        check(f"A组·A13·{os.path.basename(_f)} 无联网/子进程/eval-exec",
+              _a13_hits(os.path.join(_a2_repo, _f)), [])
+
+    # ---- G8 页面体检：真线程 / 三态 / 报告缓存与合并 / 菜单 / 删除移除 hosted 文案 ----
+    _a2_wipe()
+    _a2_ph_src = _a2_file("page_hosted.pdf", b"%PDF-1.4 hosted-page")
+    _a2_gone_src = _a2_file("gone.pdf", b"gone-content")
+    _a2_page_host = _a2_store.host_file(
+        _a2_ph_src, "600519", "2026-09-30", doc_type="q3", title="托管样本", ext="pdf")
+    _a2_page_hosted_rel = _a2_page_host.hosted_rel
+    _a2_page_host_ent = dataclasses.replace(
+        pa_mod.make_file_entry(_a2_ph_src), storage="hosted",
+        hosted_rel=_a2_page_host.hosted_rel, sha256=_a2_page_host.sha256,
+        size_bytes=_a2_page_host.size_bytes, mtime=_a2_page_host.mtime,
+        title="托管样本", doc_type="q3", ext="pdf")
+    _a2_store.save_archive(
+        "600519", "2026-09-30", conclusion="ok", files=[{"path": _a2_a}, _a2_page_host_ent])
+    _a2_store.save_archive(
+        "000858", "2026-09-30", conclusion="doubt", files=[{"path": _a2_gone_src}])
+    _a2_store.save_archive("000001", "2026-09-30", conclusion="ok")
+    os.remove(_a2_gone_src)
+    _a2_page = periods_page_mod.PeriodsPage(store=_a2_store)
+    check("A组·页面体检·初始无报告/按钮文案/无 objectName/可用",
+          (_a2_page._check_reports, _a2_page.btn_check.text(),
+           _a2_page.btn_check.objectName(), _a2_page.btn_check.isEnabled(),
+           _a2_page._selected_end),
+          ({}, "一键体检", "", True, "2026-09-30"))
+    _a2_busy = []
+    _a2_page.busy_changed.connect(lambda b: _a2_busy.append(bool(b)))
+    _a2_started = _a2_page._start_check("period")
+    _a2_deadline = time.time() + 15.0
+    while _a2_page._check_running and time.time() < _a2_deadline:
+        app.processEvents()
+        time.sleep(0.005)
+    app.processEvents()
+    app.processEvents()
+    _a2_rep = _a2_page._check_reports.get("2026-09-30")
+    check("A组·页面体检·真线程完成（started/not running/busy 序列）",
+          (_a2_started, _a2_page._check_running, _a2_busy), (True, False, [True, False]))
+    check("A组·页面体检·报告缓存与计数",
+          None if _a2_rep is None else (
+              _a2_rep.scope, _a2_rep.total, _a2_rep.ok, _a2_rep.missing,
+              _a2_rep.bad, _a2_rep.periods),
+          ("period", 3, 2, 1, 1, 1))
+    check("A组·页面体检·异常态 P2 warnHint 文案",
+          (_a2_page.lb_hint.objectName(), _a2_page.lb_hint.text()),
+          ("warnHint", "体检发现 1 份异常：缺失 1（记录保留，未自动删除）"))
+    check("A组·页面体检·btn_check 回一键体检且可用",
+          (_a2_page.btn_check.text(), _a2_page.btn_check.isEnabled()), ("一键体检", True))
+    check("A组·页面体检·lb_scope 体检后缀与 tooltip 全文",
+          (" · 体检 正常 2/缺失 1（" in _a2_page.lb_scope.text(),
+           "体检：正常 2 · 缺失 1" in _a2_page.lb_scope.toolTip()), (True, True))
+    check("A组·页面体检·体检不删记录与文件",
+          (len(_a2_store.archive("000858", "2026-09-30").files),
+           len(_a2_store.archive("600519", "2026-09-30").files),
+           os.path.exists(_a2_gone_src), os.path.exists(_a2_a)),
+          (1, 2, False, True))
+    _a2_page.select_archive("000858")
+    _a2_it_miss = _a2_page._detail_items[0]
+    check("A组·页面明细·缺失来自报告且标缺失/AMBER",
+          (periods_page_mod.detail_item_state(_a2_it_miss),
+           periods_page_mod.detail_item_status(_a2_it_miss),
+           _a2_it_miss.from_report,
+           _a2_page.detail_model.data(_a2_page.detail_model.index(0, 4)),
+           _a2_page.detail_model.data(
+               _a2_page.detail_model.index(0, 4), Qt.ForegroundRole)
+           == periods_page_mod.AMBER),
+          ("missing", "缺失", True, "缺失", True))
+    _a2_page.select_archive("600519")
+    _a2_it_host = next(it for it in _a2_page._detail_items if it.storage == "hosted")
+    _a2_it_link = next(it for it in _a2_page._detail_items if it.storage == "linked")
+    _a2_det_tip = _a2_page.detail_model.data(
+        _a2_page.detail_model.index(_a2_page._detail_items.index(_a2_it_host), 0),
+        Qt.ToolTipRole)
+    check("A组·页面明细·托管正常显示托管 / linked 正常显示正常 / tooltip 副本路径",
+          (periods_page_mod.detail_item_status(_a2_it_host),
+           periods_page_mod.detail_item_status(_a2_it_link),
+           periods_page_mod.detail_item_state(_a2_it_host),
+           f"托管副本：data/report_files/{_a2_it_host.hosted_rel}" in _a2_det_tip),
+          ("托管", "正常", "ok", True))
+    _a2_new_after = _a2_file("new_after_report.pdf", b"%PDF-1.4 new-after")
+    _a2_det_now = _a2_store.archive("600519", "2026-09-30")
+    _a2_store.save_archive(
+        "600519", "2026-09-30", conclusion=_a2_det_now.conclusion,
+        tags=_a2_det_now.tags, memo=_a2_det_now.memo,
+        files=_a2_det_now.files + [{"path": _a2_new_after}], links=_a2_det_now.links)
+    _a2_page._refresh_detail()
+    _a2_new_item = _a2_page._detail_items[-1]
+    check("A组·页面明细·报告外新增条目回退实时；保存重写条目后旧报告项按 id 失效",
+          (_a2_new_item.from_report, periods_page_mod.detail_item_state(_a2_new_item),
+           periods_page_mod.detail_item_status(_a2_new_item),
+           _a2_page._detail_items[1].from_report),
+          (False, "ok", "正常", False))
+    _a2_page.reload()
+    check("A组·页面体检·reload 清空报告与 lb_scope 回基文",
+          (_a2_page._check_reports, "体检" in _a2_page.lb_scope.text(),
+           _a2_page.lb_scope.toolTip()), ({}, False, ""))
+    _a2_rep_ok = pa_mod.CheckReport(
+        scope="period", end_date="2026-09-30", checked_at="2026-12-20 15:30:00",
+        total=3, ok=3, periods=1, elapsed_s=0.0)
+    _a2_page._on_check_done(_a2_rep_ok)
+    check("A组·页面体检·P1 无异常精确文案与缓存",
+          (_a2_page.lb_hint.objectName(), _a2_page.lb_hint.text(),
+           _a2_page._check_reports.get("2026-09-30") is _a2_rep_ok),
+          ("hint", "体检完成 · 本期 3 份：正常 3 · 用时 0.0s", True))
+    _a2_rep_allok = pa_mod.CheckReport(
+        scope="all", end_date="", checked_at="2026-12-20 15:30:00",
+        total=5, ok=5, periods=2, elapsed_s=0.0)
+    _a2_page._on_check_done(_a2_rep_allok)
+    check("A组·页面体检·全部期 P1 文案与键 *",
+          (_a2_page.lb_hint.text(), _a2_page._check_reports.get("*") is _a2_rep_allok),
+          ("体检完成 · 全部 2 期 / 文件 5 份：正常 5 · 用时 0.0s", True))
+    _a2_page._on_check_done(pa_mod.CheckReport(
+        scope="period", end_date="2026-09-30", total=0,
+        checked_at="2026-12-20 15:30:00", elapsed_s=0.0))
+    _a2_p5_period = _a2_page.lb_hint.text()
+    _a2_page._on_check_done(pa_mod.CheckReport(
+        scope="all", end_date="", total=0, checked_at="2026-12-20 15:30:00", elapsed_s=0.0))
+    check("A组·页面体检·P5 无文件两口径文案",
+          (_a2_p5_period, _a2_page.lb_hint.text()),
+          ("本期暂无文件可体检", "暂无可体检的文件"))
+    _a2_page._on_check_failed({"code": "E04", "message": "已取消体检（已检查 1/3）"})
+    check("A组·页面体检·P3 取消文案",
+          (_a2_page.lb_hint.objectName(), _a2_page.lb_hint.text()),
+          ("hint", "已取消体检（已检查 1/3），结果未应用"))
+    _a2_longmsg = "打开数据库失败：" + "x" * 80
+    _a2_page._on_check_failed({"code": "E02", "message": _a2_longmsg})
+    check("A组·页面体检·P4 失败文案 clip60 且 tooltip 全文",
+          (_a2_page.lb_hint.objectName(),
+           _a2_page.lb_hint.text() == f"体检失败 · {clip(_a2_longmsg, 60)}",
+           _a2_page.lb_hint.toolTip() == f"体检失败 · {_a2_longmsg}"),
+          ("errorHint", True, True))
+    _a2_page._check_running = True
+    _a2_page._check_cancel_requested = False
+    _a2_page._apply_check_ui()
+    _a2_ui1 = (_a2_page.btn_check.text(), _a2_page.btn_check.isEnabled())
+    _a2_page._check_cancel_requested = True
+    _a2_page._apply_check_ui()
+    _a2_ui2 = (_a2_page.btn_check.text(), _a2_page.btn_check.isEnabled())
+    _a2_page._check_running = False
+    _a2_page._check_cancel_requested = False
+    _a2_page._apply_check_ui()
+    _a2_ui3 = (_a2_page.btn_check.text(), _a2_page.btn_check.isEnabled())
+    check("A组·页面体检·_apply_check_ui 三态", (_a2_ui1, _a2_ui2, _a2_ui3),
+          (("取消", True), ("取消中…", False), ("一键体检", True)))
+    _a2_page._check_running = True
+    _a2_page._check_cancel_requested = False
+    _a2_page._check_worker = None
+    _a2_page._on_check_clicked()
+    _a2_click_state = (_a2_page._check_cancel_requested, _a2_page.btn_check.text(),
+                       _a2_page.btn_check.isEnabled())
+    _a2_page._check_running = False
+    _a2_page._check_cancel_requested = False
+    _a2_page._apply_check_ui()
+    check("A组·页面体检·运行中点击按钮置取消中…", _a2_click_state, (True, "取消中…", False))
+    _a2_prog = []
+    _a2_page.progress_text.connect(_a2_prog.append)
+    _a2_hint_before = _a2_page.lb_hint.text()
+    _a2_page._on_check_progress({"done": 1, "total": 3, "text": "正在体检 1/3…"})
+    _a2_page._on_check_progress({"done": 2, "total": 3})
+    check("A组·页面体检·进度只进状态栏不刷 lb_hint",
+          (_a2_prog[-2:], _a2_page.lb_hint.text() == _a2_hint_before),
+          (["正在体检 1/3…", "正在体检 2/3…"], True))
+    _a2_page.reload()
+    _a2_page.select_period("2026-09-30")
+    _a2_page._start_check("all")
+    _a2_deadline2 = time.time() + 15.0
+    while _a2_page._check_running and time.time() < _a2_deadline2:
+        app.processEvents()
+        time.sleep(0.005)
+    app.processEvents()
+    app.processEvents()
+    _a2_rep_star = _a2_page._check_reports.get("*")
+    check("A组·页面体检·_start_check('all')→存 * 且口径全部期",
+          None if _a2_rep_star is None else (
+              _a2_rep_star.scope, _a2_rep_star.end_date, _a2_rep_star.total,
+              _a2_rep_star.ok, _a2_rep_star.missing),
+          ("all", "", 4, 3, 1))
+    _a2_menu = _a2_page._build_period_menu()
+    _a2_menu_texts = [a.text() for a in _a2_menu.actions()]
+    _a2_menu_third_en = _a2_menu.actions()[2].isEnabled()
+    _a2_page._check_running = True
+    _a2_page._apply_check_ui()
+    _a2_menu_third_dis = _a2_page._build_period_menu().actions()[2].isEnabled()
+    _a2_page._check_running = False
+    _a2_page._apply_check_ui()
+    check("A组·页面体检·期次菜单第三项体检全部期（较慢）启用位",
+          (_a2_menu_texts, _a2_menu_third_en, _a2_menu_third_dis),
+          (["导出本期清单", "复制报告期", "体检全部期（较慢）"], True, False))
+    _a2_page._check_reports.clear()
+    _a2_page._check_running = True
+    _a2_page._on_check_done({"not": "report"})
+    check("A组·页面体检·_on_check_done 非 CheckReport→E03 errorHint 且不入缓存",
+          (_a2_page.lb_hint.objectName(), _a2_page.lb_hint.text(), _a2_page._check_reports,
+           _a2_page.btn_check.text(), _a2_page._check_running),
+          ("errorHint", "体检失败 · 体检结果无效", {}, "一键体检", False))
+    _a2_page._on_check_failed({"code": "E04", "message": "已取消体检"})
+    _a2_p3b = (_a2_page.lb_hint.objectName(), _a2_page.lb_hint.text())
+    _a2_page._on_check_failed("意外断开")
+    check("A组·页面体检·E04 无 k/N 与纯文本载荷失败兜底",
+          (_a2_p3b, _a2_page.lb_hint.objectName(), _a2_page.lb_hint.text()),
+          (("hint", "已取消体检，结果未应用"), "errorHint", "体检失败 · 意外断开"))
+    _a2_page._on_check_progress("正在体检 3/3…")
+    check("A组·页面体检·进度纯文本载荷写入状态栏", _a2_prog[-1], "正在体检 3/3…")
+    _a2_page._selected_end = ""
+    _a2_page._apply_check_ui()
+    _a2_btn_empty = _a2_page.btn_check.isEnabled()
+    _a2_refuse_empty = _a2_page._start_check("period")
+    _a2_empty_hint = _a2_page.lb_hint.text()
+    _a2_page._selected_end = "2026-09-30"
+    _a2_page._apply_check_ui()
+    check("A组·页面体检·未选报告期按钮禁用/启动拒绝并提示",
+          (_a2_btn_empty, _a2_refuse_empty, _a2_empty_hint),
+          (False, False, "请先在左侧选择报告期"))
+    _a2_page._check_running = True
+    _a2_guard = _a2_page._start_check("period")
+    _a2_page._check_running = False
+    _a2_page._apply_check_ui()
+    check("A组·页面体检·运行中 _start_check 直接返回 False（不并发）", _a2_guard, False)
+    _a2_del_src = _a2_file("del_hosted.pdf", b"%PDF-1.4 del-hosted")
+    _a2_del_hc = _a2_store.host_file(
+        _a2_del_src, "600519", "2026-12-31", doc_type="annual", title="年报托管", ext="pdf")
+    _a2_del_ent = dataclasses.replace(
+        pa_mod.make_file_entry(_a2_del_src), storage="hosted",
+        hosted_rel=_a2_del_hc.hosted_rel, sha256=_a2_del_hc.sha256,
+        size_bytes=_a2_del_hc.size_bytes, mtime=_a2_del_hc.mtime,
+        title="年报托管", doc_type="annual", ext="pdf")
+    _a2_store.save_archive("600519", "2026-12-31", conclusion="ok", files=[_a2_del_ent])
+    _a2_del_copy = _a2_store.hosted_abs(_a2_del_hc.hosted_rel)
+    _a2_page.reload(keep_end="2026-12-31", hint=False)
+    _a2_page.select_period("2026-12-31")
+    _a2_page.select_archive("600519")
+    _a2_del_ok, _a2_del_calls = _a2_ask(_FakeMB.Yes, _a2_page.delete_archive)
+    _a2_p7 = ("删除 600519 贵州茅台 在 2026-12-31 的档案：文件 1（其中托管 1）· 链接 0 · "
+              "备注 无？\n将同时删除 1 份托管副本（位于 data/report_files/，原文件不受影响）；"
+              "其余只删登记，不删磁盘文件。此操作不可撤销")
+    check("A组·页面删除·P7 含托管确认文案与默认按钮",
+          (_a2_del_ok, _a2_del_calls[0][0], _a2_del_calls[0][1]),
+          (True, "删除档案", _a2_p7))
+    check("A组·页面删除·P8 含托管回执与副本回收",
+          (_a2_page.lb_hint.text(), _a2_del_copy.exists(), os.path.exists(_a2_del_src),
+           _a2_store.archive("600519", "2026-12-31")),
+          ("已删除 600519 · 2026-12-31 的档案（只删登记，不删磁盘文件；"
+           "含托管副本 1 份已删；共 2 条记录）", False, True, None))
+    _a2_rm_src = _a2_file("rm_hosted.pdf", b"%PDF-1.4 rm-hosted")
+    _a2_rm_hc = _a2_store.host_file(
+        _a2_rm_src, "000858", "2026-12-31", doc_type="annual", title="移除样本", ext="pdf")
+    _a2_rm_ent = dataclasses.replace(
+        pa_mod.make_file_entry(_a2_rm_src), storage="hosted",
+        hosted_rel=_a2_rm_hc.hosted_rel, sha256=_a2_rm_hc.sha256,
+        size_bytes=_a2_rm_hc.size_bytes, mtime=_a2_rm_hc.mtime,
+        title="移除样本", doc_type="annual", ext="pdf")
+    _a2_store.save_archive("000858", "2026-12-31", conclusion="ok", files=[_a2_rm_ent])
+    _a2_rm_copy = _a2_store.hosted_abs(_a2_rm_hc.hosted_rel)
+    _a2_page.reload(keep_end="2026-12-31", hint=False)
+    _a2_page.select_period("2026-12-31")
+    _a2_page.select_archive("000858")
+    _a2_rm_ok, _a2_rm_calls = _a2_ask(
+        _FakeMB.Yes, _a2_page._remove_detail_item, _a2_page._detail_items[0])
+    _a2_p9 = (f"从登记中移除该文件并删除托管副本？\n{os.path.basename(_a2_rm_src)}\n"
+              f"仅删除登记记录与本应用复制的副本（data/report_files/{_a2_rm_hc.hosted_rel}）；"
+              f"原文件 {_a2_rm_ent.path} 不受影响。此操作不可撤销")
+    check("A组·页面移除·P9 hosted 确认文案",
+          (_a2_rm_ok, _a2_rm_calls[0][0], _a2_rm_calls[0][1]),
+          (True, "移除文件登记", _a2_p9))
+    check("A组·页面移除·P10 hosted 回执与副本回收",
+          (_a2_page.lb_hint.text(), _a2_rm_copy.exists(), os.path.exists(_a2_rm_src)),
+          ("已移除登记并删除托管副本（原文件不动）", False, True))
+
+    # ---- G9 弹窗托管 UI / 批量导入 / 导出 / 文案与隔离 ----
+    _a2_solo = _a2_file("solo.pdf", b"solo-unique-content")
+    _a2_manual = _a2_file("manual_src.pdf", b"manual-content")
+    _a2_vanish = _a2_file("vanish.pdf", b"vanish-content")
+    _a2_solo_sha = _hashlib.sha256(b"solo-unique-content").hexdigest()
+    check("A组·弹窗列·FILE_COLUMNS 6 列逐项等值 / 总宽 742",
+          (pa_dlg_mod.FILE_COLUMNS, sum(c[2] for c in pa_dlg_mod.FILE_COLUMNS)),
+          ((("title", "标题", 170), ("doc_type", "类别", 80), ("size", "大小", 74),
+            ("status", "状态", 66), ("storage", "存储", 52), ("path", "路径", 300)), 742))
+    _a2_hc_model = _a2_store.host_file(
+        _a2_b, "300750", "2026-06-30", doc_type="other", title="b", ext="txt")
+    _a2_fm = pa_dlg_mod._FileTableModel()
+    _a2_fm.set_rows([
+        pa_mod.PeriodFile(path=_a2_c, title="c", doc_type="other", ext="pdf",
+                          size_bytes=os.path.getsize(_a2_c)),
+        pa_mod.PeriodFile(path=_a2_b, title="b", doc_type="other", ext="txt",
+                          storage="hosted", hosted_rel=_a2_hc_model.hosted_rel,
+                          sha256=_a2_hc_model.sha256, size_bytes=_a2_hc_model.size_bytes,
+                          mtime=_a2_hc_model.mtime),
+        pa_mod.PeriodFile(path=_a2_b, title="副本缺", storage="hosted",
+                          hosted_rel="2026-06-30/missing_xyz.pdf", size_bytes=5),
+        pa_mod.PeriodFile(path=os.path.join(_a2_dir, "no_such_model.pdf"), title="缺"),
+    ], _a2_store.hosted_root)
+    _a2_tip1 = _a2_fm.data(_a2_fm.index(1, 0), Qt.ToolTipRole)
+    check("A组·弹窗模型·状态/存储列文案与前景色",
+          ((_a2_fm.columnCount(), _a2_fm.headerData(3, Qt.Horizontal),
+            _a2_fm.headerData(4, Qt.Horizontal)),
+           [_a2_fm.data(_a2_fm.index(r, 3)) for r in range(4)],
+           [_a2_fm.data(_a2_fm.index(0, 4)), _a2_fm.data(_a2_fm.index(1, 4))],
+           _a2_fm.data(_a2_fm.index(0, 4), Qt.ForegroundRole) == pa_dlg_mod.MUTED,
+           _a2_fm.data(_a2_fm.index(1, 4), Qt.ForegroundRole) == pa_dlg_mod.BLUE,
+           _a2_fm.data(_a2_fm.index(2, 3), Qt.ForegroundRole) == pa_dlg_mod.WARN,
+           _a2_fm.data(_a2_fm.index(3, 3), Qt.ForegroundRole) == pa_dlg_mod.WARN,
+           _a2_fm.data(_a2_fm.index(0, 3), Qt.ForegroundRole)),
+          ((6, "状态", "存储"), ["正常", "正常", "副本缺失", "缺失"], ["链接", "托管"],
+           True, True, True, True, None))
+    check("A组·弹窗模型·缺失行大小— / tooltip 副本与哈希 / 异常原因",
+          (_a2_fm.data(_a2_fm.index(3, 2)),
+           _a2_fm.data(_a2_fm.index(1, 2)) == pa_mod.fmt_size(_a2_hc_model.size_bytes),
+           f"托管副本：data/report_files/{_a2_hc_model.hosted_rel}" in _a2_tip1,
+           f"SHA-256 {_a2_hc_model.sha256[:12]}…" in _a2_tip1,
+           "托管副本缺失（打开时回退原文件）" in _a2_fm.data(
+               _a2_fm.index(2, 0), Qt.ToolTipRole),
+           "文件不存在（可能已移动；记录保留）" in _a2_fm.data(
+               _a2_fm.index(3, 0), Qt.ToolTipRole)),
+          ("—", True, True, True, True, True))
+    _a2_dlg0 = pa_dlg_mod.ArchiveDialog(_a2_store, "2026-06-30", stocks=_a2_store.stocks())
+    check("A组·弹窗托管·未选股添加文件成功且 source=manual",
+          (_a2_dlg0.add_paths([_a2_solo]), _a2_dlg0.lb_hint.text(),
+           _a2_dlg0.files[0].source),
+          (1, "已添加 1 个文件（仅登记路径，不复制）", "manual"))
+    _a2_nostock_ok, _a2_nostock_calls = _a2_ask(_FakeMB.Yes, _a2_dlg0.host_file, 0)
+    check("A组·弹窗托管·未选股 warnHint 请先选择股票（再纳入托管）",
+          (_a2_nostock_ok, _a2_dlg0.lb_hint.objectName(), _a2_dlg0.lb_hint.text(),
+           _a2_nostock_calls), (False, "warnHint", "请先选择股票（再纳入托管）", []))
+    check("A组·弹窗托管·选股进入新建态",
+          (_a2_dlg0.select_stock("300750"), _a2_dlg0.ts_code, _a2_dlg0._edit_mode),
+          (True, "300750", False))
+    _a2_h_ok = _a2_dlg0.host_file(0)
+    _a2_h_rel = _a2_dlg0.files[0].hosted_rel
+    _a2_h_abs = _a2_store.hosted_abs(_a2_h_rel)
+    check("A组·弹窗托管·host_file 成功 hint/脏/会话副本/列即时变托管/字节一致",
+          (_a2_h_ok, _a2_dlg0.lb_hint.objectName(), _a2_dlg0.lb_hint.text(),
+           _a2_dlg0.is_dirty(), _a2_dlg0._session_copies,
+           _a2_dlg0.file_model.data(_a2_dlg0.file_model.index(0, 4)),
+           _a2_h_abs.read_bytes() == Path(_a2_solo).read_bytes()),
+          (True, "hint", "已纳入托管：solo.pdf（保存后生效）", True, [_a2_h_rel],
+           "托管", True))
+    check("A组·弹窗托管·storage/hosted_rel 命名/sha256",
+          (_a2_dlg0.files[0].storage,
+           _a2_h_rel.startswith("2026-06-30/300750_other_solo_"),
+           _a2_h_rel.endswith(f"_{_a2_solo_sha[:8]}.pdf"),
+           _a2_dlg0.files[0].sha256 == _a2_solo_sha),
+          ("hosted", True, True, True))
+    _a2_un_no, _a2_un_no_calls = _a2_ask(_FakeMB.No, _a2_dlg0.unhost_file, 0)
+    _a2_c2 = (f"取消托管将删除本应用复制的副本，文件改回仅登记路径（原文件不受影响）：\n"
+              f"副本：data/report_files/{_a2_h_rel}\n原文件：{_a2_solo}\n"
+              f"（若其它档案仍引用同一副本则保留文件）此操作不可撤销")
+    check("A组·弹窗取消托管·C2 文案/默认 No，No 不删副本不改 storage",
+          (_a2_un_no, _a2_un_no_calls[0][0], _a2_un_no_calls[0][1],
+           _a2_un_no_calls[0][3] == _FakeMB.No, _a2_dlg0.files[0].storage,
+           _a2_h_abs.exists()),
+          (False, "取消托管", _a2_c2, True, "hosted", True))
+    _a2_un_yes, _a2_un_yes_calls = _a2_ask(_FakeMB.Yes, _a2_dlg0.unhost_file, 0)
+    check("A组·弹窗取消托管·会话副本立即删且保留 sha",
+          (_a2_un_yes, _a2_dlg0.files[0].storage, _a2_dlg0.files[0].hosted_rel,
+           _a2_dlg0.files[0].sha256 == _a2_solo_sha, _a2_dlg0.lb_hint.text(),
+           _a2_h_abs.exists(), _a2_dlg0._session_copies),
+          (True, "linked", "", True,
+           "已取消托管（本次新建的副本已删；保存后生效，原文件不动）", False, []))
+    _a2_dlg0.host_file(0)
+    _a2_saved0 = _a2_dlg0.save()
+    _a2_saved0_det = _a2_store.archive("300750", "2026-06-30")
+    _a2_saved0_file = _a2_saved0_det.files[0] if _a2_saved0_det else None
+    _a2_rel_saved = _a2_saved0_file.hosted_rel if _a2_saved0_file is not None else ""
+    check("A组·弹窗保存·托管条目落库回读 storage/hosted_rel/sha256",
+          (_a2_saved0, _a2_dlg0.saved,
+           _a2_saved0_file.storage if _a2_saved0_file is not None else "",
+           _a2_rel_saved.startswith("2026-06-30/300750_other_solo_"),
+           _a2_saved0_file is not None and _a2_saved0_file.sha256 == _a2_solo_sha),
+          (True, True, "hosted", True, True))
+    _a2_dlg1 = pa_dlg_mod.ArchiveDialog(
+        _a2_store, "2026-06-30", ts_code="300750", stocks=_a2_store.stocks())
+    check("A组·弹窗重开·托管条目 open_state=ok/状态正常/存储托管",
+          (_a2_dlg1.files[0].open_state, _a2_dlg1.files[0].exists,
+           _a2_dlg1.file_model.data(_a2_dlg1.file_model.index(0, 3)),
+           _a2_dlg1.file_model.data(_a2_dlg1.file_model.index(0, 4))),
+          ("ok", True, "正常", "托管"))
+    _a2_p_copy = _a2_store.hosted_abs(_a2_rel_saved)
+    _a2_un2_ok, _a2_un2_calls = _a2_ask(_FakeMB.Yes, _a2_dlg1.unhost_file, 0)
+    check("A组·弹窗取消托管·已落库副本取消时先不删（保存后回收）",
+          (_a2_un2_ok, _a2_dlg1.lb_hint.text(), _a2_p_copy.exists(),
+           _a2_dlg1.files[0].storage, _a2_dlg1.files[0].sha256 == _a2_solo_sha),
+          (True, "已取消托管（保存后回收副本；放弃编辑则不删）", True, "linked", True))
+    _a2_saved1 = _a2_dlg1.save()
+    _a2_saved1_det = _a2_store.archive("300750", "2026-06-30")
+    check("A组·弹窗取消托管·保存重写后副本回收且 DB 回 linked",
+          (_a2_saved1, _a2_p_copy.exists(),
+           _a2_saved1_det.files[0].storage if _a2_saved1_det is not None else "",
+           _a2_saved1_det.files[0].hosted_rel if _a2_saved1_det is not None else "x"),
+          (True, False, "linked", ""))
+    _a2_dlg1.host_file(0)
+    _a2_saved2 = _a2_dlg1.save()
+    _a2_p_copy2 = _a2_store.hosted_abs(_a2_dlg1.files[0].hosted_rel)
+    check("A组·弹窗再托管保存·副本存在",
+          (_a2_saved2, _a2_p_copy2.exists(), _a2_dlg1.files[0].storage), (True, True, "hosted"))
+    _a2_dlg2 = pa_dlg_mod.ArchiveDialog(
+        _a2_store, "2026-06-30", ts_code="300750", stocks=_a2_store.stocks())
+    _a2_un3_ok, _a2_un3_calls = _a2_ask(_FakeMB.Yes, _a2_dlg2.unhost_file, 0)
+    _a2_rej_no, _a2_rej_no_calls = _a2_ask(_FakeMB.No, _a2_dlg2.reject)
+    check("A组·弹窗放弃编辑·取消托管后放弃不删已落库副本（默认 No 保持打开）",
+          (_a2_un3_ok, _a2_rej_no_calls[0][1], _a2_rej_no_calls[0][3] == _FakeMB.No,
+           _a2_dlg2._force_close, _a2_p_copy2.exists(),
+           _a2_store.archive("300750", "2026-06-30").files[0].storage),
+          (True, "有未保存的修改，确定放弃并关闭？", True, False, True, "hosted"))
+    _a2_rej_yes, _a2_rej_yes_calls = _a2_ask(_FakeMB.Yes, _a2_dlg2.reject)
+    check("A组·弹窗放弃编辑·确认后关闭且不删已落库副本",
+          (_a2_dlg2._force_close, _a2_p_copy2.exists()), (True, True))
+    _a2_dlg3 = pa_dlg_mod.ArchiveDialog(_a2_store, "2026-06-30", stocks=_a2_store.stocks())
+    _a2_dlg3.select_stock("000858")
+    _a2_dlg3.add_paths([_a2_b])
+    _a2_c3_host = _a2_dlg3.host_file(0)
+    _a2_c3_rel = _a2_dlg3._session_copies[0] if _a2_dlg3._session_copies else ""
+    _a2_c3_copy = _a2_store.hosted_abs(_a2_c3_rel) if _a2_c3_rel else None
+    _a2_c5 = "有未保存的修改，确定放弃并关闭？本次托管的 1 份副本将一并删除（原文件不受影响）"
+    check("A组·弹窗放弃·C5 文案含本次托管 1 份副本",
+          (_a2_c3_host, _a2_dlg3._abandon_confirm_text()), (True, _a2_c5))
+    _a2_r3_no, _a2_r3_no_calls = _a2_ask(_FakeMB.No, _a2_dlg3.reject)
+    check("A组·弹窗放弃·C5 点 No 不关闭不删副本",
+          (_a2_r3_no_calls[0][0], _a2_r3_no_calls[0][1], _a2_dlg3._force_close,
+           _a2_c3_copy.exists()), ("放弃未保存的修改", _a2_c5, False, True))
+    _a2_r3_yes, _a2_r3_yes_calls = _a2_ask(_FakeMB.Yes, _a2_dlg3.reject)
+    check("A组·弹窗放弃·C5 点 Yes 删本次副本并关闭",
+          (_a2_dlg3._force_close, _a2_c3_copy.exists(), _a2_dlg3._session_copies),
+          (True, False, []))
+    _a2_dlg4 = pa_dlg_mod.ArchiveDialog(_a2_store, "2026-06-30", stocks=_a2_store.stocks())
+    _a2_dlg4.select_stock("000001")
+    _a2_dlg4.add_paths([_a2_c])
+    _a2_dlg4.host_file(0)
+    _a2_fail_rel = _a2_dlg4._session_copies[0] if _a2_dlg4._session_copies else ""
+    _a2_fail_copy = _a2_store.hosted_abs(_a2_fail_rel) if _a2_fail_rel else None
+    _a2_orig_save_arch = _a2_store.save_archive
+
+    def _a2_boom_save(*_a, **_k):
+        raise pa_mod.PeriodArchiveError("模拟保存失败")
+
+    _a2_store.save_archive = _a2_boom_save
+    try:
+        _a2_save_fail = _a2_dlg4.save()
+    finally:
+        _a2_store.save_archive = _a2_orig_save_arch
+    check("A组·弹窗保存失败·回滚删本次副本并加清理后缀",
+          (_a2_save_fail, _a2_dlg4.saved, _a2_dlg4.lb_hint.objectName(),
+           _a2_dlg4.lb_hint.text(), _a2_fail_copy.exists(),
+           _a2_dlg4._session_copies, _a2_store.archive("000001", "2026-06-30")),
+          (False, False, "errorHint", "模拟保存失败（已清理本次新复制的 1 份托管副本）",
+           False, [], None))
+    _a2_dlg5 = pa_dlg_mod.ArchiveDialog(_a2_store, "2026-06-30", stocks=_a2_store.stocks())
+    _a2_dlg5.select_stock("600519")
+    _a2_dlg5.add_paths([_a2_b])
+    _a2_confirm_orig = pa_dlg_mod.HOSTED_CONFIRM_BYTES
+    pa_dlg_mod.HOSTED_CONFIRM_BYTES = 0
+    try:
+        _a2_big_no, _a2_big_no_calls = _a2_ask(_FakeMB.No, _a2_dlg5.host_file, 0)
+    finally:
+        pa_dlg_mod.HOSTED_CONFIRM_BYTES = _a2_confirm_orig
+    _a2_c1 = (f"b.txt 大小 {pa_mod.fmt_size(os.path.getsize(_a2_b))}，"
+              "复制并计算 SHA-256 可能需要数秒，仍要纳入托管？\n"
+              "目标：data/report_files/2026-06-30/")
+    check("A组·弹窗托管大字确认·C1 文案/默认 No，No→已取消纳入托管且无副本",
+          (_a2_big_no, _a2_big_no_calls[0][0], _a2_big_no_calls[0][1],
+           _a2_big_no_calls[0][3] == _FakeMB.No, _a2_dlg5.lb_hint.objectName(),
+           _a2_dlg5.lb_hint.text(), _a2_dlg5._session_copies,
+           _a2_dlg5.files[0].storage),
+          (False, "文件较大", _a2_c1, True, "hint", "已取消纳入托管", [], "linked"))
+    pa_dlg_mod.HOSTED_CONFIRM_BYTES = 0
+    try:
+        _a2_big_yes, _a2_big_yes_calls = _a2_ask(_FakeMB.Yes, _a2_dlg5.host_file, 0)
+    finally:
+        pa_dlg_mod.HOSTED_CONFIRM_BYTES = _a2_confirm_orig
+    check("A组·弹窗托管大字确认·Yes→有副本且改托管",
+          (_a2_big_yes, _a2_dlg5.files[0].storage, bool(_a2_dlg5._session_copies),
+           _a2_store.hosted_abs(_a2_dlg5.files[0].hosted_rel).exists(),
+           _a2_dlg5.lb_hint.text()),
+          (True, "hosted", True, True, "已纳入托管：b.txt（保存后生效）"))
+    _a2_dlg6 = pa_dlg_mod.ArchiveDialog(_a2_store, "2026-06-30", stocks=_a2_store.stocks())
+    _a2_dlg6.select_stock("000858")
+    _a2_dlg6.add_paths([_a2_vanish])
+    os.remove(_a2_vanish)
+    _a2_vanish_ok = _a2_dlg6.host_file(0)
+    check("A组·弹窗托管·源文件缺失 error 文案且原登记未改",
+          (_a2_vanish_ok, _a2_dlg6.lb_hint.objectName(), _a2_dlg6.lb_hint.text(),
+           _a2_dlg6.files[0].storage),
+          (False, "errorHint",
+           f"纳入托管失败：源文件不存在（可能已移动）：{os.path.basename(_a2_vanish)}（原登记未改）",
+           "linked"))
+    _a2_hh_again = _a2_dlg5.host_file(0)
+    _a2_uh_non = _a2_dlg6.unhost_file(0)
+    check("A组·弹窗托管·已托管再 host_file / linked 上 unhost_file 均返回 False 且状态不变",
+          (_a2_hh_again, _a2_uh_non, _a2_dlg5.files[0].storage, _a2_dlg6.files[0].storage,
+           _a2_dlg5.lb_hint.text()),
+          (False, False, "hosted", "linked", "已纳入托管：b.txt（保存后生效）"))
+    _a2_dlg7 = pa_dlg_mod.ArchiveDialog(_a2_store, "2026-06-30", stocks=_a2_store.stocks())
+    _a2_dlg7.select_stock("000001")
+    _a2_dlg7.add_paths([_a2_a])
+    _a2_e7 = _a2_dlg7.files[0]
+    _a2_k0 = _a2_dlg7._state_key()
+    _a2_e7.storage = "hosted"
+    _a2_k1 = _a2_dlg7._state_key()
+    _a2_e7.hosted_rel = "2026-06-30/x.pdf"
+    _a2_k2 = _a2_dlg7._state_key()
+    _a2_e7.sha256 = "0" * 64
+    _a2_k3 = _a2_dlg7._state_key()
+    _a2_e7.source = "import"
+    _a2_k4 = _a2_dlg7._state_key()
+    check("A组·弹窗脏判定·托管字段变更即进 _state_key 且变脏",
+          (_a2_k0 != _a2_k1, _a2_k1 != _a2_k2, _a2_k2 != _a2_k3,
+           _a2_k3 != _a2_k4, _a2_dlg7.is_dirty()),
+          (True, True, True, True, True))
+    _a2_menu_h = _a2_dlg5._build_file_menu(0)
+    _a2_menu_l = _a2_dlg6._build_file_menu(0)
+    check("A组·弹窗文件菜单·5 项文案 / hosted 与 linked 启用位",
+          ([a.text() for a in _a2_menu_h.actions()],
+           [a.isEnabled() for a in _a2_menu_h.actions()],
+           [a.isEnabled() for a in _a2_menu_l.actions()]),
+          (["打开", "编辑标题与类别…", "纳入托管…", "取消托管…", "移除"],
+           [True, True, False, True, True], [True, True, True, False, True]))
+
+    # ---- G10 批量导入：推断 / 确认表 / 集成 / source ----
+    check("A组·类别推断·第一季度/第三季度/更正优先",
+          (pa_mod.guess_doc_type("2026年第一季度报告.pdf"),
+           pa_mod.guess_doc_type("2026年第三季度报告.pdf"),
+           pa_mod.guess_doc_type("更正半年度报告.pdf")),
+          ("q1", "q3", "correction"))
+    check("A组·期次推断·6 种写法 / 非季末与无日期→空",
+          ([pa_mod.guess_period_from_name(n) for n in (
+              "2026-09-30公告.pdf", "20260930.pdf", "2026年第一季度报告.pdf",
+              "600519_2026年第三季度报告_摘要.pdf", "x_2025年度报告.pdf",
+              "2026Q3.pdf", "2026-04-28公告.pdf", "abc.pdf", "")]),
+          (["2026-09-30", "2026-09-30", "2026-03-31", "2026-09-30", "2025-12-31",
+            "2026-09-30", "", "", ""]))
+    _sug_q1 = pa_mod.suggest_import_entry(_a2_q1, "600519", "2026-09-30")
+    _sug_q3s = pa_mod.suggest_import_entry(_a2_q3s, "600519", "2026-09-30")
+    _sug_miss = pa_mod.suggest_import_entry(
+        os.path.join(_a2_dir, "missing_import.pdf"), "600519", "2026-09-30")
+    check("A组·suggest_import_entry·剥代码前缀/source=import/pub_date 空/类别/期次判定",
+          (None if _sug_q1.entry is None else (
+              _sug_q1.exists, _sug_q1.entry.title, _sug_q1.entry.source,
+              _sug_q1.entry.pub_date, _sug_q1.entry.doc_type, _sug_q1.guessed_end,
+              _sug_q1.other_period),
+           (_sug_q3s.guessed_end, _sug_q3s.other_period),
+           (_sug_miss.exists, _sug_miss.entry is None)),
+          ((True, "2026年第一季度报告", "import", "", "q1", "2026-03-31", True),
+           ("2026-09-30", False), (False, True)))
+    _bi_missing = os.path.join(_a2_dir, "bi_missing.pdf")
+    _bi = pa_dlg_mod.BatchImportDialog(
+        [_a2_b, _a2_c, _bi_missing, _a2_x2025, _a2_q1, _a2_solo],
+        "300750", "2026-06-30", _a2_store, existing_paths=[_a2_c])
+    check("A组·批量导入确认表·状态优先级与计数（含 DB 已登记）",
+          ([r["status"] for r in _bi.rows], _bi.importable_count(),
+           _bi.skipped_parts(), _bi.other_period_count(), _bi.btn_ok.isEnabled(),
+           _bi.table.rowCount()),
+          (["将添加", "已登记·跳过", "文件不存在", "疑似其它期次", "疑似其它期次", "已登记·跳过"],
+           3, ["已登记 2", "不存在 1"], 2, True, 6))
+    check("A组·批量导入确认表·可导出行有控件/跳过行灰显无控件",
+          (_bi.table.cellWidget(0, 1) is _bi.rows[0]["ed_title"],
+           _bi.table.cellWidget(1, 1) is None,
+           bool(_bi.table.item(1, 0).flags() & Qt.ItemIsEnabled),
+           _bi.rows[1]["ed_title"] is None),
+          (True, True, False, True))
+    _bi.rows[0]["ed_title"].setText("改过的标题")
+    _bi.rows[0]["cb_type"].setCurrentIndex(_bi.rows[0]["cb_type"].findData("note"))
+    _bi.rows[0]["ed_date"].setText("2026-07-01")
+    _bi._on_ok()
+    _bi_entries = _bi.result_entries()
+    _bi_first = next((e for e in _bi_entries if e.path == _a2_b), None)
+    check("A组·批量导入确认表·改标题/类别/日期后 accept 且 source=import/疑似期次仍计入",
+          (_bi.result() == pa_dlg_mod.QDialog.Accepted, len(_bi_entries),
+           None if _bi_first is None else (
+               _bi_first.title, _bi_first.doc_type, _bi_first.pub_date, _bi_first.source),
+           sorted(os.path.basename(e.path) for e in _bi_entries)),
+          (True, 3, ("改过的标题", "note", "2026-07-01", "import"),
+           sorted(["b.txt", "x_2025年度报告.pdf", "600519_2026年第一季度报告.pdf"])))
+    _bi4 = pa_dlg_mod.BatchImportDialog([_a2_b], "000001", "2026-06-30", _a2_store)
+    _bi4.rows[0]["ed_date"].setText("2026-13-40")
+    _bi4._on_ok()
+    _bi4_err1 = (_bi4.lb_hint.objectName(), _bi4.lb_hint.text(), _bi4.result_entries(),
+                 _bi4.result() == pa_dlg_mod.QDialog.Accepted)
+    _bi4.rows[0]["ed_date"].setText("")
+    _bi4.rows[0]["ed_title"].setText("")
+    _bi4._on_ok()
+    check("A组·批量导入确认表·日期非法/标题空不 accept 且行号提示",
+          (_bi4_err1, _bi4.lb_hint.objectName(), _bi4.lb_hint.text(),
+           _bi4.result_entries()),
+          (("errorHint", "日期格式无效（第 1 行，应为 YYYY-MM-DD，可留空）", [], False),
+           "errorHint", "标题不能为空（第 1 行）", []))
+    _bi3 = pa_dlg_mod.BatchImportDialog(
+        [_bi_missing, _a2_c], "300750", "2026-06-30", _a2_store, existing_paths=[_a2_c])
+    check("A组·批量导入确认表·无可用行禁用确定并 errorHint",
+          (_bi3.btn_ok.isEnabled(), _bi3.lb_hint.objectName(), _bi3.lb_hint.text(),
+           _bi3.importable_count(), _bi3.result_entries()),
+          (False, "errorHint", "没有可导入的文件（均已登记或不存在）", 0, []))
+    _bi_empty = pa_dlg_mod.BatchImportDialog([], "300750", "2026-06-30", _a2_store)
+    _bi_empty._on_ok()
+    check("A组·批量导入确认表·空列表 0 行/禁确定/_on_ok 不 accept",
+          (_bi_empty.rows, _bi_empty.table.rowCount(), _bi_empty.btn_ok.isEnabled(),
+           _bi_empty.importable_count(), _bi_empty.skipped_parts(),
+           _bi_empty.other_period_count(), _bi_empty.lb_hint.objectName(),
+           _bi_empty.lb_hint.text(), _bi_empty.result() == pa_dlg_mod.QDialog.Accepted),
+          ([], 0, False, 0, [], 0, "errorHint",
+           "没有可导入的文件（均已登记或不存在）", False))
+    _dlg10 = pa_dlg_mod.ArchiveDialog(_a2_store, "2026-06-30", stocks=_a2_store.stocks())
+    _dlg10.select_stock("000858")
+    _orig_open_files = QFileDialog.getOpenFileNames
+    _orig_bi_exec = pa_dlg_mod.BatchImportDialog.exec
+
+    def _auto_bi_exec(self):
+        self._on_ok()
+        return self.result()
+
+    QFileDialog.getOpenFileNames = staticmethod(lambda *a, **k: ([_a2_ann], ""))
+    pa_dlg_mod.BatchImportDialog.exec = _auto_bi_exec
+    try:
+        _n10 = _dlg10._on_batch_import()
+    finally:
+        QFileDialog.getOpenFileNames = _orig_open_files
+        pa_dlg_mod.BatchImportDialog.exec = _orig_bi_exec
+    check("A组·批量导入集成·无跳过→I3 hint 且 source=import 变脏",
+          (_n10, _dlg10.lb_hint.objectName(), _dlg10.lb_hint.text(),
+           len(_dlg10.files), _dlg10.files[0].source, _dlg10.is_dirty()),
+          (1, "hint", "已批量导入 1 个文件（保存后生效）", 1, "import", True))
+    QFileDialog.getOpenFileNames = staticmethod(
+        lambda *a, **k: ([_bi_missing, _a2_x2025], ""))
+    pa_dlg_mod.BatchImportDialog.exec = _auto_bi_exec
+    try:
+        _n10b = _dlg10._on_batch_import()
+    finally:
+        QFileDialog.getOpenFileNames = _orig_open_files
+        pa_dlg_mod.BatchImportDialog.exec = _orig_bi_exec
+    check("A组·批量导入集成·有跳过/疑似期次→I4 warnHint",
+          (_n10b, _dlg10.lb_hint.objectName(), _dlg10.lb_hint.text(),
+           len(_dlg10.files), _dlg10.files[1].source),
+          (1, "warnHint", "已批量导入 1 个；跳过 1 个：不存在 1、疑似其它期次 1", 2, "import"))
+    _dlg10_saved = _dlg10.save()
+    _dlg10_det = _a2_store.archive("000858", "2026-06-30")
+    check("A组·批量导入落库·source=import 两行",
+          (_dlg10_saved, None if _dlg10_det is None else (
+              len(_dlg10_det.files), sorted({f.source for f in _dlg10_det.files}))),
+          (True, (2, ["import"])))
+    _dlg10_nostock = pa_dlg_mod.ArchiveDialog(
+        _a2_store, "2026-06-30", stocks=_a2_store.stocks())
+    _n10_ns = _dlg10_nostock._on_batch_import()
+    check("A组·批量导入集成·未选股 E8 文案", (_n10_ns, _dlg10_nostock.lb_hint.objectName(),
+          _dlg10_nostock.lb_hint.text()),
+          (0, "warnHint", "请先选择股票（再批量导入）"))
+    _dlg10b = pa_dlg_mod.ArchiveDialog(_a2_store, "2026-06-30", stocks=_a2_store.stocks())
+    _dlg10b.select_stock("600519")
+    _dlg10b.add_paths([_a2_manual])
+    _dlg10b_saved = _dlg10b.save()
+    _dlg10b_det = _a2_store.archive("600519", "2026-06-30")
+    check("A组·普通 add_paths 仍 source=manual 落库",
+          (_dlg10b_det is not None and _dlg10b_det.files[0].source,
+           _dlg10b.files[0].source, _dlg10b_saved),
+          ("manual", "manual", True))
+    _dlg10c = pa_dlg_mod.ArchiveDialog(_a2_store, "2026-06-30", stocks=_a2_store.stocks())
+    _dlg10c.select_stock("000001")
+    QFileDialog.getOpenFileNames = staticmethod(lambda *a, **k: ([], ""))
+    try:
+        _n10_empty = _dlg10c._on_batch_import()
+    finally:
+        QFileDialog.getOpenFileNames = _orig_open_files
+    QFileDialog.getOpenFileNames = staticmethod(lambda *a, **k: ([_a2_b], ""))
+    pa_dlg_mod.BatchImportDialog.exec = lambda self: pa_dlg_mod.QDialog.Rejected
+    try:
+        _n10_rej = _dlg10c._on_batch_import()
+    finally:
+        QFileDialog.getOpenFileNames = _orig_open_files
+        pa_dlg_mod.BatchImportDialog.exec = _orig_bi_exec
+    check("A组·批量导入集成·未选文件/确认表取消→返回 0 且不改 files",
+          (_n10_empty, _n10_rej, _dlg10c.files, _dlg10c.is_dirty()),
+          (0, 0, [], False))
+
+    # ---- G11 导出 15 列 / FOOTER / 提示长度 / 隔离与旧表复核 ----
+    _a2_page2 = periods_page_mod.PeriodsPage(store=_a2_store)
+    _a2_page2.select_period("2026-09-30")
+    _a2_csv_path = os.path.join(_a2_dir, "export_a.csv")
+    _a2_out = _a2_page2.export_csv(_a2_csv_path)
+    with open(_a2_csv_path, "rb") as _fh:
+        _a2_raw = _fh.read()
+    _a2_rows = list(csv.reader(_a2_raw.decode("utf-8-sig").splitlines()))
+    _a2_head, _a2_data = _a2_rows[0], _a2_rows[1:]
+    check("A组·导出·16 列表头与 UTF-8 BOM",
+          (_a2_out == _a2_csv_path, _a2_raw.startswith(b"\xef\xbb\xbf"), _a2_head),
+          (True, True,
+           ["报告期", "代码", "名称", "核对结论", "标签", "备注", "条目类型", "类别", "标题",
+            "日期", "状态", "路径 / URL", "条目备注", "存储方式", "托管路径", "研报要点"]))
+    _a2_hosted_row = next(
+        (r for r in _a2_data if r[1] == "600519" and r[13] == "托管"), None)
+    _a2_link_row = next(
+        (r for r in _a2_data if r[1] == "600519" and r[11] == _a2_a), None)
+    _a2_miss_row = next(
+        (r for r in _a2_data if r[1] == "000858" and r[6] == "文件"), None)
+    _a2_note_row = next(
+        (r for r in _a2_data if r[1] == "000001" and r[6] == "备注"), None)
+    check("A组·导出·hosted 行 存储方式=托管 + 托管路径=hosted_rel + 状态正常",
+          None if _a2_hosted_row is None else (
+              _a2_hosted_row[10], _a2_hosted_row[13], _a2_hosted_row[14]),
+          ("正常", "托管", _a2_page_hosted_rel))
+    check("A组·导出·linked 行 链接+空托管路径 / 缺失状态 / 备注行末两列空",
+          (None if _a2_link_row is None else (
+              _a2_link_row[10], _a2_link_row[13], _a2_link_row[14]),
+           None if _a2_miss_row is None else (
+               _a2_miss_row[10], _a2_miss_row[13], _a2_miss_row[14]),
+           None if _a2_note_row is None else (
+               _a2_note_row[13], _a2_note_row[14]),
+           len(_a2_data)),
+          (("正常", "链接", ""), ("缺失", "链接", ""), ("", ""), 5))
+    check("A组·页脚·FOOTER_TEXT 含 data/report_files 与 rating.db 备份且 ≤140",
+          ("data/report_files" in periods_page_mod.FOOTER_TEXT,
+           "data/rating.db" in periods_page_mod.FOOTER_TEXT,
+           periods_page_mod.FOOTER_TEXT.endswith("一起备份"),
+           len(periods_page_mod.FOOTER_TEXT) <= 140),
+          (True, True, True, True))
+    _a2_page2._hint("长" * 200)
+    _a2_dlg7._hint("长" * 200)
+    _a2_dlg7._warn("长" * 200)
+    _a2_dlg7._error("长" * 200)
+    check("A组·文案上限·页面 hint≤140 / 弹窗 hint≤150 / warn·error≤170 且 tooltip 全文",
+          (len(_a2_page2.lb_hint.text()) <= 140,
+           len(_a2_dlg7.lb_hint.text()) <= 170 and _a2_dlg7.lb_hint.objectName() == "errorHint",
+           _a2_dlg7.lb_hint.toolTip() == "长" * 200,
+           _a2_dlg7._hint("短") or len(_a2_dlg7.lb_hint.text()) <= 150),
+          (True, True, True, True))
+    check("A组·隔离·仓库 data/report_files 不存在 / %TEMP%/report_files 未被本段创建",
+          (os.path.exists(os.path.join(_a2_repo, "data", "report_files")),
+           os.path.exists(_a2_tmp_rf) == _a2_tmp_rf_before),
+          (False, True))
+    check("A组·隔离·临时库/临时 hosted_root/源目录均登记在 _temp_paths",
+          all(p in _temp_paths for p in (
+              _a2_db, _a2_hosted, _a2_dir, _pa_hosted, _pr_hosted)),
+          True)
+    _a2_con = sqlite3.connect(_a2_db)
+    _a2_old_after = _a2_old_counts()
+    _a2_con.close()
+    check("A组·隔离·旧表行数全程复核未变（dim_stock 4 / dim_report_period 3 / 其余 0）",
+          (_a2_old_after == _a2_old_before, _a2_old_after),
+          (True, {"dim_stock": 4, "dim_report_period": 3, "holder_period_stat": 0,
+                  "top10_period_stat": 0, "holder_num_revision": 0}))
+
+    for _w in (_w1, _w2, _w3, _w4, _w5, _w6):
+        _w.deleteLater()
+    for _dlg in (_g4_dlg, _a2_dlg0, _a2_dlg1, _a2_dlg2, _a2_dlg3, _a2_dlg4,
+                 _a2_dlg5, _a2_dlg6, _a2_dlg7, _dlg10, _dlg10_nostock, _dlg10b,
+                 _bi, _bi3, _bi4):
+        _dlg.deleteLater()
+    _a2_page.shutdown()
+    _a2_page2.shutdown()
+    _a2_page.deleteLater()
+    _a2_page2.deleteLater()
+    app.processEvents()
+
+    # ==== 11.10) 报告期档案 B 组（P1-8 单股入口 / P1-9 thesis+标签 / P1-5 待办 / P1-10 粘贴识别 / P1-6 留痕）====
+    # 本段当前只有 B1：P1-8（十大股东三视角恒显【报告期管理】）+ P1-10（extract_urls + 弹窗粘贴识别）。
+    # 零 DDL、全离线：独立临时库 + 显式 hosted_root（不碰 data/rating.db / data/report_files）。
+    # P1-9 / P1-5（B2）与 P1-6（B3）落地后在本段之后续加断言。
+    _b1_db = _tmp("selfcheck_periods_b1.db")
+    for _ext in ("", "-wal", "-shm"):
+        if os.path.exists(_b1_db + _ext):
+            os.remove(_b1_db + _ext)
+    _HStoreRoute(_b1_db).ensure_schema()
+    top10_mod.Top10Store(_b1_db).ensure_schema()
+    _b1_con = sqlite3.connect(_b1_db)
+    _b1_con.executescript(
+        "CREATE TABLE IF NOT EXISTS dim_stock ("
+        "code TEXT PRIMARY KEY, name TEXT, exchange TEXT, first_seen TEXT, last_seen TEXT, "
+        "active INTEGER DEFAULT 1, list_date TEXT, delist_date TEXT, list_status TEXT);"
+        "DELETE FROM dim_stock; DELETE FROM dim_report_period; DELETE FROM holder_period_stat;"
+        "DELETE FROM top10_period_stat; DELETE FROM holder_num_revision;"
+    )
+    for _c, _n, _e in (("600519", "贵州茅台", "SH"), ("000858", "五粮液", "SZ")):
+        _b1_con.execute(
+            "INSERT INTO dim_stock(code,name,exchange,active,list_status) VALUES (?,?,?,1,'L')",
+            (_c, _n, _e))
+    for _e, _k, _y, _dl in (
+        ("2026-09-30", "Q3", 2026, "2026-10-31"),
+        ("2026-06-30", "H1", 2026, "2026-08-31"),
+    ):
+        _b1_con.execute(
+            "INSERT INTO dim_report_period(end_date,kind,fiscal_year,deadline,created_at,note) "
+            "VALUES (?,?,?,?,'2025-01-01 00:00:00','')", (_e, _k, _y, _dl))
+    _b1_con.commit()
+    _b1_con.close()
+
+    _b1_hosted = _tmp("selfcheck_report_files_hosted_b1")
+    _b1_store = pa_mod.PeriodArchiveStore(
+        _b1_db, now_fn=lambda: "2026-12-21 10:00:00", hosted_root=_b1_hosted
+    )
+    _b1_store.ensure_schema()
+
+    # ---- B1-1) extract_urls 纯函数（docs/45 §2.5.2 表的 10 个用例）----
+    _b1_pdf = "https://static.cninfo.com.cn/finalpage/2026-10-28/1223456789.PDF"
+    check("B组·extract_urls·整串就是链接 → 1 条",
+          pa_mod.extract_urls(_b1_pdf), [_b1_pdf])
+    check("B组·extract_urls·整串带首尾空白 → 去空白后 1 条",
+          pa_mod.extract_urls("  https://a.com/x  "), ["https://a.com/x"])
+    check("B组·extract_urls·分享文案遇中文逗号截断",
+          pa_mod.extract_urls("【贵州茅台】2026 三季报公告：https://static.cninfo.com.cn/a/1.PDF，请查收"),
+          ["https://static.cninfo.com.cn/a/1.PDF"])
+    check("B组·extract_urls·遇到中文右括号截断",
+          pa_mod.extract_urls("（见 https://a.com/x）"), ["https://a.com/x"])
+    check("B组·extract_urls·半角括号尾部 ) 被 rstrip 去掉",
+          pa_mod.extract_urls("(https://a.com/x)"), ["https://a.com/x"])
+    check("B组·extract_urls·多链接按出现顺序全取（去重前）",
+          pa_mod.extract_urls("http://a.com/1\nhttp://b.com/2"),
+          ["http://a.com/1", "http://b.com/2"])
+    check("B组·extract_urls·同一链接重复出现去重保序",
+          pa_mod.extract_urls("https://a.com/x https://a.com/x"), ["https://a.com/x"])
+    check("B组·extract_urls·句末英文句点不进链接",
+          pa_mod.extract_urls("见 https://a.com/x. 共 1 条"), ["https://a.com/x"])
+    check("B组·extract_urls·非 http(s) / 无链接 / 空串 → []",
+          (pa_mod.extract_urls("ftp://x"), pa_mod.extract_urls("javascript:alert(1)"),
+           pa_mod.extract_urls("没有链接的一段话"), pa_mod.extract_urls(""),
+           pa_mod.extract_urls(None)),
+          ([], [], [], [], []))
+    check("B组·extract_urls·只做字符串处理不联网（无 poster/request 参数）",
+          (pa_mod.extract_urls.__module__, pa_mod.extract_urls("https://a.com/x")),
+          ("core.period_archive", ["https://a.com/x"]))
+
+    # ---- B1-8) 弹窗模块可见 extract_urls ----
+    check("B组·弹窗模块导入 extract_urls 且槽可调用",
+          (hasattr(pa_dlg_mod, "extract_urls"),
+           pa_dlg_mod.extract_urls is pa_mod.extract_urls,
+           callable(getattr(pa_dlg_mod.ArchiveDialog, "_on_url_text_changed", None)),
+           pa_dlg_mod.extract_urls("见 https://a.com/x。")),
+          (True, True, True, ["https://a.com/x"]))
+
+    # ---- B1-2 ~ B1-5) 弹窗 ed_url 粘贴识别（不读剪贴板，只看文本变化）----
+    _b1_dlg = pa_dlg_mod.ArchiveDialog(_b1_store, "2026-09-30", stocks=_b1_store.stocks())
+    app.processEvents()
+    _b1_hint0 = (_b1_dlg.lb_hint.objectName(), _b1_dlg.lb_hint.text())
+    check("B组·弹窗·粘贴守卫初始态（_url_prev 空 / ed_url 空）",
+          (_b1_dlg._url_prev, _b1_dlg.ed_url.text()), ("", ""))
+    # 逐字键入（每次 +1 字符）→ 不干预、提示不变
+    _b1_dlg.ed_url.setText("h")
+    _b1_dlg.ed_url.setText("ht")
+    check("B组·弹窗·逐字键入 delta=1 不触发识别（文本/提示均不变）",
+          (_b1_dlg.ed_url.text(), _b1_dlg._url_prev,
+           (_b1_dlg.lb_hint.objectName(), _b1_dlg.lb_hint.text())),
+          ("ht", "ht", _b1_hint0))
+    # 纯文本粘贴（delta>1 但识别不到链接）→ 原样留在框里、提示不变、点添加仍报错
+    _b1_dlg.ed_url.setText("一段没有链接的文字")
+    check("B组·弹窗·粘贴纯文本不改文本、不改提示",
+          (_b1_dlg.ed_url.text(), _b1_dlg._url_prev,
+           (_b1_dlg.lb_hint.objectName(), _b1_dlg.lb_hint.text())),
+          ("一段没有链接的文字", "一段没有链接的文字", _b1_hint0))
+    check("B组·弹窗·粘贴纯文本后 add_link 仍失败并报 #errorHint",
+          (_b1_dlg.add_link(), _b1_dlg.lb_hint.objectName(),
+           _b1_dlg.lb_hint.text(), len(_b1_dlg.links)),
+          (False, "errorHint", "只支持 http/https 链接", 0))
+    # 多 URL：只填第 1 个 + warnHint
+    _b1_dlg.ed_url.setText("http://a.com/1\nhttp://b.com/2")
+    check("B组·弹窗·粘贴多链接只填第 1 个并 warnHint 提示",
+          (_b1_dlg.ed_url.text(), _b1_dlg._url_prev, _b1_dlg.lb_hint.objectName(),
+           _b1_dlg.lb_hint.text()),
+          ("http://a.com/1", "http://a.com/1", "warnHint",
+           "已从粘贴内容识别 2 个链接 · 只填入第 1 个（其余请逐个粘贴）"))
+    # 巨潮分享文案：归一为首个 URL + hint + 可直接添加（标题取 default_link_title）
+    _b1_share = "【贵州茅台】2026 三季报公告：https://static.cninfo.com.cn/a/1.PDF，请查收"
+    _b1_dlg.ed_url.setText(_b1_share)
+    check("B组·弹窗·粘贴分享文案归一为首个 URL 并 hint",
+          (_b1_dlg.ed_url.text(), _b1_dlg._url_prev, _b1_dlg.lb_hint.objectName(),
+           _b1_dlg.lb_hint.text()),
+          ("https://static.cninfo.com.cn/a/1.PDF", "https://static.cninfo.com.cn/a/1.PDF",
+           "hint", "已从粘贴内容识别链接 · 按回车或点【添加链接】加入"))
+    check("B组·弹窗·选股（识别后仍可正常选）", _b1_dlg.select_stock("600519"), True)
+    _b1_added = _b1_dlg.add_link()
+    check("B组·弹窗·粘贴识别出的链接可直接 add_link（标题=default_link_title）",
+          (_b1_added, [(l.url, l.title) for l in _b1_dlg.links],
+           pa_mod.default_link_title("https://static.cninfo.com.cn/a/1.PDF")),
+          (True, [("https://static.cninfo.com.cn/a/1.PDF",
+                   "static.cninfo.com.cn · 1.PDF")],
+           "static.cninfo.com.cn · 1.PDF"))
+    check("B组·弹窗·add_link 后输入框清空且 _url_prev 同步复位",
+          (_b1_dlg.ed_url.text(), _b1_dlg._url_prev), ("", ""))
+    check("B组·弹窗·保存后粘贴识别出的链接落库",
+          (_b1_dlg.save(), _b1_dlg.saved,
+           [l.url for l in _b1_store.archive("600519", "2026-09-30").links]),
+          (True, True, ["https://static.cninfo.com.cn/a/1.PDF"]))
+
+    # ---- B1-6) 十大股东：P1-8 三视角恒显【报告期管理】+ 忙碌禁用 ----
+    _b1_t10db = _tmp("selfcheck_top10_b1.db")
+    for _ext in ("", "-wal", "-shm"):
+        if os.path.exists(_b1_t10db + _ext):
+            os.remove(_b1_t10db + _ext)
+    _b1_t10store = top10_mod.Top10Store(_b1_t10db, now_fn=lambda: "2026-12-21 10:00:00")
+    _b1_t10store.ensure_schema()
+    _b1_page = top10_page_mod.Top10Page(store=_b1_t10store)
+    _b1_page._last_activate = 0.0
+    app.processEvents()
+    check("B组·十股东单股·报告期管理可见且空闲可用",
+          (_b1_page._view, _b1_page.btn_periods.isHidden(),
+           _b1_page.btn_periods.isEnabled()), ("stock", False, True))
+    check("B组·十股东·报告期管理 tooltip 含「报告期」「三视角」「不限于当前这只股」",
+          ("报告期" in _b1_page.btn_periods.toolTip(),
+           "三视角" in _b1_page.btn_periods.toolTip(),
+           "不是只针对当前这只股票" in _b1_page.btn_periods.toolTip()),
+          (True, True, True))
+    _b1_page.btn_view_cross.click()
+    app.processEvents()
+    check("B组·十股东跨股·报告期管理仍可见且可用",
+          (_b1_page._view, _b1_page.btn_periods.isHidden(),
+           _b1_page.btn_periods.isEnabled()), ("cross", False, True))
+    _b1_page.btn_view_multi.click()
+    app.processEvents()
+    check("B组·十股东多股·报告期管理仍可见且可用",
+          (_b1_page._view, _b1_page.btn_periods.isHidden(),
+           _b1_page.btn_periods.isEnabled()), ("multi", False, True))
+    _b1_page.btn_view_stock.click()
+    app.processEvents()
+    _b1_page._busy = True
+    _b1_page._sync_backfill_controls()
+    check("B组·十股东单股·忙碌时报告期管理仍可见但禁用",
+          (_b1_page._view, _b1_page.btn_periods.isHidden(),
+           _b1_page.btn_periods.isEnabled()), ("stock", False, False))
+    _b1_page._busy = False
+    _b1_page._sync_backfill_controls()
+    check("B组·十股东单股·忙碌结束恢复可用",
+          (_b1_page.btn_periods.isHidden(), _b1_page.btn_periods.isEnabled()), (False, True))
+
+    # ---- B1-7) 单股 row1 不溢出（确定性计算：可见项最小宽 + 间距 ≤ 面板内宽 1054）----
+    # 为什么不直接读 row1.minimumSize()：未 show() 时 QHBoxLayout 把隐藏项与已隐藏项间的间距
+    # 也计入（离屏实测 1232），show() 后才是 1044（隐藏项被跳过）。这里按同一规则手算，
+    # 不依赖窗口是否显示：隐藏控件不计宽也不占间距，行尾弹簧（isEmpty）不计。
+    _b1_row1 = _b1_page.panel.layout().itemAt(0).layout()
+    _b1_row1_sum = 0
+    _b1_row1_n = 0
+    for _bi in range(_b1_row1.count()):
+        _bit = _b1_row1.itemAt(_bi)
+        _bw = _bit.widget()
+        if _bw is not None:
+            if _bw.isHidden():
+                continue
+            _b1_row1_n += 1
+            _b1_row1_sum += _bw.minimumWidth()
+        elif not _bit.isEmpty():          # 嵌套布局（视角三连 3×50 = 150）
+            _b1_row1_n += 1
+            _b1_row1_sum += _bit.minimumSize().width()
+    _b1_row1_w = _b1_row1_sum + _b1_row1.spacing() * max(0, _b1_row1_n - 1)
+    check("B组·单股 row1 行宽（间距 6 + cb_scope 84 + 9 项最小宽）≤ 面板内宽 1054",
+          (_b1_row1_w <= 1054, _b1_row1_w, _b1_row1.spacing(), _b1_row1_n,
+           _b1_page.cb_scope.minimumWidth()),
+          (True, 1044, 6, 9, 84))
+
+    _b1_dlg.deleteLater()
+    _b1_page.deleteLater()
+    app.processEvents()
+
+    # ==== 11.10-B2) 报告期档案 B 组 B2：P1-9 研报要点 thesis + 标签统计/筛选；P1-5 待办 Tab ====
+    # 独立临时库 + 显式 hosted_root；零新表（D1 只给 period_note 加 thesis 一列，新库进 SCHEMA、
+    # 旧库 ALTER 补列）；全离线，不碰 data/rating.db / data/report_files。
+    _b2_db = _tmp("selfcheck_periods_b2.db")
+    for _ext in ("", "-wal", "-shm"):
+        if os.path.exists(_b2_db + _ext):
+            os.remove(_b2_db + _ext)
+    _HStoreRoute(_b2_db).ensure_schema()
+    top10_mod.Top10Store(_b2_db).ensure_schema()
+    _b2_con = sqlite3.connect(_b2_db)
+    _b2_con.executescript(
+        "CREATE TABLE IF NOT EXISTS dim_stock ("
+        "code TEXT PRIMARY KEY, name TEXT, exchange TEXT, first_seen TEXT, last_seen TEXT, "
+        "active INTEGER DEFAULT 1, list_date TEXT, delist_date TEXT, list_status TEXT);"
+        "DELETE FROM dim_stock; DELETE FROM dim_report_period; DELETE FROM holder_period_stat;"
+        "DELETE FROM top10_period_stat; DELETE FROM holder_num_revision;"
+    )
+    for _c, _n, _e in (("600519", "贵州茅台", "SH"), ("000858", "五粮液", "SZ"),
+                       ("000001", "平安银行", "SZ")):
+        _b2_con.execute(
+            "INSERT INTO dim_stock(code,name,exchange,active,list_status) VALUES (?,?,?,1,'L')",
+            (_c, _n, _e))
+    for _e, _k, _y, _dl in (
+        ("2026-12-31", "FY", 2026, "2027-04-30"),
+        ("2026-09-30", "Q3", 2026, "2026-10-31"),
+        ("2026-06-30", "H1", 2026, "2026-08-31"),
+        ("2024-12-31", "FY", 2024, "2025-04-30"),
+        ("2024-09-30", "Q3", 2024, "2024-10-31"),
+    ):
+        _b2_con.execute(
+            "INSERT INTO dim_report_period(end_date,kind,fiscal_year,deadline,created_at,note) "
+            "VALUES (?,?,?,?,'2025-01-01 00:00:00','')", (_e, _k, _y, _dl))
+    for _e, _raw in (("2026-09-30", 400), ("2026-06-30", 390),
+                     ("2024-12-31", 380), ("2024-09-30", 370)):
+        _b2_con.execute(
+            "INSERT INTO holder_period_stat(end_date,fetched_at,run_id,pages,raw_rows,raw_codes,"
+            "valid_codes,valid_shsz,bj_codes,null_codes,multi_codes,revised_codes,max_ann_date,"
+            "state,frozen,new_after_freeze) VALUES (?,?,?,?,?,?,?,?,0,?,?,?,?,?,0,?)",
+            (_e, "2026-10-29 10:00:00", 7, 3, _raw, 5, 5, 5, 1, 2, 1, "2026-10-28", "stable", 0))
+    for _ds, _e in (("floatholders", "2026-09-30"), ("holders", "2026-09-30"),
+                    ("floatholders", "2026-06-30"), ("floatholders", "2024-12-31")):
+        _b2_con.execute(
+            "INSERT INTO top10_period_stat(dataset,end_date,fetched_at,run_id,pages,raw_rows,"
+            "raw_codes,shsz_codes,bj_codes,boards,multi_ann_codes,dup_name_codes,max_ann_date,"
+            "complete,updated_at) VALUES (?,?,?,?,?,?,?,?,0,?,?,?,'2026-10-28',1,"
+            "'2026-10-29 11:00:00')",
+            (_ds, _e, "2026-10-29 11:00:00", 5, 9, 40, 4, 4, 4, 1, 0))
+    _b2_con.commit()
+    _b2_con.close()
+
+    # ---- B2-11) 新库结构：period_note 带 thesis（memo 之后）；仍 3 表 5 索引 ----
+    _b2_hosted = _tmp("selfcheck_report_files_hosted_b2")
+    _b2_store = pa_mod.PeriodArchiveStore(
+        _b2_db, now_fn=lambda: "2026-12-20 15:30:00", hosted_root=_b2_hosted
+    )
+    _b2_store.ensure_schema()
+    _b2_con = sqlite3.connect(_b2_db)
+    _b2_cols = [r[1] for r in _b2_con.execute("PRAGMA table_info(period_note)")]
+    _b2_tabs_names = sorted(r[0] for r in _b2_con.execute(
+        "SELECT name FROM sqlite_master WHERE type='table' AND name LIKE 'period_%'"))
+    _b2_idx_names = sorted(r[0] for r in _b2_con.execute(
+        "SELECT name FROM sqlite_master WHERE type='index' AND tbl_name LIKE 'period_%' "
+        "AND name NOT LIKE 'sqlite_autoindex%'"))
+    _b2_con.close()
+    check("B组·B2·新库 period_note 列序（thesis 在 memo 之后）", _b2_cols,
+          ["ts_code", "end_date", "conclusion", "tags", "memo", "thesis",
+           "created_at", "updated_at"])
+    check("B组·B2·零新表/零新索引（period_% 共 4 表 7 索引：B2 自身不加表，第 4 表是 B3 的 period_item_log）",
+          (_b2_tabs_names, _b2_idx_names),
+          (["period_file", "period_item_log", "period_link", "period_note"],
+           ["idx_period_file_archive", "idx_period_file_sha", "idx_period_link_archive",
+            "idx_period_log_code", "idx_period_log_end",
+            "uq_period_file_path", "uq_period_link_url"]))
+
+    # ---- B2-1) D1 旧库迁移：无 thesis 的 period_note → ensure_schema 幂等 ALTER 补列 ----
+    _b2_leg = _tmp("selfcheck_periods_b2_legacy.db")
+    for _ext in ("", "-wal", "-shm"):
+        if os.path.exists(_b2_leg + _ext):
+            os.remove(_b2_leg + _ext)
+    _b2_leg_con = sqlite3.connect(_b2_leg)
+    _b2_leg_con.executescript(
+        pa_mod.SCHEMA.replace("    thesis     TEXT NOT NULL DEFAULT '',\n", ""))
+    _b2_leg_con.execute(
+        "INSERT INTO period_note(ts_code, end_date, conclusion, tags, memo, created_at, updated_at) "
+        "VALUES ('600519','2026-09-30','ok','已读','旧备注','2026-10-01 09:00:00','2026-10-02 10:00:00')"
+    )
+    _b2_leg_con.commit()
+    _b2_leg_cols0 = [r[1] for r in _b2_leg_con.execute("PRAGMA table_info(period_note)")]
+    _b2_leg_con.close()
+    check("B组·B2·D1 旧库迁移·夹具 period_note 无 thesis 列",
+          ("thesis" in _b2_leg_cols0, _b2_leg_cols0),
+          (False, ["ts_code", "end_date", "conclusion", "tags", "memo", "created_at", "updated_at"]))
+    _b2_leg_store = pa_mod.PeriodArchiveStore(
+        _b2_leg, now_fn=lambda: "2026-12-20 15:30:00",
+        hosted_root=_tmp("selfcheck_report_files_hosted_b2_legacy"))
+    _b2_leg_store.ensure_schema()
+    _b2_leg_con = sqlite3.connect(_b2_leg)
+    _b2_leg_cols1 = [r[1] for r in _b2_leg_con.execute("PRAGMA table_info(period_note)")]
+    _b2_leg_con.close()
+    check("B组·B2·D1 旧库迁移·ensure_schema 以 ALTER 补 thesis（旧库加在列序末尾）",
+          _b2_leg_cols1,
+          ["ts_code", "end_date", "conclusion", "tags", "memo", "created_at", "updated_at",
+           "thesis"])
+    _b2_leg_det = _b2_leg_store.archive("600519", "2026-09-30")
+    _b2_leg_stat = _b2_leg_store.tag_stats()
+    check("B组·B2·D1 旧库迁移·旧行回读 thesis=='' 且原字段/统计可用",
+          (None if _b2_leg_det is None else (
+              _b2_leg_det.thesis, _b2_leg_det.memo, _b2_leg_det.tags, _b2_leg_det.conclusion),
+           [(s.tag, s.count, s.periods, s.last_at) for s in _b2_leg_stat]),
+          (("", "旧备注", ["已读"], "ok"),
+           [("已读", 1, ("2026-09-30",), "2026-10-02 10:00:00")]))
+    _b2_leg_store.ensure_schema()
+    _b2_leg_store2 = pa_mod.PeriodArchiveStore(
+        _b2_leg, now_fn=lambda: "2026-12-20 15:30:00",
+        hosted_root=_tmp("selfcheck_report_files_hosted_b2_legacy2"))
+    _b2_leg_store2.ensure_schema()
+    _b2_leg_con = sqlite3.connect(_b2_leg)
+    _b2_leg_cols2 = [r[1] for r in _b2_leg_con.execute("PRAGMA table_info(period_note)")]
+    _b2_leg_n = _b2_leg_con.execute("SELECT COUNT(*) FROM period_note").fetchone()[0]
+    _b2_leg_con.close()
+    check("B组·B2·D1 旧库迁移·幂等（再跑 / 新实例 ensure 不抛、列不加倍、旧行仍在）",
+          (_b2_leg_cols2, _b2_leg_n), (_b2_leg_cols1, 1))
+
+    # ---- B2-2) thesis 三态读写（草稿用 000001/2024-09-30，用完删除不留痕） ----
+    _b2_dir = _tmp("selfcheck_periods_b2_files")
+    os.makedirs(_b2_dir, exist_ok=True)
+    _b2_f1 = os.path.join(_b2_dir, "茅台2026三季报.pdf")
+    with open(_b2_f1, "wb") as _fh:
+        _fh.write(b"%PDF-1.4" * 100)
+
+    def _b2_err(**kw):
+        try:
+            _b2_store.save_archive("000001", "2024-09-30", **kw)
+        except pa_mod.PeriodArchiveError as exc:
+            return str(exc)
+        return ""
+
+    _b2_r1 = _b2_store.save_archive("000001", "2024-09-30", conclusion="ok", thesis="  第一版要点  ")
+    _b2_d1 = _b2_store.archive("000001", "2024-09-30")
+    check("B组·B2·save_archive(thesis=…) 落库并 strip 回读（archive 与 archives 均带）",
+          (_b2_r1.created, _b2_d1.thesis, _b2_store.archives("2024-09-30")[0].thesis),
+          (True, "第一版要点", "第一版要点"))
+    _b2_store.save_archive("000001", "2024-09-30", conclusion="ok", memo="补备注")
+    _b2_keep = _b2_store.archive("000001", "2024-09-30")
+    _b2_store.save_archive("000001", "2024-09-30", conclusion="ok", memo="补备注", thesis="第二版要点")
+    _b2_v2 = _b2_store.archive("000001", "2024-09-30").thesis
+    _b2_store.save_archive("000001", "2024-09-30", conclusion="ok", memo="补备注", thesis="")
+    _b2_cleared = _b2_store.archive("000001", "2024-09-30")
+    check("B组·B2·thesis 三态：None 保留旧值 / 覆盖 / 空串清空",
+          (_b2_keep.thesis, _b2_keep.memo, _b2_v2, _b2_cleared.thesis, _b2_cleared.memo),
+          ("第一版要点", "补备注", "第二版要点", "", "补备注"))
+    _b2_del_scratch = _b2_store.delete_archive("000001", "2024-09-30")
+    check("B组·B2·草稿档案删除（回 None；B2 不写留痕）",
+          (_b2_del_scratch.total, _b2_store.archive("000001", "2024-09-30")), (1, None))
+    check("B组·B2·thesis 1001 字 → PeriodArchiveError 文案且不落库",
+          (_b2_err(thesis="字" * 1001), _b2_store.archive("000001", "2024-09-30")),
+          ("研报要点过长（≤1000 字）", None))
+    check("B组·B2·clean_thesis 边界（strip / 1000 通过 / 1001 报错 / None→''）",
+          (pa_mod.clean_thesis("  a  "), len(pa_mod.clean_thesis("字" * 1000)),
+           pa_mod.clean_thesis(None), _pa_err(lambda: pa_mod.clean_thesis("字" * 1001))),
+          ("a", 1000, "", "研报要点过长（≤1000 字）"))
+
+    # ---- B2-3) 只填 thesis 可保存；空白 thesis 不可单独保存（空档案文案保持原样） ----
+    check("B组·B2·空白 thesis 不可单独保存（空档案提示文案保持 P0 原文）",
+          _b2_err(thesis="   "),
+          "空档案不保存（至少填结论 / 标签 / 备注 / 文件 / 链接 之一）")
+    _b2_r_only = _b2_store.save_archive("000001", "2026-09-30", thesis="只填研报要点也能保存")
+    _b2_d_only = _b2_store.archive("000001", "2026-09-30")
+    check("B组·B2·只填研报要点（结论未核 / 无标签 / 无备注 / 无文件 / 无链接）可保存",
+          (_b2_r_only.created, _b2_d_only.conclusion, _b2_d_only.tags, _b2_d_only.memo,
+           _b2_d_only.thesis, len(_b2_d_only.files), len(_b2_d_only.links)),
+          (True, "unchecked", [], "", "只填研报要点也能保存", 0, 0))
+
+    # ---- 夹具播种：600519（齐备 + 文件/链接 + 标签含 aXb）、000858（仅备注 + 含 %/_ 标签）----
+    _b2_store.save_archive(
+        "600519", "2026-09-30", conclusion="ok", tags=["已读", "关键期", "aXb"],
+        memo="三季报已核对", thesis="目标价 2000 元，护城河稳固",
+        files=[{"path": _b2_f1}],
+        links=[{"url": "https://static.cninfo.com.cn/a/1.PDF", "link_type": "cninfo"}],
+    )
+    _b2_store.save_archive(
+        "000858", "2026-09-30", conclusion="doubt", tags=["待读", "100%", "a_b"],
+        memo="仅备注无附件",
+    )
+
+    # ---- B2-4) keyword 搜 thesis / summary_flat 回退 / _ARCHIVE_SORT["memo"] ----
+    check("B组·B2·archives(keyword) 命中 thesis 关键词（仅命中对应档案）",
+          ([a.ts_code for a in _b2_store.archives("2026-09-30", keyword="目标价")],
+           [a.ts_code for a in _b2_store.archives("2026-09-30", keyword="研报要点")],
+           [a.ts_code for a in _b2_store.archives("2026-09-30", keyword="护城河")]),
+          (["600519"], ["000001"], ["600519"]))
+    _b2_row_memo = pa_mod.ArchiveRow("600519", memo="备注  优先", thesis="目标价 2000 元")
+    _b2_row_th = pa_mod.ArchiveRow("000001", thesis="  目标价 2000 元\n  护城河  ")
+    _b2_row_long = pa_mod.ArchiveRow("000001", thesis="字" * 80)
+    _b2_row_60 = pa_mod.ArchiveRow("000001", thesis="a" * 60)
+    _b2_row_none = pa_mod.ArchiveRow("000001")
+    check("B组·B2·summary_flat 回退（memo 优先 / 单行要点：前缀 / >60 截断加 … / 恰 60 不加 / 空 → ''）",
+          (_b2_row_memo.summary_flat, _b2_row_th.summary_flat,
+           _b2_row_long.summary_flat, _b2_row_60.summary_flat, _b2_row_none.summary_flat),
+          ("备注 优先", "要点：目标价 2000 元 护城河",
+           "要点：" + "字" * 60 + "…", "要点：" + "a" * 60, ""))
+    check("B组·B2·_ARCHIVE_SORT['memo'] 使用 summary_flat（memo 空回退要点）",
+          (periods_page_mod._ARCHIVE_SORT["memo"](_b2_row_th),
+           periods_page_mod._ARCHIVE_SORT["memo"](_b2_row_none)),
+          ("要点：目标价 2000 元 护城河", ""))
+
+    # ---- B2-6) tag_stats / archives(tag) 精确匹配 ----
+    _b2_stats = _b2_store.tag_stats()
+    check("B组·B2·tag_stats 排序（count↓、同数 tag↑）与 count/periods/last_at",
+          [(s.tag, s.count, s.periods, s.last_at) for s in _b2_stats],
+          [("100%", 1, ("2026-09-30",), "2026-12-20 15:30:00"),
+           ("aXb", 1, ("2026-09-30",), "2026-12-20 15:30:00"),
+           ("a_b", 1, ("2026-09-30",), "2026-12-20 15:30:00"),
+           ("关键期", 1, ("2026-09-30",), "2026-12-20 15:30:00"),
+           ("已读", 1, ("2026-09-30",), "2026-12-20 15:30:00"),
+           ("待读", 1, ("2026-09-30",), "2026-12-20 15:30:00")])
+    check("B组·B2·tag_stats(end_date) 指定期次 / 其它期为空 / 非法期次报错",
+          ([(s.tag, s.count) for s in _b2_store.tag_stats("2026-09-30")],
+           _b2_store.tag_stats("2026-06-30"),
+           _pa_err(lambda: _b2_store.tag_stats("2026/13/40"))),
+          ([("100%", 1), ("aXb", 1), ("a_b", 1), ("关键期", 1), ("已读", 1), ("待读", 1)],
+           [], "报告期格式无效：'2026/13/40'"))
+    check("B组·B2·archives(tag='待读') 只回含该标签档案",
+          [a.ts_code for a in _b2_store.archives("2026-09-30", tag="待读")], ["000858"])
+    check("B组·B2·archives(tag) 精确匹配：含 % 的 100% 命中、100 不命中",
+          ([a.ts_code for a in _b2_store.archives("2026-09-30", tag="100%")],
+           [a.ts_code for a in _b2_store.archives("2026-09-30", tag="100")]),
+          (["000858"], []))
+    check("B组·B2·archives(tag) 精确匹配：含 _ 的 a_b 不误匹配 aXb",
+          ([a.ts_code for a in _b2_store.archives("2026-09-30", tag="a_b")],
+           [a.ts_code for a in _b2_store.archives("2026-09-30", tag="aXb")]),
+          (["000858"], ["600519"]))
+    check("B组·B2·archives(tag='') 与旧签名逐字一致；tag 与 keyword/ts_code 取交集（AND）",
+          ([a.ts_code for a in _b2_store.archives("2026-09-30")],
+           [a.ts_code for a in _b2_store.archives("2026-09-30", tag="")],
+           [a.ts_code for a in _b2_store.archives("2026-09-30", tag="待读", keyword="五粮液")],
+           [a.ts_code for a in _b2_store.archives("2026-09-30", tag="待读", ts_code="600519")],
+           [a.ts_code for a in _b2_store.archives("2026-09-30", tag="待读", ts_code="000858")]),
+          (["000001", "000858", "600519"], ["000001", "000858", "600519"],
+           ["000858"], [], ["000858"]))
+
+    # ---- B2-9) todo_scan / todo_of / deadline_text / TodoRow（docs/45 §2.1.4 口径） ----
+    _b2_scan = _b2_store.todo_scan()
+    check("B组·B2·todo_scan 只回出现过档案的期次（2026-09-30：待补附件 2 / 待核对 1）",
+          [(r.end_date, r.fill_items, r.no_file, r.unchecked) for r in _b2_scan],
+          [("2026-09-30", (), 2, 1)])
+    _b2_ov = {o.end_date: o for o in _b2_store.overview()}
+    _b2_agg = {r.end_date: r for r in _b2_scan}
+    _b2_td = {e: pa_mod.todo_of(ov, _b2_agg.get(e)) for e, ov in _b2_ov.items()}
+    check("B组·B2·todo_of·2026-09-30 待补附件 2 / 待核对 1 / 无待回填（total=3）",
+          (_b2_td["2026-09-30"].fill_items, _b2_td["2026-09-30"].no_file,
+           _b2_td["2026-09-30"].unchecked, _b2_td["2026-09-30"].total,
+           _b2_td["2026-09-30"].has_todo, _b2_td["2026-09-30"].parts_text()),
+          ((), 2, 1, 3, True, "待回填 0 · 待补附件 2 · 待核对 1"))
+    check("B组·B2·todo_of·2026-06-30 待回填 1（十大股东未回填）/ 2024-12-31 待回填 1（窗口内第 8 期）",
+          (_b2_td["2026-06-30"].fill_items, _b2_td["2026-06-30"].total,
+           _b2_td["2024-12-31"].fill_items, _b2_td["2024-12-31"].total),
+          (("十大股东未回填",), 1, ("十大股东未回填",), 1))
+    check("B组·B2·todo_of·2024-09-30 窗口外=0 / 2026-12-31 未到期无档案=0",
+          (_b2_td["2024-09-30"].has_todo, _b2_td["2024-09-30"].total,
+           _b2_td["2026-12-31"].has_todo, _b2_td["2026-12-31"].total),
+          (False, 0, False, 0))
+    _b2_ov_c = pa_mod.PeriodOverview(
+        end_date="2026-09-30", kind_label="三季报", deadline="2026-10-31",
+        today="2026-12-20", holder=pa_mod.HolderStat("2026-09-30", raw_rows=10, state="collecting"))
+    _b2_td_c = pa_mod.todo_of(_b2_ov_c, (2, 1))
+    _b2_ov_c0 = pa_mod.PeriodOverview(
+        end_date="2026-09-30", today="2026-12-20",
+        holder=pa_mod.HolderStat("2026-09-30", raw_rows=0, state="collecting"))
+    check("B组·B2·todo_of·collecting 且 raw_rows>0 追加「股东户数采集中」（二元组 agg）；raw_rows==0 不追加",
+          (_b2_td_c.fill_items, _b2_td_c.no_file, _b2_td_c.unchecked, _b2_td_c.total,
+           _b2_td_c.parts_text(), pa_mod.todo_of(_b2_ov_c0).fill_items),
+          (("股东户数采集中",), 2, 1, 4, "待回填 1 · 待补附件 2 · 待核对 1",
+           ("股东户数未拉取",)))
+    _b2_td_obj = pa_mod.todo_of(_b2_ov_c0, pa_mod.TodoRow("2026-09-30", no_file=3, unchecked=4))
+    check("B组·B2·todo_of·agg 为 TodoRow 取属性 / None 视 0；TodoRow total/has_todo/parts_text",
+          (_b2_td_obj.no_file, _b2_td_obj.unchecked, pa_mod.todo_of(_b2_ov_c0).no_file,
+           pa_mod.todo_of(_b2_ov_c0).unchecked,
+           pa_mod.TodoRow("2026-09-30", ("a", "b"), 2, 3).total,
+           pa_mod.TodoRow("2026-09-30", ("a", "b"), 2, 3).parts_text(),
+           pa_mod.TodoRow("x").total, pa_mod.TodoRow("x").has_todo),
+          (3, 4, 0, 0, 7, "待回填 2 · 待补附件 2 · 待核对 3", 0, False))
+    check("B组·B2·deadline_text 四档（已过 / 今日 / ≤7 天 / >7 天 / 空 / 非法）",
+          (pa_mod.deadline_text("2026-12-20", "2026-12-17"),
+           pa_mod.deadline_text("2026-12-20", "2026-12-20"),
+           pa_mod.deadline_text("2026-12-20", "2026-12-26"),
+           pa_mod.deadline_text("2026-12-20", "2026-12-27"),
+           pa_mod.deadline_text("2026-12-20", "2026-12-28"),
+           pa_mod.deadline_text("2026-12-20", ""),
+           pa_mod.deadline_text("", "2026-12-20"),
+           pa_mod.deadline_text("2026-12-20", "2026/13/40")),
+          ("已过法定截止 3 天", "今日法定截止", "距法定截止 6 天", "距法定截止 7 天",
+           "", "", "", ""))
+
+    # ---- B2-10) 页面「待办」Tab：结构 / 汇总 / 着色 / tooltip / 双击跳转 / 筛选 / 错误态 ----
+    _b2_page = periods_page_mod.PeriodsPage(store=_b2_store)
+    app.processEvents()
+    check("B组·B2·页面·右栏 5 个 Tab（B3 追加第 5 个「操作留痕」），前 4 个不变",
+          (_b2_page.tabs.count(),
+           [_b2_page.tabs.tabText(i) for i in range(_b2_page.tabs.count())]),
+          (5, ["股票档案", "数据集覆盖", "修订日志", "待办", "操作留痕"]))
+    check("B组·B2·页面·默认选中 2026-09-30；无筛选时 status_payload 逐字不变",
+          (_b2_page._selected_end, _b2_page._selected_code, _b2_page.period_model.rowCount(),
+           _b2_page.status_payload()),
+          ("2026-09-30", "000001", 5,
+           {"label": "报告期", "snap_at": "", "rows": 5, "hits": 5, "criteria": "", "unit": "期"}))
+    check("B组·B2·页面·初始提示/摘要条/页脚保持原样（B2 未动被锁定文案）",
+          (_b2_page.lb_hint.text(), _b2_page.lb_summary.text(),
+           _b2_page.lb_footer.text() == periods_page_mod.FOOTER_TEXT),
+          ("已读取 5 期 · 有档案 1 期 · 本期档案 3 只",
+           "2026-09-30 · 三季报 · 法定截止 2026-10-31 · 户数 稳定 · 十流 全市场 · 十股 全市场",
+           True))
+    _b2_todo_txt = [
+        [_b2_page.todo_model.data(_b2_page.todo_model.index(r, c)) for c in range(6)]
+        for r in range(_b2_page.todo_model.rowCount())
+    ]
+    check("B组·B2·待办 Tab·3 行（2026-09-30 / 2026-06-30 / 2024-12-31，按 end_date 降序）",
+          _b2_todo_txt,
+          [["2026-09-30", "三季报", "—", "2", "1", "已过法定截止 50 天"],
+           ["2026-06-30", "半年报", "十大股东未回填", "—", "—", "已过法定截止 111 天"],
+           ["2024-12-31", "年报", "十大股东未回填", "—", "—", "已过法定截止 599 天"]])
+    check("B组·B2·待办 Tab·汇总文案（待办 3 期 · 待回填 2 · 待补附件 2 · 待核对 1）",
+          (_b2_page.lb_todo_info.objectName(), _b2_page.lb_todo_info.text()),
+          ("hint", "待办 3 期 · 待回填 2 · 待补附件 2 · 待核对 1"))
+
+    def _b2_fg(model, r):
+        out = []
+        for c in range(model.columnCount()):
+            color = model.data(model.index(r, c), Qt.ForegroundRole)
+            out.append(color.name() if color is not None else None)
+        return out
+
+    check("B组·B2·待办 Tab·琥珀 #b06000（待回填/非零计数/已过期限）与 — 灰（#9aa0a6）",
+          (_b2_fg(_b2_page.todo_model, 0), _b2_fg(_b2_page.todo_model, 1)),
+          ([None, None, "#9aa0a6", "#b06000", "#b06000", "#b06000"],
+           [None, None, "#b06000", "#9aa0a6", "#9aa0a6", "#b06000"]))
+    check("B组·B2·待办 Tab·tooltip（逐项来源 / 待补附件口径 / 待核对口径 / 法定截止与期限）",
+          (_b2_page.todo_model.data(_b2_page.todo_model.index(0, 2), Qt.ToolTipRole),
+           _b2_page.todo_model.data(_b2_page.todo_model.index(1, 2), Qt.ToolTipRole),
+           _b2_page.todo_model.data(_b2_page.todo_model.index(0, 3), Qt.ToolTipRole),
+           _b2_page.todo_model.data(_b2_page.todo_model.index(0, 4), Qt.ToolTipRole),
+           _b2_page.todo_model.data(_b2_page.todo_model.index(0, 5), Qt.ToolTipRole)),
+          (None, "逐项：十大股东未回填（来自 holder_period_stat / top10_period_stat）",
+           "有档案但未挂任何文件（链接不计）的只数", "核对结论 = 未核 的只数",
+           "法定截止 2026-10-31 · 已过法定截止 50 天"))
+    check("B组·B2·档案表·备注列回退显示「要点：…」（000001 仅要点行）",
+          (_b2_page.archive_model.rowCount(),
+           _b2_page.archive_model.data(_b2_page.archive_model.index(0, 5))),
+          (3, "要点：只填研报要点也能保存"))
+    check("B组·B2·档案表·备注列 tooltip 追加「研报要点：…」（空则（无研报要点））",
+          (_b2_page.archive_model.data(_b2_page.archive_model.index(0, 5), Qt.ToolTipRole),
+           _b2_page.archive_model.data(_b2_page.archive_model.index(1, 5), Qt.ToolTipRole),
+           _b2_page.archive_model.data(_b2_page.archive_model.index(2, 5), Qt.ToolTipRole)),
+          ("（无备注）\n研报要点：只填研报要点也能保存",
+           "仅备注无附件\n研报要点：（无研报要点）",
+           "三季报已核对\n研报要点：目标价 2000 元，护城河稳固"))
+    _b2_page.tabs.setCurrentIndex(3)
+    _b2_page._on_todo_double_clicked(_b2_page.todo_model.index(1, 0))
+    check("B组·B2·待办 Tab·双击行 → 选中该期 + 跳回「股票档案」Tab(0)；待办行仍 3（与选中哪期无关）",
+          (_b2_page._selected_end, _b2_page.tabs.currentIndex(),
+           _b2_page.lb_summary.text(), _b2_page.todo_model.rowCount()),
+          ("2026-06-30", 0,
+           "2026-06-30 · 半年报 · 法定截止 2026-08-31 · 户数 稳定 · 十流 全市场 · 十股 未填 · "
+           "待补：十大股东未回填", 3))
+    _b2_page.select_period("2026-09-30")
+    _b2_page.cb_year.setCurrentIndex(_b2_page.cb_year.findData("2024"))
+    check("B组·B2·待办 Tab·筛年份 2024 → 只余 2024-12-31 一行且汇总随之",
+          (_b2_page.todo_model.rowCount(),
+           [_b2_page.todo_model.data(_b2_page.todo_model.index(0, c)) for c in range(6)],
+           _b2_page.lb_todo_info.text()),
+          (1, ["2024-12-31", "年报", "十大股东未回填", "—", "—", "已过法定截止 599 天"],
+           "待办 1 期 · 待回填 1 · 待补附件 0 · 待核对 0"))
+    _b2_page.cb_kind.setCurrentIndex(_b2_page.cb_kind.findData("Q3"))
+    check("B组·B2·待办 Tab·2024+三季报 无待办 → 空态文案",
+          (_b2_page.todo_model.rowCount(), _b2_page.lb_todo_info.text()),
+          (0, "暂无待办 · 当前筛选范围内到期期次均已齐备"))
+    _b2_page.cb_kind.setCurrentIndex(_b2_page.cb_kind.findData("Q1"))
+    check("B组·B2·待办 Tab·无匹配期次（_view_periods 为空）→ 同右栏空态文案、0 行",
+          (_b2_page._view_periods, _b2_page.todo_model.rowCount(),
+           _b2_page.lb_todo_info.objectName(), _b2_page.lb_todo_info.text()),
+          ([], 0, "hint", "请先在左侧选择一个报告期"))
+    _b2_page.cb_kind.setCurrentIndex(_b2_page.cb_kind.findData(""))
+    _b2_page.cb_year.setCurrentIndex(_b2_page.cb_year.findData(""))
+    check("B组·B2·待办 Tab·筛选复位恢复 5 期 / 3 待办行",
+          (_b2_page.period_model.rowCount(), _b2_page.todo_model.rowCount()), (5, 3))
+
+    # ---- B2-10) todo_scan 抛异常 → 错误态、整页不炸；恢复后 reload 重建 ----
+    _b2_orig_scan = _b2_store.todo_scan
+
+    def _b2_boom_scan():
+        raise RuntimeError("simulated todo_scan failure")
+
+    _b2_store.todo_scan = _b2_boom_scan
+    try:
+        _b2_page.reload(keep_end="2026-09-30", hint=False)
+        _b2_err_state = (_b2_page._todo_error, _b2_page.lb_todo_info.objectName(),
+                         _b2_page.lb_todo_info.text(), _b2_page.todo_model.rowCount(),
+                         _b2_page.period_model.rowCount())
+    finally:
+        _b2_store.todo_scan = _b2_orig_scan
+    check("B组·B2·todo_scan 抛异常 → 待办 Tab errorHint 错误态且期次表仍 5 行",
+          _b2_err_state,
+          (True, "errorHint", "待办统计读取失败 · 点【刷新】重试", 0, 5))
+    _b2_page.reload(keep_end="2026-09-30", hint=False)
+    check("B组·B2·todo_scan 恢复后 reload 清错误态并重建 3 行待办",
+          (_b2_page._todo_error, _b2_page.lb_todo_info.objectName(),
+           _b2_page.lb_todo_info.text(), _b2_page.todo_model.rowCount()),
+          (False, "hint", "待办 3 期 · 待回填 2 · 待补附件 2 · 待核对 1", 3))
+
+    # ---- B2-7) 标签下拉 cb_tag：选项 / tooltip / 双筛 / criteria / 与搜索·股票 AND ----
+    check("B组·B2·标签下拉·选项「全部」+ {tag}（n）按统计顺序",
+          [_b2_page.cb_tag.itemText(i) for i in range(_b2_page.cb_tag.count())],
+          ["全部", "100%（1）", "aXb（1）", "a_b（1）", "关键期（1）", "已读（1）", "待读（1）"])
+    check("B组·B2·标签下拉·项 tooltip「全量 n 只 · 涉及 k 期 · 最近 MM-DD HH:MM」",
+          (_b2_page.cb_tag.itemData(0, Qt.ToolTipRole),
+           _b2_page.cb_tag.itemData(_b2_page.cb_tag.findData("待读"), Qt.ToolTipRole)),
+          ("不按标签筛选（显示全部期次与档案）",
+           "全量 1 只 · 涉及 1 期 · 最近 12-20 15:30"))
+    _b2_page.cb_tag.setCurrentIndex(_b2_page.cb_tag.findData("待读"))
+    check("B组·B2·标签筛选·左表只留含该标签档案的期次 + criteria 追加「标签 待读」",
+          ([o.end_date for o in _b2_page._view_periods], _b2_page.period_model.rowCount(),
+           _b2_page._tag_filter, _b2_page._criteria_label(),
+           _b2_page.status_payload()["criteria"], _b2_page.status_payload()["hits"]),
+          (["2026-09-30"], 1, "待读", "标签 待读", "标签 待读", 1))
+    check("B组·B2·标签筛选·右栏档案表只列含该标签档案（空态清空）",
+          ([a.ts_code for a in _b2_page._archives], _b2_page._selected_end,
+           _b2_page._selected_code, _b2_page.archive_table.empty_text),
+          (["000858"], "2026-09-30", "000858", ""))
+    _b2_page.ed_search.setText("茅台")
+    _b2_search_miss = (_b2_page.archive_model.rowCount(), _b2_page.archive_table.empty_text)
+    _b2_page.ed_search.setText("五粮液")
+    _b2_search_hit = [a.ts_code for a in _b2_page._archives]
+    check("B组·B2·标签筛选·与搜索 AND（茅台 → 0 行且 keyword 空态优先；五粮液 → 000858）",
+          (_b2_search_miss, _b2_search_hit), ((0, "无匹配档案 · 清空搜索词"), ["000858"]))
+    _b2_page.ed_search.setText("")
+    _b2_page.ed_stock.setText("600519")
+    check("B组·B2·标签筛选·与股票筛选 AND（600519 无「待读」档案 → 换标签空态文案）",
+          ([o.end_date for o in _b2_page._view_periods],
+           [a.ts_code for a in _b2_page._archives],
+           _b2_page.archive_table.empty_text, _b2_page._criteria_label(),
+           _b2_page.status_payload()["criteria"]),
+          (["2026-09-30"], [], "本期无「待读」标签的档案 · 清空标签筛选或换期",
+           "股票 600519 · 标签 待读", "股票 600519 · 标签 待读"))
+    _b2_page.ed_stock.setText("")
+    _b2_page.cb_tag.setCurrentIndex(_b2_page.cb_tag.findData(""))
+    check("B组·B2·标签筛选·切回「全部」恢复 5 期 / 3 档案 / criteria 与 _tag_periods 清空",
+          ([o.end_date for o in _b2_page._view_periods],
+           sorted(a.ts_code for a in _b2_page._archives),
+           _b2_page._criteria_label(), _b2_page.status_payload()["criteria"],
+           _b2_page._tag_periods),
+          (["2026-12-31", "2026-09-30", "2026-06-30", "2024-12-31", "2024-09-30"],
+           ["000001", "000858", "600519"], "", "", set()))
+
+    # ---- B2-8) 保存新标签后 reload：cb_tag 出现新选项、计数 +1、跨期聚合 ----
+    _b2_store.save_archive("600519", "2026-06-30", conclusion="ok", tags=["已读", "新标签"])
+    _b2_store.save_archive("000858", "2026-06-30", conclusion="doubt", tags=["待读"])
+    _b2_page.reload(keep_end="2026-09-30", hint=False)
+    check("B组·B2·保存新标签后 reload：cb_tag 出现「新标签（1）」、已读（2）、待读（2）",
+          (_b2_page.cb_tag.findData("新标签") >= 0,
+           [_b2_page.cb_tag.itemText(_b2_page.cb_tag.findData(t))
+            for t in ("新标签", "已读", "待读")]),
+          (True, ["新标签（1）", "已读（2）", "待读（2）"]))
+    check("B组·B2·tag_stats 跨期聚合：count 2 / periods 去重降序 / 新标签 1 期",
+          [(s.tag, s.count, s.periods) for s in _b2_store.tag_stats()
+           if s.tag in {"已读", "待读", "新标签"}],
+          [("已读", 2, ("2026-09-30", "2026-06-30")),
+           ("待读", 2, ("2026-09-30", "2026-06-30")),
+           ("新标签", 1, ("2026-06-30",))])
+    _b2_page.cb_tag.setCurrentIndex(_b2_page.cb_tag.findData("已读"))
+    check("B组·B2·标签筛选·跨期：已读 命中 2 期（左表）+ 右栏只列 600519",
+          ([o.end_date for o in _b2_page._view_periods], _b2_page.period_model.rowCount(),
+           [a.ts_code for a in _b2_page._archives], _b2_page._criteria_label()),
+          (["2026-09-30", "2026-06-30"], 2, ["600519"], "标签 已读"))
+    _b2_page.reload(keep_end="2026-09-30", hint=False)
+    check("B组·B2·reload 保留当前标签选中（已读）与筛选结果",
+          (_b2_page.cb_tag.currentData(), _b2_page._tag_filter,
+           [o.end_date for o in _b2_page._view_periods]),
+          ("已读", "已读", ["2026-09-30", "2026-06-30"]))
+    _b2_page.cb_tag.setCurrentIndex(_b2_page.cb_tag.findData("新标签"))
+    _b2_store.delete_archive("600519", "2026-06-30")
+    _b2_page.reload(keep_end="2026-09-30", hint=False)
+    check("B组·B2·选中标签被删光后 reload → 回「全部」并清 _tag_filter",
+          (_b2_page.cb_tag.currentData(), _b2_page.cb_tag.currentText(),
+           _b2_page._tag_filter, _b2_page.period_model.rowCount()),
+          ("", "全部", "", 5))
+
+    # ---- B2-2/B2-3) 弹窗研报要点区：默认值 / 计数 / 截断 / 载入 / dirty / 保存 ----
+    _b2_dlg0 = pa_dlg_mod.ArchiveDialog(_b2_store, "2026-09-30", stocks=_b2_store.stocks())
+    app.processEvents()
+    check("B组·B2·弹窗·研报要点区（标签 / 计数 0/1000 / placeholder / 78px）且尺寸 880×700",
+          (_b2_dlg0.lb_thesis.text(), _b2_dlg0.lb_thesis.objectName(),
+           _b2_dlg0.lb_thesis_count.text(), _b2_dlg0.lb_thesis_count.objectName(),
+           _b2_dlg0.ed_thesis.placeholderText(),
+           _b2_dlg0.ed_thesis.minimumHeight(), _b2_dlg0.ed_thesis.maximumHeight(),
+           _b2_dlg0.width(), _b2_dlg0.height()),
+          ("研报要点", "fieldLabel", "0/1000", "hint",
+           "研报核心观点 / 投资逻辑 / 目标价依据（≤1000 字）", 78, 78, 880, 700))
+    _b2_dlg0.ed_thesis.setPlainText("目标价 2000 元")
+    check("B组·B2·弹窗·输入要点更新计数 10/1000 并变脏（_state_key 含 ed_thesis）",
+          (_b2_dlg0.lb_thesis_count.text(), _b2_dlg0.is_dirty()),
+          ("10/1000", True))
+    _b2_dlg0.ed_thesis.setPlainText("字" * 1005)
+    check("B组·B2·弹窗·要点超 1000 字截断 + #warnHint + 计数 1000/1000",
+          (len(_b2_dlg0.ed_thesis.toPlainText()), _b2_dlg0.lb_thesis_count.text(),
+           _b2_dlg0.lb_hint.objectName(), _b2_dlg0.lb_hint.text()),
+          (1000, "1000/1000", "warnHint", "研报要点最多 1000 字（超出部分已截断）"))
+    _b2_dlg1 = pa_dlg_mod.ArchiveDialog(
+        _b2_store, "2026-09-30", ts_code="600519", stocks=_b2_store.stocks())
+    app.processEvents()
+    _b2_loaded = (_b2_dlg1.ed_thesis.toPlainText(), _b2_dlg1.lb_thesis_count.text(),
+                  _b2_dlg1.is_dirty())
+    _b2_dlg1.ed_thesis.setPlainText("上调至 2500 元")
+    _b2_dirty_on = _b2_dlg1.is_dirty()
+    _b2_dlg1.ed_thesis.setPlainText("目标价 2000 元，护城河稳固")
+    check("B组·B2·弹窗·载入已有档案回填要点 16/1000 且不脏；只改要点变脏、改回不脏",
+          (_b2_loaded, _b2_dirty_on, _b2_dlg1.is_dirty()),
+          (("目标价 2000 元，护城河稳固", "16/1000", False), True, False))
+    _b2_dlg1.ed_thesis.setPlainText("上调至 2500 元")
+    _b2_dlg1_saved = _b2_dlg1.save()
+    check("B组·B2·弹窗·保存把 thesis 传给 save_archive 并落库（计数保 10/1000、不脏）",
+          (_b2_dlg1_saved, _b2_dlg1.saved, _b2_store.archive("600519", "2026-09-30").thesis,
+           _b2_dlg1.lb_thesis_count.text(), _b2_dlg1.is_dirty()),
+          (True, True, "上调至 2500 元", "10/1000", False))
+    _b2_dlg2 = pa_dlg_mod.ArchiveDialog(_b2_store, "2026-06-30", stocks=_b2_store.stocks())
+    _b2_dlg2.select_stock("000001")
+    _b2_dlg2.ed_thesis.setPlainText("只有一段研报要点")
+    _b2_only_saved = _b2_dlg2.save()
+    _b2_only_det = _b2_store.archive("000001", "2026-06-30")
+    check("B组·B2·弹窗·只填研报要点可保存（结论未核 / 无标签 / 无文件 / 无链接）",
+          (_b2_only_saved, _b2_only_det is not None,
+           None if _b2_only_det is None else (
+               _b2_only_det.thesis, _b2_only_det.conclusion, _b2_only_det.tags,
+               len(_b2_only_det.files), len(_b2_only_det.links))),
+          (True, True, ("只有一段研报要点", "unchecked", [], 0, 0)))
+    _b2_dlg3 = pa_dlg_mod.ArchiveDialog(_b2_store, "2024-09-30", stocks=_b2_store.stocks())
+    _b2_dlg3.select_stock("000001")
+    check("B组·B2·弹窗·要点为空仍判空档案不保存（文案保持 P0 原文）",
+          (_b2_dlg3.save(), _b2_dlg3.lb_hint.objectName(), _b2_dlg3.lb_hint.text()),
+          (False, "errorHint", "空档案不保存（至少填结论 / 标签 / 备注 / 文件 / 链接 之一）"))
+
+    # ---- B2-11) 守门：结构未变 / 无 B3 留痕 / 隔离 ----
+    _b2_page.cb_tag.setCurrentIndex(_b2_page.cb_tag.findData(""))
+    _b2_page.reload(keep_end="2026-09-30", hint=False)
+    _b2_menu = _b2_page._build_period_menu()
+    check("B组·B2·守门·无筛选 status_payload 逐字不变 / 期次右键菜单仍 3 项（未加菜单）",
+          (_b2_page._tag_filter, _b2_page.status_payload(),
+           [a.text() for a in _b2_menu.actions()]),
+          ("", {"label": "报告期", "snap_at": "", "rows": 5, "hits": 5, "criteria": "", "unit": "期"},
+           ["导出本期清单", "复制报告期", "体检全部期（较慢）"]))
+    _b2_con = sqlite3.connect(_b2_db)
+    _b2_tabs_end = sorted(r[0] for r in _b2_con.execute(
+        "SELECT name FROM sqlite_master WHERE type='table' AND name LIKE 'period_%'"))
+    _b2_idx_end = sorted(r[0] for r in _b2_con.execute(
+        "SELECT name FROM sqlite_master WHERE type='index' AND tbl_name LIKE 'period_%' "
+        "AND name NOT LIKE 'sqlite_autoindex%'"))
+    _b2_con.close()
+    check("B组·B2·守门·全程 4 张新表 / 7 索引（B3 的 period_item_log + 2 索引已落地，logs() 存在）",
+          (_b2_tabs_end, len(_b2_idx_end), hasattr(pa_mod.PeriodArchiveStore, "logs")),
+          (["period_file", "period_item_log", "period_link", "period_note"], 7, True))
+    check("B组·B2·隔离·仓库 data/report_files 仍不存在（全部落临时库 + 临时 hosted_root）",
+          os.path.exists(os.path.join(_a2_repo, "data", "report_files")), False)
+
+    for _dlg in (_b2_dlg0, _b2_dlg1, _b2_dlg2, _b2_dlg3):
+        _dlg.deleteLater()
+    _b2_page.shutdown()
+    _b2_page.deleteLater()
+    app.processEvents()
+
+    # ==== 11.10-B3) 报告期档案 B 组 B3：P1-6 留痕表 period_item_log + 操作留痕 Tab ====
+    # 独立临时库 + 显式 hosted_root；唯一结构变更 = D2（1 表 + 2 索引，无外键/无 actor）；
+    # 全离线，不碰 data/rating.db / data/report_files。实现约定（与 docs/45 的差异见交付回报）：
+    #   * LogEntry.at 追加在最后（页面「时间」列 = fmt_time_short(at) → MM-DD HH:MM）；
+    #   * 结论 / 类别 / 链接类型 old/new 存中文；备注 / 体验要点 old/new 存截断文本；
+    #   * 文件身份 = normcase(normpath(path))、链接身份 = url（不用 id）。
+    _b3_db = _tmp("selfcheck_periods_b3.db")
+    for _ext in ("", "-wal", "-shm"):
+        if os.path.exists(_b3_db + _ext):
+            os.remove(_b3_db + _ext)
+    _HStoreRoute(_b3_db).ensure_schema()
+    top10_mod.Top10Store(_b3_db).ensure_schema()
+    _b3_con = sqlite3.connect(_b3_db)
+    _b3_con.executescript(
+        "CREATE TABLE IF NOT EXISTS dim_stock ("
+        "code TEXT PRIMARY KEY, name TEXT, exchange TEXT, first_seen TEXT, last_seen TEXT, "
+        "active INTEGER DEFAULT 1, list_date TEXT, delist_date TEXT, list_status TEXT);"
+        "DELETE FROM dim_stock; DELETE FROM dim_report_period; DELETE FROM holder_period_stat;"
+        "DELETE FROM top10_period_stat; DELETE FROM holder_num_revision;"
+    )
+    for _c, _n, _e in (("600519", "贵州茅台", "SH"), ("000858", "五粮液", "SZ"),
+                       ("000001", "平安银行", "SZ")):
+        _b3_con.execute(
+            "INSERT INTO dim_stock(code,name,exchange,active,list_status) VALUES (?,?,?,1,'L')",
+            (_c, _n, _e))
+    for _e, _k, _y, _dl in (
+        ("2026-12-31", "FY", 2026, "2027-04-30"),
+        ("2026-09-30", "Q3", 2026, "2026-10-31"),
+        ("2026-06-30", "H1", 2026, "2026-08-31"),
+        ("2024-12-31", "FY", 2024, "2025-04-30"),
+    ):
+        _b3_con.execute(
+            "INSERT INTO dim_report_period(end_date,kind,fiscal_year,deadline,created_at,note) "
+            "VALUES (?,?,?,?,'2025-01-01 00:00:00','')", (_e, _k, _y, _dl))
+    _b3_con.commit()
+
+    def _b3_old_sig():
+        """旧表指纹（B3-13 守门）：每张旧表的行数 + 首行/末行内容（只读）。"""
+        out = {}
+        for _t in ("dim_stock", "dim_report_period", "holder_period_stat",
+                   "top10_period_stat", "holder_num_revision"):
+            _rows = _b3_con.execute(f"SELECT * FROM {_t} ORDER BY 1").fetchall()
+            out[_t] = (len(_rows), repr([tuple(r) for r in _rows[:1]]),
+                       repr([tuple(r) for r in _rows[-1:]]))
+        return out
+
+    _b3_old_before = _b3_old_sig()
+    _b3_con.close()
+
+    _b3_files_dir = _tmp("selfcheck_periods_b3_files")
+    os.makedirs(_b3_files_dir, exist_ok=True)
+
+    def _b3_file(name, data):
+        p = os.path.join(_b3_files_dir, name)
+        with open(p, "wb") as fh:
+            fh.write(data)
+        return p
+
+    _b3_p1 = _b3_file("贵州茅台2026年三季报.pdf", b"%PDF-1.4 b3 one")
+    _b3_p2 = _b3_file("贵州茅台2026年三季报-更正.pdf", b"%PDF-1.4 b3 two")
+    _b3_p3 = _b3_file("研报-目标价.pdf", b"%PDF-1.4 b3 three")
+    _b3_p4 = _b3_file("导入-研报B.pdf", b"%PDF-1.4 b3 four")
+    _b3_p5 = _b3_file("页面-公告A.pdf", b"%PDF-1.4 b3 page")
+
+    _b3_hosted = _tmp("selfcheck_report_files_hosted_b3")
+    _b3_store = pa_mod.PeriodArchiveStore(
+        _b3_db, now_fn=lambda: "2026-12-21 10:00:00", hosted_root=_b3_hosted
+    )
+    _b3_store.ensure_schema()
+
+    # ---- B3-1) D2：period_item_log（11 列 + 2 索引）
+    _b3_con = sqlite3.connect(_b3_db)
+    _b3_has_tbl = _b3_con.execute(
+        "SELECT 1 FROM sqlite_master WHERE type='table' AND name='period_item_log'"
+    ).fetchone() is not None
+    _b3_info = _b3_con.execute("PRAGMA table_info(period_item_log)").fetchall()
+    _b3_cols = [r[1] for r in _b3_info]
+    _b3_pk = [r[1] for r in _b3_info if r[5]]
+    _b3_sql = _b3_con.execute(
+        "SELECT sql FROM sqlite_master WHERE type='table' AND name='period_item_log'"
+    ).fetchone()[0]
+    _b3_fk = _b3_con.execute("PRAGMA foreign_key_list(period_item_log)").fetchall()
+    _b3_idx = sorted(r[0] for r in _b3_con.execute(
+        "SELECT name FROM sqlite_master WHERE type='index' AND tbl_name='period_item_log' "
+        "AND name NOT LIKE 'sqlite_autoindex%'"))
+    _b3_idx_cols = {n: [r[2] for r in _b3_con.execute(f"PRAGMA index_info({n})")] for n in _b3_idx}
+    _b3_tabs_all = sorted(r[0] for r in _b3_con.execute(
+        "SELECT name FROM sqlite_master WHERE type='table' AND name LIKE 'period_%'"))
+    _b3_idx_all = sorted(r[0] for r in _b3_con.execute(
+        "SELECT name FROM sqlite_master WHERE type='index' AND tbl_name LIKE 'period_%' "
+        "AND name NOT LIKE 'sqlite_autoindex%'"))
+    _b3_pf_cols = [r[1] for r in _b3_con.execute("PRAGMA table_info(period_file)") if r[1] != "id"]
+    _b3_pl_cols = [r[1] for r in _b3_con.execute("PRAGMA table_info(period_link)")]
+    _b3_pn_cols = [r[1] for r in _b3_con.execute("PRAGMA table_info(period_note)")]
+    _b3_con.close()
+    check("B组·B3·schema·period_item_log 存在、11 列名单、seq 唯一主键 AUTOINCREMENT",
+          (_b3_has_tbl, _b3_cols, _b3_pk, "AUTOINCREMENT" in _b3_sql),
+          (True, ["seq", "at", "ts_code", "end_date", "entity", "action", "target", "field",
+                  "old_value", "new_value", "summary"], ["seq"], True))
+    check("B组·B3·schema·无外键（孤儿日志是特性）；无 actor / payload_json / kept_until 列",
+          (_b3_fk, [c for c in ("actor", "payload_json", "kept_until") if c in _b3_cols]),
+          ([], []))
+    check("B组·B3·schema·2 个索引及列（idx_period_log_end(end_date,seq) / idx_period_log_code(ts_code,end_date)）",
+          (_b3_idx, _b3_idx_cols),
+          (["idx_period_log_code", "idx_period_log_end"],
+           {"idx_period_log_code": ["ts_code", "end_date"],
+            "idx_period_log_end": ["end_date", "seq"]}))
+    check("B组·B3·schema·D2 只加 1 表 + 2 索引（period_% 共 4 表 7 索引）",
+          (_b3_tabs_all, _b3_idx_all),
+          (["period_file", "period_item_log", "period_link", "period_note"],
+           ["idx_period_file_archive", "idx_period_file_sha", "idx_period_link_archive",
+            "idx_period_log_code", "idx_period_log_end",
+            "uq_period_file_path", "uq_period_link_url"]))
+    check("B组·B3·schema·旧表结构不变（period_file 16 列 / period_link 10 列 / period_note 8 列含 thesis）",
+          (len(_b3_pf_cols), _b3_pl_cols, _b3_pn_cols),
+          (16,
+           ["id", "ts_code", "end_date", "link_type", "title", "url", "pub_date", "added_at",
+            "updated_at", "note"],
+           ["ts_code", "end_date", "conclusion", "tags", "memo", "thesis", "created_at",
+            "updated_at"]))
+    _b3_store.ensure_schema()
+    _b3_store.ensure_schema()
+    _b3_store_again = pa_mod.PeriodArchiveStore(
+        _b3_db, now_fn=lambda: "2026-12-21 10:00:00", hosted_root=_b3_hosted
+    )
+    _b3_store_again.ensure_schema()
+    _b3_con = sqlite3.connect(_b3_db)
+    _b3_tabs_again = sorted(r[0] for r in _b3_con.execute(
+        "SELECT name FROM sqlite_master WHERE type='table' AND name LIKE 'period_%'"))
+    _b3_idx_again = sorted(r[0] for r in _b3_con.execute(
+        "SELECT name FROM sqlite_master WHERE type='index' AND tbl_name LIKE 'period_%' "
+        "AND name NOT LIKE 'sqlite_autoindex%'"))
+    _b3_cols_again = [r[1] for r in _b3_con.execute("PRAGMA table_info(period_item_log)")]
+    _b3_con.close()
+    check("B组·B3·schema·ensure_schema 连跑幂等（表 / 索引 / 列集合不变，列不加倍）",
+          (_b3_tabs_again == _b3_tabs_all, _b3_idx_again == _b3_idx_all,
+           _b3_cols_again == _b3_cols),
+          (True, True, True))
+
+    # 旧库（无 period_item_log）：ensure_schema() 由 SCHEMA 自动补建（D2 零迁移成本）
+    _b3_leg = _tmp("selfcheck_periods_b3_legacy.db")
+    for _ext in ("", "-wal", "-shm"):
+        if os.path.exists(_b3_leg + _ext):
+            os.remove(_b3_leg + _ext)
+    _b3_leg_con = sqlite3.connect(_b3_leg)
+    _b3_leg_con.executescript(
+        pa_mod.SCHEMA.split("CREATE TABLE IF NOT EXISTS period_item_log")[0])
+    _b3_leg_con.execute(
+        "INSERT INTO period_note(ts_code, end_date, conclusion, tags, memo, thesis, "
+        "created_at, updated_at) VALUES ('600519','2026-09-30','ok','已读','旧档','旧要点',"
+        "'2026-10-01 09:00:00','2026-10-02 10:00:00')")
+    _b3_leg_con.commit()
+    _b3_leg_tabs0 = sorted(r[0] for r in _b3_leg_con.execute(
+        "SELECT name FROM sqlite_master WHERE type='table' AND name LIKE 'period_%'"))
+    _b3_leg_con.close()
+    check("B组·B3·旧库·夹具 period_% 仅 3 表（无 period_item_log、无 2 个留痕索引）",
+          _b3_leg_tabs0, ["period_file", "period_link", "period_note"])
+    _b3_leg_store = pa_mod.PeriodArchiveStore(
+        _b3_leg, now_fn=lambda: "2026-12-21 10:00:00",
+        hosted_root=_tmp("selfcheck_report_files_hosted_b3_legacy"))
+    _b3_leg_store.ensure_schema()
+    _b3_leg_con = sqlite3.connect(_b3_leg)
+    _b3_leg_tabs1 = sorted(r[0] for r in _b3_leg_con.execute(
+        "SELECT name FROM sqlite_master WHERE type='table' AND name LIKE 'period_%'"))
+    _b3_leg_idx1 = sorted(r[0] for r in _b3_leg_con.execute(
+        "SELECT name FROM sqlite_master WHERE type='index' AND tbl_name='period_item_log' "
+        "AND name NOT LIKE 'sqlite_autoindex%'"))
+    _b3_leg_row = _b3_leg_con.execute(
+        "SELECT memo, thesis FROM period_note WHERE ts_code='600519'").fetchone()
+    _b3_leg_con.close()
+    check("B组·B3·旧库·ensure_schema 自动补建 period_item_log + 2 索引（旧行保持）",
+          (_b3_leg_tabs1, _b3_leg_idx1, tuple(_b3_leg_row)),
+          (["period_file", "period_item_log", "period_link", "period_note"],
+           ["idx_period_log_code", "idx_period_log_end"], ("旧档", "旧要点")))
+    check("B组·B3·旧库·再跑 ensure_schema 幂等且 logs() 可读（空列表）",
+          (_b3_leg_store.ensure_schema(), _b3_leg_store.logs("2026-09-30")), (None, []))
+
+    # ---- 常量 / _log_clip / diff_archive 纯函数 ----
+    check("B组·B3·常量·MAX_LOG_VALUE/MAX_LOG_SUMMARY/LOG_LIMIT/LOG_ENTITIES/LOG_ACTIONS",
+          (pa_mod.MAX_LOG_VALUE, pa_mod.MAX_LOG_SUMMARY, pa_mod.LOG_LIMIT,
+           pa_mod.LOG_ENTITIES, pa_mod.LOG_ACTIONS),
+          (200, 200, 200, ("archive", "file", "link"),
+           ("create", "delete", "add", "remove", "update", "host", "unhost")))
+    check("B组·B3·常量·LOG_ACTION_LABELS 逐字（新建/删除/添加/移除/修改/纳入托管/取消托管）",
+          pa_mod.LOG_ACTION_LABELS,
+          {"create": "新建", "delete": "删除", "add": "添加", "remove": "移除",
+           "update": "修改", "host": "纳入托管", "unhost": "取消托管"})
+    check("B组·B3·常量·LOG_FIELD_LABELS 十个字段中文逐字",
+          pa_mod.LOG_FIELD_LABELS,
+          {"conclusion": "结论", "tags": "标签", "memo": "备注", "thesis": "研报要点",
+           "title": "标题", "doc_type": "类别", "pub_date": "发布日期", "note": "说明",
+           "link_type": "链接类型", "storage": "存储方式"})
+    check("B组·B3·_log_clip·折叠空白 / ≤200 原样 / 超长取 199+… / limit≤0 → '' / None → ''",
+          (pa_mod._log_clip("  a   b\n c  "), pa_mod._log_clip("x" * 200) == "x" * 200,
+           pa_mod._log_clip("x" * 201), pa_mod._log_clip("x" * 300, 10),
+           pa_mod._log_clip("x" * 300, 0), pa_mod._log_clip(None), pa_mod._log_clip("a" * 300, 5)),
+          ("a b c", True, "x" * 199 + "…", "x" * 9 + "…", "", "", "a" * 4 + "…"))
+    _b3_d_old = pa_mod.ArchiveDetail("600519", "2026-09-30", conclusion="unchecked")
+    _b3_d_new = pa_mod.ArchiveDetail("600519", "2026-09-30", conclusion="unchecked")
+    check("B组·B3·diff_archive·完全相同（空档）→ []；old=None → 1 条 create（0 文件 0 链接）",
+          (pa_mod.diff_archive(_b3_d_old, _b3_d_new, "600519", "2026-09-30"),
+           [(e.entity, e.action, e.target, e.summary)
+            for e in pa_mod.diff_archive(None, _b3_d_new, "600519", "2026-09-30")]),
+          ([], [("archive", "create", "档案", "新建档案（文件 0 · 链接 0）")]))
+
+    # ---- B3-2) 新建档案：恰 1 条 create（不逐条 add）
+    _b3_links0 = [
+        {"url": "https://static.cninfo.com.cn/b3/1.PDF", "title": "巨潮公告 1",
+         "link_type": "cninfo"},
+        {"url": "https://example.com/b3/2", "title": "研报链接 2", "link_type": "research"},
+    ]
+    _b3_files0 = [
+        {"path": _b3_p1, "title": "三季报", "doc_type": "q3"},
+        {"path": _b3_p2, "title": "三季报更正", "doc_type": "correction"},
+    ]
+    _b3_r1 = _b3_store.save_archive(
+        "600519", "2026-09-30", conclusion="unchecked", tags=["已读", "关键期"],
+        memo="初次建档备注", thesis="首次研报要点", files=_b3_files0, links=_b3_links0)
+    _b3_l1 = _b3_store.logs("2026-09-30")
+    check("B组·B3·B3-2 新建档案·SaveResult.logged==1、created==True、日志恰 1 条",
+          (_b3_r1.logged, _b3_r1.created, _b3_r1.files, _b3_r1.links, len(_b3_l1)),
+          (1, True, 2, 2, 1))
+    _b3_e1 = _b3_l1[0]
+    check("B组·B3·B3-2 新建档案·create 行逐字（entity/action/target/summary/ts_code/end_date）",
+          (_b3_e1.entity, _b3_e1.action, _b3_e1.target, _b3_e1.summary,
+           _b3_e1.ts_code, _b3_e1.end_date, _b3_e1.field, _b3_e1.old_value, _b3_e1.new_value),
+          ("archive", "create", "档案", "新建档案（文件 2 · 链接 2）", "600519", "2026-09-30",
+           "", "", ""))
+    check("B组·B3·B3-2 新建档案·at = 本次 now（19 字 YYYY-MM-DD HH:MM:SS）；LogEntry.at 在末尾",
+          (_b3_e1.at, len(_b3_e1.at), _b3_e1.at[4] == "-" and _b3_e1.at[10] == " "
+           and _b3_e1.at[13] == ":" and _b3_e1.at[16] == ":",
+           [f.name for f in dataclasses.fields(pa_mod.LogEntry)]),
+          ("2026-12-21 10:00:00", 19, True,
+           ["ts_code", "end_date", "entity", "action", "target", "field", "old_value",
+            "new_value", "summary", "at"]))
+    _b3_r_imp0 = _b3_store.save_archive(
+        "000858", "2026-09-30", conclusion="ok",
+        files=[
+            {"path": _b3_p1, "title": "导入年报 A", "doc_type": "annual", "source": "import"},
+            {"path": _b3_p2, "title": "导入年报 B", "doc_type": "annual", "source": "import"},
+            {"path": _b3_p3, "title": "导入年报 C", "doc_type": "annual", "source": "import"},
+        ],
+        links=[])
+    _b3_l_imp0 = _b3_store.logs("2026-09-30", ts_code="000858")
+    check("B组·B3·B3-2 批量导入首建（3 文件 import）仍只 1 条 create（不逐条 add）",
+          (_b3_r_imp0.logged, len(_b3_l_imp0), _b3_l_imp0[0].action, _b3_l_imp0[0].summary),
+          (1, 1, "create", "新建档案（文件 3 · 链接 0）"))
+
+    # ---- B3-3) 增量保存：结论 / 标签 / 备注 / 研报要点 各 1 条 update ----
+    _b3_r2 = _b3_store.save_archive(
+        "600519", "2026-09-30", conclusion="doubt", tags=["已读", "关键期", "有更正"],
+        memo="二次核对：结论改为存疑", thesis="上调目标价至2500元",
+        files=_b3_files0, links=_b3_links0)
+    _b3_new2 = _b3_store.logs("2026-09-30", ts_code="600519")[:4]
+
+    def _b3_pick(rows, field="", action=""):
+        for _e in rows:
+            if (not field or _e.field == field) and (not action or _e.action == action):
+                return _e
+        return None
+
+    check("B组·B3·B3-3 增量保存·logged==4 且四字段各 1 条 update（conclusion/memo/tags/thesis）",
+          (_b3_r2.logged, sorted(e.field for e in _b3_new2),
+           all(e.action == "update" and e.entity == "archive" for e in _b3_new2)),
+          (4, ["conclusion", "memo", "tags", "thesis"], True))
+    _b3_c3 = _b3_pick(_b3_new2, field="conclusion")
+    check("B组·B3·B3-3 结论 update·old/new 存中文标签 + summary 逐字",
+          (_b3_c3.entity, _b3_c3.action, _b3_c3.target, _b3_c3.old_value, _b3_c3.new_value,
+           _b3_c3.summary),
+          ("archive", "update", "档案", "未核", "存疑", "核对结论：未核 → 存疑"))
+    _b3_tg3 = _b3_pick(_b3_new2, field="tags")
+    check("B组·B3·B3-3 标签 update·逗号串 old/new + summary 逐字",
+          (_b3_tg3.entity, _b3_tg3.action, _b3_tg3.old_value, _b3_tg3.new_value, _b3_tg3.summary),
+          ("archive", "update", "已读,关键期", "已读,关键期,有更正",
+           "标签：已读,关键期 → 已读,关键期,有更正"))
+    _b3_mm3 = _b3_pick(_b3_new2, field="memo")
+    check("B组·B3·B3-3 备注 update·old/new 为原文（截断）+ summary「修改备注（旧 → 新 字）」",
+          (_b3_mm3.entity, _b3_mm3.action, _b3_mm3.old_value, _b3_mm3.new_value, _b3_mm3.summary),
+          ("archive", "update", "初次建档备注", "二次核对：结论改为存疑", "修改备注（6 → 11 字）"))
+    _b3_ts3 = _b3_pick(_b3_new2, field="thesis")
+    check("B组·B3·B3-3 研报要点 update·old/new 为原文 + summary「修改研报要点（… 字）」",
+          (_b3_ts3.entity, _b3_ts3.action, _b3_ts3.old_value, _b3_ts3.new_value, _b3_ts3.summary),
+          ("archive", "update", "首次研报要点", "上调目标价至2500元", "修改研报要点（6 → 11 字）"))
+    _b3_r_clr = _b3_store.save_archive(
+        "600519", "2026-09-30", conclusion="doubt", tags=[],
+        memo="二次核对：结论改为存疑", thesis="上调目标价至2500元",
+        files=_b3_files0, links=_b3_links0)
+    _b3_clr = _b3_store.logs("2026-09-30", ts_code="600519")[0]
+    check("B组·B3·B3-3 标签清空 → old 原串 → new「（无）」",
+          (_b3_r_clr.logged, _b3_clr.field, _b3_clr.old_value, _b3_clr.new_value, _b3_clr.summary),
+          (1, "tags", "已读,关键期,有更正", "（无）", "标签：已读,关键期,有更正 → （无）"))
+    _b3_r_rst = _b3_store.save_archive(
+        "600519", "2026-09-30", conclusion="doubt", tags=["已读", "关键期"],
+        memo="二次核对：结论改为存疑", thesis="上调目标价至2500元",
+        files=_b3_files0, links=_b3_links0)
+    check("B组·B3·B3-3 标签从空恢复 → old「（无）」→ new 逗号串",
+          (_b3_r_rst.logged, _b3_store.logs("2026-09-30", ts_code="600519")[0].old_value,
+           _b3_store.logs("2026-09-30", ts_code="600519")[0].summary),
+          (1, "（无）", "标签：（无） → 已读,关键期"))
+
+    # ---- B3-4) 文件 diff：add（manual / import）、remove、同 path 改 4 字段 ----
+    _b3_files3 = list(_b3_files0) + [
+        {"path": _b3_p3, "title": "研报-目标价", "doc_type": "research"}]
+    _b3_r_add = _b3_store.save_archive(
+        "600519", "2026-09-30", conclusion="doubt", tags=["已读", "关键期"],
+        memo="二次核对：结论改为存疑", thesis="上调目标价至2500元",
+        files=_b3_files3, links=_b3_links0)
+    _b3_add_row = _b3_store.logs("2026-09-30", ts_code="600519")[0]
+    check("B组·B3·B3-4 新增 1 个 manual 文件 → logged==1、add 行逐字",
+          (_b3_r_add.logged, _b3_add_row.entity, _b3_add_row.action, _b3_add_row.target,
+           _b3_add_row.field, _b3_add_row.summary),
+          (1, "file", "add", "研报-目标价", "", "添加文件：研报-目标价"))
+    _b3_files4 = list(_b3_files3) + [
+        {"path": _b3_p4, "title": "导入研报 B", "doc_type": "research", "source": "import"}]
+    _b3_r_add2 = _b3_store.save_archive(
+        "600519", "2026-09-30", conclusion="doubt", tags=["已读", "关键期"],
+        memo="二次核对：结论改为存疑", thesis="上调目标价至2500元",
+        files=_b3_files4, links=_b3_links0)
+    _b3_add2_row = _b3_store.logs("2026-09-30", ts_code="600519")[0]
+    check("B组·B3·B3-4 新增 import 文件 → add 行 summary 带「（批量导入）」",
+          (_b3_r_add2.logged, _b3_add2_row.entity, _b3_add2_row.action, _b3_add2_row.target,
+           _b3_add2_row.summary),
+          (1, "file", "add", "导入研报 B", "添加文件（批量导入）：导入研报 B"))
+    _b3_files_rm = list(_b3_files0) + [
+        {"path": _b3_p4, "title": "导入研报 B", "doc_type": "research", "source": "import"}]
+    _b3_r_rm = _b3_store.save_archive(
+        "600519", "2026-09-30", conclusion="doubt", tags=["已读", "关键期"],
+        memo="二次核对：结论改为存疑", thesis="上调目标价至2500元",
+        files=_b3_files_rm, links=_b3_links0)
+    _b3_rm_row = _b3_store.logs("2026-09-30", ts_code="600519")[0]
+    check("B组·B3·B3-4 移除 1 个文件 → remove 行（target / summary = 旧 title）",
+          (_b3_r_rm.logged, _b3_rm_row.entity, _b3_rm_row.action, _b3_rm_row.target,
+           _b3_rm_row.field, _b3_rm_row.summary),
+          (1, "file", "remove", "研报-目标价", "", "移除文件：研报-目标价"))
+    _b3_files5 = [
+        {"path": _b3_p1, "title": "三季报(新)", "doc_type": "semi",
+         "pub_date": "2026-10-20", "note": "改过说明"},
+        {"path": _b3_p2, "title": "三季报更正", "doc_type": "correction"},
+        {"path": _b3_p4, "title": "导入研报 B", "doc_type": "research", "source": "import"},
+    ]
+    _b3_r_upd = _b3_store.save_archive(
+        "600519", "2026-09-30", conclusion="doubt", tags=["已读", "关键期"],
+        memo="二次核对：结论改为存疑", thesis="上调目标价至2500元",
+        files=_b3_files5, links=_b3_links0)
+    _b3_l_upd = _b3_store.logs("2026-09-30", ts_code="600519")[:4]
+    check("B组·B3·B3-4 同 path 改 title/doc_type/pub_date/note → logged==4、每字段 1 条 update",
+          (_b3_r_upd.logged, len(_b3_l_upd), sorted(e.field for e in _b3_l_upd),
+           all(e.entity == "file" and e.action == "update" for e in _b3_l_upd)),
+          (4, 4, ["doc_type", "note", "pub_date", "title"], True))
+    check("B组·B3·B3-4 文件字段 update·target 用新 title、summary「修改文件{字段}：{title}」",
+          [(e.field, e.target, e.summary) for e in reversed(_b3_l_upd)],
+          [("title", "三季报(新)", "修改文件标题：三季报(新)"),
+           ("doc_type", "三季报(新)", "修改文件类别：三季报(新)"),
+           ("pub_date", "三季报(新)", "修改文件发布日期：三季报(新)"),
+           ("note", "三季报(新)", "修改文件说明：三季报(新)")])
+    _b3_dt4 = _b3_pick(_b3_l_upd, field="doc_type")
+    _b3_pd4 = _b3_pick(_b3_l_upd, field="pub_date")
+    _b3_nt4 = _b3_pick(_b3_l_upd, field="note")
+    check("B组·B3·B3-4 类别 old/new 存中文（三季报 → 半年报）；pub_date / note 空 → 原文",
+          (_b3_dt4.old_value, _b3_dt4.new_value, _b3_pd4.old_value, _b3_pd4.new_value,
+           _b3_nt4.old_value, _b3_nt4.new_value),
+          ("三季报", "半年报", "", "2026-10-20", "", "改过说明"))
+
+    # ---- B3-5) 托管 linked→hosted（host）/ hosted→linked（unhost）/ 同时改字段 ----
+    _b3_copy1 = _b3_store.host_file(
+        _b3_p2, "600519", "2026-09-30", doc_type="correction", title="三季报更正")
+    _b3_files_host = []
+    for _f in _b3_files5:
+        if _f["path"] == _b3_p2:
+            _b3_files_host.append(dict(_f, storage="hosted", hosted_rel=_b3_copy1.hosted_rel,
+                                       sha256=_b3_copy1.sha256))
+        else:
+            _b3_files_host.append(dict(_f))
+    _b3_r_host = _b3_store.save_archive(
+        "600519", "2026-09-30", conclusion="doubt", tags=["已读", "关键期"],
+        memo="二次核对：结论改为存疑", thesis="上调目标价至2500元",
+        files=_b3_files_host, links=_b3_links0)
+    _b3_host_row = _b3_store.logs("2026-09-30", ts_code="600519")[0]
+    check("B组·B3·B3-5 托管 linked→hosted（带 hosted_rel/sha256）→ 1 条 host 行逐字",
+          (_b3_r_host.logged, _b3_host_row.entity, _b3_host_row.action, _b3_host_row.field,
+           _b3_host_row.old_value, _b3_host_row.new_value, _b3_host_row.target,
+           _b3_host_row.summary),
+          (1, "file", "host", "storage", "链接", "托管", "三季报更正", "纳入托管：三季报更正"))
+    _b3_files_unhost = []
+    for _f in _b3_files_host:
+        if _f["path"] == _b3_p2:
+            _b3_files_unhost.append({
+                "path": _f["path"], "title": _f["title"], "doc_type": _f["doc_type"],
+                "pub_date": _f.get("pub_date", ""), "note": _f.get("note", ""),
+                "storage": "linked"})
+        else:
+            _b3_files_unhost.append(dict(_f))
+    _b3_r_unhost = _b3_store.save_archive(
+        "600519", "2026-09-30", conclusion="doubt", tags=["已读", "关键期"],
+        memo="二次核对：结论改为存疑", thesis="上调目标价至2500元",
+        files=_b3_files_unhost, links=_b3_links0)
+    _b3_unhost_row = _b3_store.logs("2026-09-30", ts_code="600519")[0]
+    check("B组·B3·B3-5 取消托管 hosted→linked → 1 条 unhost 行逐字",
+          (_b3_r_unhost.logged, _b3_unhost_row.entity, _b3_unhost_row.action,
+           _b3_unhost_row.field, _b3_unhost_row.old_value, _b3_unhost_row.new_value,
+           _b3_unhost_row.summary),
+          (1, "file", "unhost", "storage", "托管", "链接", "取消托管：三季报更正"))
+    _b3_copy2 = _b3_store.host_file(
+        _b3_p2, "600519", "2026-09-30", doc_type="correction", title="三季报更正 v2")
+    _b3_files_both = []
+    for _f in _b3_files_unhost:
+        if _f["path"] == _b3_p2:
+            _b3_files_both.append(dict(_f, title="三季报更正 v2", storage="hosted",
+                                       hosted_rel=_b3_copy2.hosted_rel, sha256=_b3_copy2.sha256))
+        else:
+            _b3_files_both.append(dict(_f))
+    _b3_r_both = _b3_store.save_archive(
+        "600519", "2026-09-30", conclusion="doubt", tags=["已读", "关键期"],
+        memo="二次核对：结论改为存疑", thesis="上调目标价至2500元",
+        files=_b3_files_both, links=_b3_links0)
+    _b3_l_both = _b3_store.logs("2026-09-30", ts_code="600519")[:2]
+    check("B组·B3·B3-5 同 path 同时改 title 与 storage → 2 条（update title + host）",
+          (_b3_r_both.logged, sorted((e.action, e.field, e.summary) for e in _b3_l_both)),
+          (2, [("host", "storage", "纳入托管：三季报更正 v2"),
+               ("update", "title", "修改文件标题：三季报更正 v2")]))
+
+    # ---- B3-6) 链接 diff：add / update（link_type 中文）/ remove ----
+    _b3_links_a = list(_b3_links0) + [
+        {"url": "https://example.com/b3/3", "title": "新增链接 3", "link_type": "other"}]
+    _b3_r_la = _b3_store.save_archive(
+        "600519", "2026-09-30", conclusion="doubt", tags=["已读", "关键期"],
+        memo="二次核对：结论改为存疑", thesis="上调目标价至2500元",
+        files=_b3_files_both, links=_b3_links_a)
+    _b3_la_row = _b3_store.logs("2026-09-30", ts_code="600519")[0]
+    check("B组·B3·B3-6 新增链接 → add 行（entity=link、target=标题、summary「添加链接：…」）",
+          (_b3_r_la.logged, _b3_la_row.entity, _b3_la_row.action, _b3_la_row.target,
+           _b3_la_row.summary),
+          (1, "link", "add", "新增链接 3", "添加链接：新增链接 3"))
+    _b3_links_b = [
+        {"url": "https://static.cninfo.com.cn/b3/1.PDF", "title": "巨潮公告 1（改）",
+         "link_type": "exchange", "pub_date": "2026-10-01", "note": "链接说明"},
+        {"url": "https://example.com/b3/2", "title": "研报链接 2", "link_type": "research"},
+        {"url": "https://example.com/b3/3", "title": "新增链接 3", "link_type": "other"},
+    ]
+    _b3_r_lb = _b3_store.save_archive(
+        "600519", "2026-09-30", conclusion="doubt", tags=["已读", "关键期"],
+        memo="二次核对：结论改为存疑", thesis="上调目标价至2500元",
+        files=_b3_files_both, links=_b3_links_b)
+    _b3_l_lb = _b3_store.logs("2026-09-30", ts_code="600519")[:4]
+    check("B组·B3·B3-6 同 url 改 title/link_type/pub_date/note → logged==4、4 条 update",
+          (_b3_r_lb.logged, sorted(e.field for e in _b3_l_lb),
+           all(e.entity == "link" and e.action == "update" for e in _b3_l_lb)),
+          (4, ["link_type", "note", "pub_date", "title"], True))
+    check("B组·B3·B3-6 链接字段 summary「修改链接{字段中文}：{新 title}」逐条",
+          [(e.field, e.summary) for e in reversed(_b3_l_lb)],
+          [("title", "修改链接标题：巨潮公告 1（改）"),
+           ("link_type", "修改链接链接类型：巨潮公告 1（改）"),
+           ("pub_date", "修改链接发布日期：巨潮公告 1（改）"),
+           ("note", "修改链接说明：巨潮公告 1（改）")])
+    _b3_lt6 = _b3_pick(_b3_l_lb, field="link_type")
+    check("B组·B3·B3-6 链接类别 old/new 存中文（巨潮 → 交易所）",
+          (_b3_lt6.old_value, _b3_lt6.new_value, _b3_lt6.target),
+          ("巨潮", "交易所", "巨潮公告 1（改）"))
+    _b3_links_c = [_b3_links_b[0], _b3_links_b[2]]
+    _b3_r_lc = _b3_store.save_archive(
+        "600519", "2026-09-30", conclusion="doubt", tags=["已读", "关键期"],
+        memo="二次核对：结论改为存疑", thesis="上调目标价至2500元",
+        files=_b3_files_both, links=_b3_links_c)
+    _b3_lc_row = _b3_store.logs("2026-09-30", ts_code="600519")[0]
+    check("B组·B3·B3-6 移除链接 → remove 行（target / summary = 旧 title）",
+          (_b3_r_lc.logged, _b3_lc_row.entity, _b3_lc_row.action, _b3_lc_row.target,
+           _b3_lc_row.summary),
+          (1, "link", "remove", "研报链接 2", "移除链接：研报链接 2"))
+
+    # ---- B3-7) 原样再存（archive() 读回原样 save）→ 0 新行 ----
+    _b3_det_noop = _b3_store.archive("600519", "2026-09-30")
+    _b3_n_noop0 = len(_b3_store.logs("2026-09-30", ts_code="600519"))
+    _b3_r_noop = _b3_store.save_archive(
+        "600519", "2026-09-30", conclusion=_b3_det_noop.conclusion, tags=_b3_det_noop.tags,
+        memo=_b3_det_noop.memo, thesis=_b3_det_noop.thesis,
+        files=_b3_det_noop.files, links=_b3_det_noop.links)
+    check("B组·B3·B3-7 原样再存 → logged==0、日志条数不变（diff 以 path/url 为身份，不认 id）",
+          (_b3_r_noop.logged, len(_b3_store.logs("2026-09-30", ts_code="600519")) == _b3_n_noop0,
+           _b3_r_noop.files, _b3_r_noop.links),
+          (0, True, 3, 2))
+
+    # ---- B3-8) delete_archive / remove_file / remove_link ----
+    _b3_det8 = _b3_store.archive("600519", "2026-09-30")
+    _b3_vf = [f for f in _b3_det8.files if f.title == "导入研报 B"][0]
+    _b3_rm_ok = _b3_store.remove_file(_b3_vf.id, ts_code="600519", end_date="2026-09-30")
+    _b3_rf_row = _b3_store.logs("2026-09-30", ts_code="600519")[0]
+    check("B组·B3·B3-8 remove_file（传 ts_code/end_date）→ 1 条 remove、target=旧标题",
+          (_b3_rm_ok, _b3_rf_row.entity, _b3_rf_row.action, _b3_rf_row.target,
+           _b3_rf_row.summary, _b3_rf_row.ts_code, _b3_rf_row.end_date),
+          (True, "file", "remove", "导入研报 B", "移除文件：导入研报 B", "600519", "2026-09-30"))
+    _b3_det8b = _b3_store.archive("600519", "2026-09-30")
+    _b3_vf2 = [f for f in _b3_det8b.files if f.title == "三季报(新)"][0]
+    _b3_rm_ok2 = _b3_store.remove_file(_b3_vf2.id)
+    _b3_rf2_row = _b3_store.logs("2026-09-30", ts_code="600519")[0]
+    check("B组·B3·B3-8 remove_file 只传 id（未传 ts_code/end_date）→ 留痕归属仍取自该行",
+          (_b3_rm_ok2, _b3_rf2_row.entity, _b3_rf2_row.action, _b3_rf2_row.target,
+           _b3_rf2_row.ts_code, _b3_rf2_row.end_date),
+          (True, "file", "remove", "三季报(新)", "600519", "2026-09-30"))
+    _b3_n_pre8 = len(_b3_store.logs("2026-09-30", ts_code="600519"))
+    _b3_rm_miss = _b3_store.remove_file(999999, "600519", "2026-09-30")
+    check("B组·B3·B3-8 remove_file 目标不存在 → False 且不写留痕",
+          (_b3_rm_miss, len(_b3_store.logs("2026-09-30", ts_code="600519")) == _b3_n_pre8),
+          (False, True))
+    _b3_det8c = _b3_store.archive("600519", "2026-09-30")
+    _b3_vl = [l for l in _b3_det8c.links if l.title == "新增链接 3"][0]
+    _b3_rl_ok = _b3_store.remove_link(_b3_vl.id, "600519", "2026-09-30")
+    _b3_rl_row = _b3_store.logs("2026-09-30", ts_code="600519")[0]
+    check("B组·B3·B3-8 remove_link → 1 条 remove（entity=link、target=旧标题）",
+          (_b3_rl_ok, _b3_rl_row.entity, _b3_rl_row.action, _b3_rl_row.target,
+           _b3_rl_row.summary, _b3_rl_row.ts_code, _b3_rl_row.end_date),
+          (True, "link", "remove", "新增链接 3", "移除链接：新增链接 3", "600519", "2026-09-30"))
+    _b3_del_858 = _b3_store.delete_archive("000858", "2026-09-30")
+    _b3_del_row = _b3_store.logs("2026-09-30", ts_code="000858")[0]
+    check("B组·B3·B3-8 delete_archive → logged==1、total 不变（1+3+0）、delete 行逐字",
+          (_b3_del_858.logged, _b3_del_858.total, _b3_del_858.note, _b3_del_858.files,
+           _b3_del_858.links, _b3_del_row.entity, _b3_del_row.action, _b3_del_row.target,
+           _b3_del_row.summary),
+          (1, 4, 1, 3, 0, "archive", "delete", "档案", "删除档案（文件 3 · 链接 0）"))
+    check("B组·B3·B3-8 删除档案后孤儿日志仍可查（000858：delete + create 2 条）",
+          [(e.action, e.summary) for e in _b3_store.logs("2026-09-30", ts_code="000858")],
+          [("delete", "删除档案（文件 3 · 链接 0）"), ("create", "新建档案（文件 3 · 链接 0）")])
+    _b3_del_miss = _b3_store.delete_archive("000001", "2024-12-31")
+    check("B组·B3·B3-8 删不存在的档案 → logged==0 / total==0 且不写留痕",
+          (_b3_del_miss.logged, _b3_del_miss.total, _b3_store.logs("2024-12-31")), (0, 0, []))
+
+    # ---- B3-9) 留痕与业务写同事务（原子：要么都成功要么都不留痕）----
+    _b3_pre9 = _b3_store.archive("600519", "2026-09-30")
+    _b3_n_pre9 = len(_b3_store.logs("2026-09-30", ts_code="600519"))
+    _b3_bad_err = _pa_err(lambda: _b3_store.save_archive(
+        "600519", "2026-09-30", conclusion="ok",
+        files=[{"path": _b3_p1, "title": "坏文件", "doc_type": "???"}], links=[]))
+    _b3_post9 = _b3_store.archive("600519", "2026-09-30")
+    check("B组·B3·B3-9 入参校验失败（非法 doc_type）→ PeriodArchiveError、业务与留痕均未变",
+          (_b3_bad_err, _b3_post9.conclusion == _b3_pre9.conclusion,
+           _b3_post9.memo == _b3_pre9.memo, len(_b3_post9.files) == len(_b3_pre9.files),
+           len(_b3_post9.links) == len(_b3_pre9.links),
+           len(_b3_store.logs("2026-09-30", ts_code="600519")) == _b3_n_pre9),
+          ("未知文件类别：???", True, True, True, True, True))
+    _b3_con = sqlite3.connect(_b3_db)
+    _b3_con.execute("ALTER TABLE period_item_log RENAME TO period_item_log_bak")
+    _b3_con.commit()
+    _b3_con.close()
+    _b3_atomic_exc = ""
+    try:
+        _b3_store.save_archive(
+            "600519", "2026-09-30", conclusion="ok", tags=_b3_pre9.tags,
+            memo="原子性测试-不应落库", thesis=_b3_pre9.thesis,
+            files=_b3_pre9.files, links=_b3_pre9.links)
+    except Exception as _exc:  # noqa: BLE001
+        _b3_atomic_exc = type(_exc).__name__
+    _b3_after_atomic = _b3_store.archive("600519", "2026-09-30")
+    _b3_con = sqlite3.connect(_b3_db)
+    _b3_con.execute("ALTER TABLE period_item_log_bak RENAME TO period_item_log")
+    _b3_con.commit()
+    _b3_con.close()
+    check("B组·B3·B3-9 留痕写入失败（写日志那步抛错）→ 业务写随事务一起回滚（结论/备注均未变）",
+          (_b3_atomic_exc, _b3_after_atomic.conclusion, _b3_after_atomic.memo,
+           _b3_after_atomic.conclusion == _b3_pre9.conclusion,
+           _b3_after_atomic.memo == _b3_pre9.memo),
+          ("OperationalError", _b3_pre9.conclusion, _b3_pre9.memo, True, True))
+    _b3_det9b = _b3_store.archive("600519", "2026-09-30")
+    check("B组·B3·B3-9 回滚后留痕条数未增、表恢复后保存又能正常留痕（结论+备注 2 条）",
+          (len(_b3_store.logs("2026-09-30", ts_code="600519")) == _b3_n_pre9,
+           _b3_store.save_archive(
+               "600519", "2026-09-30", conclusion="ok", tags=_b3_det9b.tags,
+               memo="原子性测试-不应落库", thesis=_b3_det9b.thesis,
+               files=_b3_det9b.files, links=_b3_det9b.links).logged),
+          (True, 2))
+    _b3_bad_msg = ""
+    try:
+        with _b3_store._tx() as _b3_txc:
+            _b3_store._write_log(
+                _b3_txc,
+                [pa_mod.LogEntry(ts_code="600519", end_date="2026-09-30",
+                                 entity="archive", action="activate")],
+                "2026-12-21 10:00:00")
+    except pa_mod.PeriodArchiveError as _exc:
+        _b3_bad_msg = str(_exc)
+    check("B组·B3·B3-9 _write_log 非法 action → PeriodArchiveError「留痕事件无效：…」且事务回滚",
+          (_b3_bad_msg, len(_b3_store.logs("2026-09-30", ts_code="600519")) == _b3_n_pre9 + 2),
+          ("留痕事件无效：archive/activate", True))
+
+    # ---- B3-10) 截断 / 隐私 ----
+    _b3_pre10 = _b3_store.archive("600519", "2026-09-30")
+    _b3_memo_len10 = len(_b3_pre10.memo)
+    _b3_r10 = _b3_store.save_archive(
+        "600519", "2026-09-30", conclusion=_b3_pre10.conclusion, tags=_b3_pre10.tags,
+        memo="长" * 2000, thesis=_b3_pre10.thesis, files=_b3_pre10.files, links=_b3_pre10.links)
+    _b3_row10 = _b3_store.logs("2026-09-30", ts_code="600519")[0]
+    check("B组·B3·B3-10 备注 2000 字变更 → old/new ≤200 字、new 截断加 …（199 字+…）、summary ≤200",
+          (_b3_r10.logged, _b3_row10.field, len(_b3_row10.old_value),
+           len(_b3_row10.new_value), _b3_row10.new_value.endswith("…"),
+           _b3_row10.new_value.count("长"), _b3_row10.summary),
+          (1, "memo", _b3_memo_len10, 200, True, 199,
+           f"修改备注（{_b3_memo_len10} → 2000 字）"))
+    _b3_con = sqlite3.connect(_b3_db)
+    _b3_rows_all = _b3_con.execute(
+        "SELECT at, ts_code, end_date, entity, action, target, field, old_value, new_value, summary "
+        "FROM period_item_log").fetchall()
+    _b3_con.close()
+    _b3_n_all = len(_b3_rows_all)
+    _b3_blob = "\n".join("|".join(str(_x or "") for _x in _r) for _r in _b3_rows_all)
+    _b3_maxcol = max(len(str(_x or "")) for _r in _b3_rows_all for _x in _r)
+    check("B组·B3·B3-10 隐私·留痕全表不含 本地路径 / hosted_rel / URL 原文",
+          (_b3_p1 in _b3_blob, _b3_p2 in _b3_blob, _b3_files_dir in _b3_blob,
+           _b3_copy2.hosted_rel in _b3_blob, "static.cninfo.com.cn/b3/1.PDF" in _b3_blob,
+           "example.com/b3/2" in _b3_blob, "example.com/b3/3" in _b3_blob),
+          (False, False, False, False, False, False, False))
+    check("B组·B3·B3-10 隐私·全表任一列 ≤200 字（2000 字备注全文不落表）、表内确有留痕行",
+          (_b3_maxcol <= 200, _b3_maxcol, "长" * 2000 in _b3_blob, _b3_n_all >= 10),
+          (True, 200, False, True))
+
+    # ---- B3-11) logs() 查询：limit / ts_code / 降序 ----
+    _b3_all_end = _b3_store.logs("2026-09-30")
+    _b3_full_600 = _b3_store.logs("2026-09-30", ts_code="600519")
+    _b3_lim2 = _b3_store.logs("2026-09-30", limit=2)
+    check("B组·B3·B3-11 logs(limit=2) 回最近 2 条且 seq 降序（= 全量前 2 条、最新在前）",
+          (len(_b3_lim2),
+           [(e.summary, e.at) for e in _b3_lim2] == [(e.summary, e.at) for e in _b3_all_end[:2]],
+           _b3_all_end[0].field),
+          (2, True, "memo"))
+    check("B组·B3·B3-11 logs(ts_code='600519') 只回该股；无留痕的 000001 回 []",
+          (sorted({e.ts_code for e in _b3_full_600}), all(e.ts_code == "600519" for e in _b3_full_600),
+           _b3_store.logs("2026-09-30", ts_code="000001")),
+          (["600519"], True, []))
+    check("B组·B3·B3-11 logs() 不传 ts_code 回本期全部（600519 + 000858 孤儿日志）",
+          sorted({e.ts_code for e in _b3_all_end}), ["000858", "600519"])
+    check("B组·B3·B3-11 logs(limit<=0) → []；limit 非法按 LOG_LIMIT；超总数 → 全量；非法期次报错",
+          (_b3_store.logs("2026-09-30", limit=0), _b3_store.logs("2026-09-30", limit=-5),
+           _b3_store.logs("2026-09-30", limit="x") == _b3_all_end,
+           len(_b3_store.logs("2026-09-30", limit=99999)) == len(_b3_all_end),
+           _pa_err(lambda: _b3_store.logs("2026/13/40"))),
+          ([], [], True, True, "报告期格式无效：'2026/13/40'"))
+
+    # ---- B3-12) 页面第 5 个 Tab「操作留痕」----
+    _b3p_db = _tmp("selfcheck_periods_b3_page.db")
+    for _ext in ("", "-wal", "-shm"):
+        if os.path.exists(_b3p_db + _ext):
+            os.remove(_b3p_db + _ext)
+    _HStoreRoute(_b3p_db).ensure_schema()
+    top10_mod.Top10Store(_b3p_db).ensure_schema()
+    _b3p_con = sqlite3.connect(_b3p_db)
+    _b3p_con.executescript(
+        "CREATE TABLE IF NOT EXISTS dim_stock ("
+        "code TEXT PRIMARY KEY, name TEXT, exchange TEXT, first_seen TEXT, last_seen TEXT, "
+        "active INTEGER DEFAULT 1, list_date TEXT, delist_date TEXT, list_status TEXT);"
+        "DELETE FROM dim_stock; DELETE FROM dim_report_period; DELETE FROM holder_period_stat;"
+        "DELETE FROM top10_period_stat; DELETE FROM holder_num_revision;"
+    )
+    for _c, _n, _e in (("600519", "贵州茅台", "SH"), ("000858", "五粮液", "SZ")):
+        _b3p_con.execute(
+            "INSERT INTO dim_stock(code,name,exchange,active,list_status) VALUES (?,?,?,1,'L')",
+            (_c, _n, _e))
+    for _e, _k, _y, _dl in (
+        ("2026-09-30", "Q3", 2026, "2026-10-31"),
+        ("2026-06-30", "H1", 2026, "2026-08-31"),
+        ("2024-12-31", "FY", 2024, "2025-04-30"),
+    ):
+        _b3p_con.execute(
+            "INSERT INTO dim_report_period(end_date,kind,fiscal_year,deadline,created_at,note) "
+            "VALUES (?,?,?,?,'2025-01-01 00:00:00','')", (_e, _k, _y, _dl))
+    _b3p_con.commit()
+    _b3p_con.close()
+    _b3p_hosted = _tmp("selfcheck_report_files_hosted_b3_page")
+    _b3p_store = pa_mod.PeriodArchiveStore(
+        _b3p_db, now_fn=lambda: "2026-12-21 10:00:00", hosted_root=_b3p_hosted)
+    _b3p_store.ensure_schema()
+    _b3p_files = [{"path": _b3_p5, "title": "公告 A", "doc_type": "announcement"}]
+    _b3p_links = [{"url": "https://example.com/pg/1", "title": "公告链接",
+                   "link_type": "announcement"}]
+    _b3p_r1 = _b3p_store.save_archive(
+        "600519", "2026-09-30", conclusion="unchecked", memo="页面测试",
+        files=_b3p_files, links=_b3p_links)
+    _b3p_page = periods_page_mod.PeriodsPage(store=_b3p_store)
+    app.processEvents()
+    check("B组·B3·B3-12 页面·右栏 5 个 Tab、索引 4 为「操作留痕」（前 4 个不变、旧索引不改）",
+          (_b3p_page.tabs.count(), _b3p_page.tabs.tabText(4),
+           [_b3p_page.tabs.tabText(_i) for _i in range(4)]),
+          (5, "操作留痕", ["股票档案", "数据集覆盖", "修订日志", "待办"]))
+    _b3p_tip4 = _b3p_page.tabs.tabToolTip(4)
+    check("B组·B3·B3-12 页面·Tab tooltip 写清分工（操作留痕=本应用写操作 / 修订日志=外部披露值修订）",
+          ("操作留痕" in _b3p_tip4, "修订日志" in _b3p_tip4,
+           "period_item_log" in _b3p_tip4, "holder_num_revision" in _b3p_page.tabs.tabToolTip(2)),
+          (True, True, True, True))
+    check("B组·B3·B3-12 页面·默认选中 2026-09-30（有档案期）→ 留痕 1 行；汇总文案逐字",
+          (_b3p_page._selected_end, _b3p_r1.logged, _b3p_page.log_model.rowCount(),
+           _b3p_page.lb_log_info.objectName(), _b3p_page.lb_log_info.text()),
+          ("2026-09-30", 1, 1, "hint",
+           "本期留痕 1 条（最多显示 200 条）· 保存 / 删除 / 移除 档案时自动记录"))
+    check("B组·B3·B3-12 页面·首行 5 列值（时间 MM-DD HH:MM / 代码 / 对象 / 动作中文 / 摘要）",
+          [_b3p_page.log_model.data(_b3p_page.log_model.index(0, _c)) for _c in range(5)],
+          ["12-21 10:00", "600519", "档案", "新建", "新建档案（文件 1 · 链接 1）"])
+    check("B组·B3·B3-12 页面·表头 5 列 + LOG_COLUMNS 常量（总宽 558 ≤ 右栏 560）",
+          ([_b3p_page.log_model.headerData(_c, Qt.Horizontal) for _c in range(5)],
+           _b3p_page.log_model.columnCount(), periods_page_mod.LOG_COLUMNS,
+           sum(_w for _k, _l, _w in periods_page_mod.LOG_COLUMNS)),
+          (["时间", "代码", "对象", "动作", "摘要"], 5,
+           (("at", "时间", 112), ("ts_code", "代码", 60), ("target", "对象", 140),
+            ("action", "动作", 56), ("summary", "摘要", 190)), 558))
+    check("B组·B3·B3-12 页面·动作着色：create → 绿 #188038（页面 GREEN）、update → 深灰 #202124（DARK）",
+          (_b3p_page.log_model.data(_b3p_page.log_model.index(0, 3), Qt.ForegroundRole),
+           periods_page_mod.LOG_ACTION_COLORS["create"].name(), periods_page_mod.GREEN.name(),
+           periods_page_mod.LOG_ACTION_COLORS["update"].name(), periods_page_mod.DARK.name(),
+           periods_page_mod.LOG_ACTION_COLORS["delete"].name(),
+           periods_page_mod.AMBER.name()),
+          (periods_page_mod.GREEN, "#188038", "#188038", "#202124", "#202124", "#b06000",
+           "#b06000"))
+    check("B组·B3·B3-12 页面·对齐（时间/代码/动作居中，对象/摘要左对齐）+ tooltip 含动作全称/摘要/时间",
+          ([_b3p_page.log_model.data(_b3p_page.log_model.index(0, _c), Qt.TextAlignmentRole)
+            for _c in range(5)],
+           _b3p_page.log_model.data(_b3p_page.log_model.index(0, 3), Qt.ToolTipRole)),
+          ([int(Qt.AlignCenter), int(Qt.AlignCenter), int(Qt.AlignLeft | Qt.AlignVCenter),
+            int(Qt.AlignCenter), int(Qt.AlignLeft | Qt.AlignVCenter)],
+           "新建 · 档案\n新建档案（文件 1 · 链接 1）\n2026-12-21 10:00:00"))
+    check("B组·B3·B3-12 页面·留痕表只读（NoSelection / 禁编辑 / 隐藏行号列 / 行高 26 / 前 4 列宽）",
+          (_b3p_page.log_table.selectionMode()
+           == periods_page_mod.QAbstractItemView.NoSelection,
+           _b3p_page.log_table.editTriggers()
+           == periods_page_mod.QAbstractItemView.NoEditTriggers,
+           _b3p_page.log_table.verticalHeader().isVisible(),
+           _b3p_page.log_table.verticalHeader().defaultSectionSize(),
+           [_b3p_page.log_table.columnWidth(_i) for _i in range(4)]),
+          (True, True, False, 26, [112, 60, 140, 56]))
+    _b3p_r2 = _b3p_store.save_archive(
+        "600519", "2026-09-30", conclusion="ok", memo="页面测试",
+        files=_b3p_files, links=_b3p_links)
+    _b3p_page.reload(keep_end="2026-09-30", hint=False)
+    app.processEvents()
+    check("B组·B3·B3-12 页面·保存后 reload 自动出现新行（最新在前，update → 深灰）",
+          (_b3p_r2.logged, _b3p_page.log_model.rowCount(),
+           _b3p_page.log_model.data(_b3p_page.log_model.index(0, 3)),
+           _b3p_page.log_model.data(_b3p_page.log_model.index(0, 4)),
+           _b3p_page.log_model.data(_b3p_page.log_model.index(0, 3), Qt.ForegroundRole),
+           _b3p_page.lb_log_info.text()),
+          (1, 2, "修改", "核对结论：未核 → 一致", periods_page_mod.DARK,
+           "本期留痕 2 条（最多显示 200 条）· 保存 / 删除 / 移除 档案时自动记录"))
+    _b3p_del = _b3p_store.delete_archive("600519", "2026-09-30")
+    _b3p_page.reload(keep_end="2026-09-30", hint=False)
+    app.processEvents()
+    check("B组·B3·B3-12 页面·删除档案后 reload → 出现「删除」行（琥珀 #b06000、摘要含文件/链接数）",
+          (_b3p_del.logged, _b3p_page.log_model.rowCount(),
+           [_b3p_page.log_model.data(_b3p_page.log_model.index(0, _c)) for _c in range(5)],
+           _b3p_page.log_model.data(_b3p_page.log_model.index(0, 3), Qt.ForegroundRole)),
+          (1, 3, ["12-21 10:00", "600519", "档案", "删除", "删除档案（文件 1 · 链接 1）"],
+           periods_page_mod.AMBER))
+    _b3p_page.select_period("2026-06-30")
+    check("B组·B3·B3-12 页面·无留痕期次 → 0 行 + 空态逐字",
+          (_b3p_page.log_model.rowCount(), _b3p_page.lb_log_info.objectName(),
+           _b3p_page.lb_log_info.text()),
+          (0, "hint", "本期暂无操作留痕 · 保存档案 / 删除档案 / 移除条目后在此留痕"))
+    _b3p_page._selected_end = ""
+    _b3p_page._refresh_right_panel()
+    check("B组·B3·B3-12 页面·未选中报告期 → 0 行 + 与其它 Tab 一致的空态",
+          (_b3p_page.log_model.rowCount(), _b3p_page.lb_log_info.objectName(),
+           _b3p_page.lb_log_info.text()),
+          (0, "hint", "请先在左侧选择一个报告期"))
+    _b3p_orig_logs = _b3p_store.logs
+
+    def _b3p_boom_logs(*_a, **_kw):
+        raise RuntimeError("simulated logs failure")
+
+    _b3p_store.logs = _b3p_boom_logs
+    try:
+        _b3p_page.reload(keep_end="2026-06-30", hint=False)
+        _b3p_err_state = (_b3p_page._log_error, _b3p_page.lb_log_info.objectName(),
+                          _b3p_page.lb_log_info.text(), _b3p_page.log_model.rowCount(),
+                          _b3p_page.period_model.rowCount())
+    finally:
+        _b3p_store.logs = _b3p_orig_logs
+    check("B组·B3·B3-12 页面·logs() 抛异常 → 留痕 Tab errorHint 错误态且期次表不受影响（3 行）",
+          _b3p_err_state,
+          (True, "errorHint", "操作留痕读取失败 · 点【刷新】重试", 0, 3))
+    _b3p_page.reload(keep_end="2026-09-30", hint=False)
+    check("B组·B3·B3-12 页面·恢复后 reload 清错误态并重建 3 行留痕",
+          (_b3p_page._log_error, _b3p_page.lb_log_info.objectName(),
+           _b3p_page.lb_log_info.text(), _b3p_page.log_model.rowCount()),
+          (False, "hint", "本期留痕 3 条（最多显示 200 条）· 保存 / 删除 / 移除 档案时自动记录", 3))
+    _b3p_model = periods_page_mod.LogModel()
+    _b3p_model.set_rows([
+        {"ts_code": "600519", "end_date": "2026-09-30", "entity": "file", "action": "unhost",
+         "target": "T", "field": "storage", "old_value": "托管", "new_value": "链接",
+         "summary": "取消托管：T", "at": "2026-12-21 10:00:00"},
+        {"ts_code": "600519", "end_date": "2026-09-30", "entity": "archive", "action": "zzz",
+         "summary": "未知动作", "at": ""},
+    ])
+    check("B组·B3·B3-12 页面·LogModel 支持 dict 行；unhost → 琥珀；未知 action 原样显示（深灰）",
+          (_b3p_model.rowCount(), _b3p_model.data(_b3p_model.index(0, 3)),
+           _b3p_model.data(_b3p_model.index(0, 3), Qt.ForegroundRole),
+           _b3p_model.data(_b3p_model.index(0, 4), Qt.ToolTipRole).splitlines()[0],
+           len(_b3p_model.data(_b3p_model.index(0, 4), Qt.ToolTipRole).splitlines())),
+          (2, "取消托管", periods_page_mod.AMBER, "取消托管 · T", 4))
+    check("B组·B3·B3-12 页面·LogModel 空 at / 空对象 / 空摘要 → 「—」，未知 action 原样、着色深灰",
+          ([_b3p_model.data(_b3p_model.index(1, _c)) for _c in range(5)],
+           _b3p_model.data(_b3p_model.index(1, 3), Qt.ForegroundRole),
+           _b3p_model.row_at(9), _b3p_model.row_at(0).action),
+          (["—", "600519", "—", "zzz", "未知动作"], periods_page_mod.DARK, None, "unhost"))
+    check("B组·B3·页面·LOG_ACTION_LABELS 与 core 同一对象（页面与 store 口径不分叉）",
+          (periods_page_mod.LOG_ACTION_LABELS is pa_mod.LOG_ACTION_LABELS,
+           periods_page_mod.LOG_LIMIT == pa_mod.LOG_LIMIT,
+           periods_page_mod.LOG_LIMIT),
+          (True, True, 200))
+    _b3p_page.shutdown()
+    _b3p_page.deleteLater()
+    app.processEvents()
+
+    # ---- B3-13) 守门：旧表未变 / 留痕只追加在 period_item_log / 隔离 ----
+    _b3_con = sqlite3.connect(_b3_db)
+    _b3_old_after = _b3_old_sig()
+    _b3_pn_n = _b3_con.execute("SELECT COUNT(*) FROM period_note").fetchone()[0]
+    _b3_pf_n = _b3_con.execute("SELECT COUNT(*) FROM period_file").fetchone()[0]
+    _b3_pl_n = _b3_con.execute("SELECT COUNT(*) FROM period_link").fetchone()[0]
+    _b3_log_n = _b3_con.execute("SELECT COUNT(*) FROM period_item_log").fetchone()[0]
+    _b3_con.close()
+    check("B组·B3·B3-13 守门·旧表（dim_stock/dim_report_period/holder_*/top10_*/holder_num_revision）全程未变",
+          (_b3_old_after == _b3_old_before, _b3_old_after["dim_stock"][0],
+           _b3_old_after["dim_report_period"][0]),
+          (True, 3, 4))
+    check("B组·B3·B3-13 守门·业务表仍是实际档案内容（1 档 / 1 文件 / 1 链接），留痕只在 period_item_log",
+          (_b3_pn_n, _b3_pf_n, _b3_pl_n, _b3_log_n == _b3_n_all, _b3_log_n >= 10),
+          (1, 1, 1, True, True))
+    check("B组·B3·隔离·临时库 / 临时 hosted_root / 源目录均登记在 _temp_paths；仓库 data/report_files 仍不存在",
+          (all(_p in _temp_paths for _p in (
+              _b3_db, _b3_hosted, _b3_files_dir, _b3_leg, _b3p_db, _b3p_hosted)),
+           os.path.exists(os.path.join(_a2_repo, "data", "report_files"))),
+          (True, False))
 
     # 12) 日志系统：分级、落盘、轮转参数、未捕获异常钩子
     info = applog.setup_logging(level="DEBUG", log_dir=logtmp, console=False)
@@ -8553,7 +13131,13 @@ def main() -> int:
         {"op": "exclude", "csv_id": _i_scr_b["id"], "column_name": "名称",
          "column_index": 0, "field": "name", "enabled": True},
     ]})
-    _scrpage = _sp.ScreenPage()
+    # 同样跳过真实库探测（见上：只读连接也会触碰 data/rating.db 的 -shm/-wal）
+    _sp_orig = _sp.ScreenPage._probe_data_end
+    _sp.ScreenPage._probe_data_end = lambda self: None
+    try:
+        _scrpage = _sp.ScreenPage()
+    finally:
+        _sp.ScreenPage._probe_data_end = _sp_orig
     _scrpage._strategy = _sst_scr
     _scrpage._chain_result = None
     _scrpage._update_strategy_ui()

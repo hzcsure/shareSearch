@@ -19,6 +19,8 @@ def get_operations() -> list[Operation]:
     # 延迟导入，避免启动时加载全部页面
     from ui.daily_page import DailyPage
     from ui.holders_page import HoldersPage
+    from ui.market_stage_page import MarketStagePage
+    from ui.periods_page import PeriodsPage
     from ui.rating_page import RatingPage
     from ui.screen_page import ScreenPage
     from ui.swlive_page import SwLivePage
@@ -60,6 +62,14 @@ def get_operations() -> list[Operation]:
             subtitle="历史日线形态 · 最近 M 天突破 N 日新高/新低 · 可选叠加实时",
             factory=ScreenPage,
         ),
+        # 紧接「股票筛选」：本页用同一套筛选引擎（跌破参照日新低）回答「当前市场处在什么阶段」，
+        # 排在筛选之后而不是替换它；每日指标顺延到第 6 位。
+        Operation(
+            op_id="stage",
+            title="市场阶段",
+            subtitle="判定日市场位置 · 量级×新低命中率 · 20 日窗口",
+            factory=MarketStagePage,
+        ),
         Operation(
             op_id="tsdaily",
             title="每日指标",
@@ -75,12 +85,20 @@ def get_operations() -> list[Operation]:
             factory=HoldersPage,
         ),
         # 与「股东变化」同属股东口径，但数据源是十大股东/十大流通股东整榜（docs/33）：
-        # 单股两期对比 + 跨股大股东归集；排第 8 位，历史日线顺延到第 9 位。
+        # 单股两期对比 + 跨股大股东归集；排在「股东变化」之后，历史日线顺延。
         Operation(
             op_id="top10",
             title="十大股东",
             subtitle="单股十大名单 · 两期变动 · 跨股大股东归集",
             factory=Top10Page,
+        ),
+        # 紧跟两个股东口径页：以 dim_report_period 为唯一期次轴，汇总三数据集覆盖，
+        # 并承载「股票 × 报告期」的文件登记 / 链接 / 备注（docs/42 P0；只写 3 张新表）。
+        Operation(
+            op_id="periods",
+            title="报告期管理",
+            subtitle="期次总览 · 数据集覆盖 · 股票×报告期 文件/链接/备注",
+            factory=PeriodsPage,
         ),
         Operation(
             op_id="daily",

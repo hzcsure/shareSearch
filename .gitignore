@@ -18,6 +18,8 @@ data/*.db-wal
 data/*.db-shm
 data/backup/
 data/strategy/
+# 报告期档案托管副本（随 data/rating.db 一起备份，不入库）
+data/report_files/
 
 # ---------- 环境与密钥 ----------
 .venv/

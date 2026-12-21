@@ -13,8 +13,9 @@
 
 同一类 `Top10Page(TablePage)` 承载三个视角：切视角时把「列定义 + 排序映射 +
 默认排序 + 量词」写到实例属性上（遮蔽类属性），不改 `ui/table_page.py`。
-打开页面只读本地库（0 请求）；【回填本期】/【报告期管理】在跨股与多股视角
-共享显示（S4 回填包），是唯一的按期全市场回填入口。
+打开页面只读本地库（0 请求）；【回填本期】/【回填对比期】只在跨股与多股视角
+共享显示（S4 回填包，是按期全市场回填的唯一入口）；【报告期管理】**三视角恒显**
+（单股也可用：按「报告期 × 口径」操作，不是只针对当前这只股票，docs/45 P1-8）。
 """
 from __future__ import annotations
 
@@ -1024,7 +1025,8 @@ class Top10Page(TablePage):
         outer.setSpacing(8)
 
         row1 = QHBoxLayout()
-        row1.setSpacing(8)
+        # 间距 8→6、cb_scope 96→84：给单股常显的【报告期管理】腾位置（9 项不溢出，docs/45 §2.3.1）
+        row1.setSpacing(6)
 
         # 视角切换（三枚 50 = 150）
         self.btn_view_stock = QPushButton("单股")
@@ -1165,7 +1167,8 @@ class Top10Page(TablePage):
         self.btn_periods = QPushButton("报告期管理")
         self.btn_periods.setFixedWidth(88)
         self.btn_periods.setToolTip(
-            "查看各报告期覆盖与回填状态、按期回填/刷新（只读写 top10_* 表）"
+            "查看各报告期覆盖与回填状态、按期回填/刷新（只读写 top10_* 表）\n"
+            "三视角都可用：按「报告期 × 口径」操作，不是只针对当前这只股票"
         )
         self.btn_periods.clicked.connect(self.open_period_dialog)
         row1.addWidget(self.btn_periods)
@@ -1173,7 +1176,7 @@ class Top10Page(TablePage):
         # 范围（仅单股）
         self.cb_scope = QComboBox()
         self.cb_scope.addItems(list(STOCK_WINDOW_CHOICES))
-        self.cb_scope.setFixedWidth(96)
+        self.cb_scope.setFixedWidth(84)
         self.cb_scope.setToolTip(
             "【拉取数据】的取数范围：近 4 期（默认，1 请求）/ 全部历史（1990 起，1 请求）\n"
             "两者都会滤掉非季末报告期"
@@ -1492,10 +1495,11 @@ class Top10Page(TablePage):
             w.setVisible(is_stock)
         # 对比期只在单股 / 跨股可见（多股是单期明细，无对比期）
         self.cb_prev.setVisible(is_stock or is_cross)
-        # 回填 / 期次管理按钮在跨股与多股共享显示（文案与启用见 _sync_backfill_controls）
+        # 两枚回填按钮只在跨股与多股共享显示（文案与启用见 _sync_backfill_controls）；
+        # 【报告期管理】三视角恒显（docs/45 P1-8：按「报告期 × 口径」操作，不限于当前这只股票）
         self.btn_backfill_cur.setVisible(show_backfill)
         self.btn_backfill_prev.setVisible(is_cross and bool(self._prev_end))
-        self.btn_periods.setVisible(show_backfill)
+        self.btn_periods.setVisible(True)
         self.stack_filters.setCurrentIndex(0 if is_stock else (1 if is_cross else 2))
         # 档案条 / KPI 摘要条只属于单股视角
         self.lb_profile.setVisible(is_stock)
@@ -1515,6 +1519,7 @@ class Top10Page(TablePage):
           期次 / 口径 / 视角 / 读取本地 / 报告期管理 / 多股筛选一并禁用（单期互斥、防串状态）。
         * 空闲：本期已全市场 → 【刷新本期】，否则【回填本期】（对比期同理）；
           启用看「跨股或多股 + 有该期 + 非忙碌」。
+        * 【报告期管理】三视角恒显（docs/45 P1-8），启用只看「非忙碌」。
         * 空闲分支**不碰** ``cb_cur`` / ``cb_prev`` 的启用（由 combos 同步逻辑管）。
         """
         running = self._backfill is not None
@@ -1545,7 +1550,7 @@ class Top10Page(TablePage):
                 w.setEnabled(False)
             self.btn_backfill_cur.setVisible(show_backfill)
             self.btn_backfill_prev.setVisible(is_cross and bool(self._prev_end))
-            self.btn_periods.setVisible(show_backfill)
+            self.btn_periods.setVisible(True)
             self._update_multi_state_label()
             return
         cov_cur = self._period_map.get(self._cur_end)
@@ -1556,10 +1561,10 @@ class Top10Page(TablePage):
         self.btn_backfill_prev.setText("刷新对比期" if prev_full else "回填对比期")
         self.btn_backfill_cur.setVisible(show_backfill)
         self.btn_backfill_prev.setVisible(is_cross and bool(self._prev_end))
-        self.btn_periods.setVisible(show_backfill)
+        self.btn_periods.setVisible(True)
         self.btn_backfill_cur.setEnabled(show_backfill and bool(self._cur_end) and not busy)
         self.btn_backfill_prev.setEnabled(is_cross and bool(self._prev_end) and not busy)
-        self.btn_periods.setEnabled(show_backfill and not busy)
+        self.btn_periods.setEnabled(not busy)
         if not busy:
             for w in (
                 self.btn_view_stock, self.btn_view_cross, self.btn_view_multi,
