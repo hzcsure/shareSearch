@@ -76,6 +76,7 @@ import ui.top10_page as top10_page_mod  # noqa: E402
 import core.period_archive as pa_mod  # noqa: E402
 import ui.periods_page as periods_page_mod  # noqa: E402
 import ui.period_archive_dialog as pa_dlg_mod  # noqa: E402
+import core.period_strategy as ps_mod  # noqa: E402
 from ui.daily_page import COLUMNS as D_COLUMNS  # noqa: E402
 from ui.daily_page import DailyPage, format_cell  # noqa: E402
 from ui.main_window import MainWindow  # noqa: E402
@@ -7295,15 +7296,17 @@ def main() -> int:
     _pa_con = sqlite3.connect(_pa_db)
     _pa_tabs_after = {r[0] for r in _pa_con.execute(
         "SELECT name FROM sqlite_master WHERE type='table'")}
-    check("报告期档案·只新建 5 张表（B3 追加 period_item_log、C3 追加 period_memo）",
+    check("报告期档案·只新建 8 张表（B3 追加 period_item_log、C3 追加 period_memo、阶段二 3 张）",
           sorted(_pa_tabs_after - _pa_tabs_before),
-          ["period_file", "period_item_log", "period_link", "period_memo", "period_note"])
+          ["fact_fina_period", "period_eval_item", "period_file", "period_item_log",
+           "period_link", "period_memo", "period_note", "stat_ind_median"])
     check("报告期档案·旧表一张未少", sorted(_pa_tabs_before - _pa_tabs_after), [])
     _pa_idx = [r[0] for r in _pa_con.execute(
         "SELECT name FROM sqlite_master WHERE type='index' AND tbl_name LIKE 'period_%' "
         "AND name NOT LIKE 'sqlite_autoindex%'")]
-    check("报告期档案·新表索引 7 个（含 idx_period_file_sha 与 2 个留痕索引）", sorted(_pa_idx),
-          ["idx_period_file_archive", "idx_period_file_sha", "idx_period_link_archive",
+    check("报告期档案·新表索引 10 个（含 idx_period_file_sha 与 2 个留痕索引、3 个评估索引）", sorted(_pa_idx),
+          ["idx_eval_item_pool", "idx_eval_item_stock", "idx_eval_item_veto",
+           "idx_period_file_archive", "idx_period_file_sha", "idx_period_link_archive",
            "idx_period_log_code", "idx_period_log_end",
            "uq_period_file_path", "uq_period_link_url"])
     check("报告期档案·idx_period_file_sha 建在 sha256 列",
@@ -7936,13 +7939,15 @@ def main() -> int:
     )
     _a2_con.close()
 
-    check("A组·schema·只新增 5 张新表（B3 追加 period_item_log、C3 追加 period_memo）",
+    check("A组·schema·只新增 8 张新表（B3 period_item_log、C3 period_memo、阶段二 3 张）",
           sorted(_a2_tabs_after - _a2_tabs_before),
-          ["period_file", "period_item_log", "period_link", "period_memo", "period_note"])
+          ["fact_fina_period", "period_eval_item", "period_file", "period_item_log",
+           "period_link", "period_memo", "period_note", "stat_ind_median"])
     check("A组·schema·旧表一张未少", sorted(_a2_tabs_before - _a2_tabs_after), [])
-    check("A组·schema·新表索引 7 个且 idx_period_file_sha 在 sha256 列",
+    check("A组·schema·period_* 显式索引 10 个且 idx_period_file_sha 在 sha256 列",
           (_a2_idx_names, _a2_idx_info),
-          (["idx_period_file_archive", "idx_period_file_sha", "idx_period_link_archive",
+          (["idx_eval_item_pool", "idx_eval_item_stock", "idx_eval_item_veto",
+            "idx_period_file_archive", "idx_period_file_sha", "idx_period_link_archive",
             "idx_period_log_code", "idx_period_log_end",
             "uq_period_file_path", "uq_period_link_url"], ["sha256"]))
     check("A组·schema·period_file 16 个数据列名单不变", _a2_pf_cols,
@@ -7988,7 +7993,8 @@ def main() -> int:
     check("A组·schema·旧库补建 idx_period_file_sha 且旧行/新表保持",
           (_a2_leg_before, _a2_leg_idx, _a2_leg_row, _a2_leg_tabs),
           ([], ["idx_period_file_sha"], (1, "旧行"),
-           ["period_file", "period_item_log", "period_link", "period_memo", "period_note"]))
+           ["period_eval_item", "period_file", "period_item_log", "period_link",
+            "period_memo", "period_note"]))
 
     # ---- 夹具：源文件 / 通用工具 ----
     _a2_dir = _tmp("selfcheck_periods_a_files")
@@ -9658,10 +9664,11 @@ def main() -> int:
     check("B组·B2·新库 period_note 列序（thesis 在 memo 之后）", _b2_cols,
           ["ts_code", "end_date", "conclusion", "tags", "memo", "thesis",
            "created_at", "updated_at"])
-    check("B组·B2·零新表/零新索引（period_% 共 5 表 7 索引：B2 自身不加表；第 4 表 period_item_log 属 B3、第 5 表 period_memo 属 C3 A2）",
+    check("B组·B2·零新表/零新索引（period_% 共 6 表 10 索引：B2 自身不加表；period_item_log/period_memo/period_eval_item 分属 B3/C3/阶段二）",
           (_b2_tabs_names, _b2_idx_names),
-          (["period_file", "period_item_log", "period_link", "period_memo", "period_note"],
-           ["idx_period_file_archive", "idx_period_file_sha", "idx_period_link_archive",
+          (["period_eval_item", "period_file", "period_item_log", "period_link", "period_memo", "period_note"],
+           ["idx_eval_item_pool", "idx_eval_item_stock", "idx_eval_item_veto",
+            "idx_period_file_archive", "idx_period_file_sha", "idx_period_link_archive",
             "idx_period_log_code", "idx_period_log_end",
             "uq_period_file_path", "uq_period_link_url"]))
 
@@ -10147,9 +10154,9 @@ def main() -> int:
         "SELECT name FROM sqlite_master WHERE type='index' AND tbl_name LIKE 'period_%' "
         "AND name NOT LIKE 'sqlite_autoindex%'"))
     _b2_con.close()
-    check("B组·B2·守门·全程 5 张新表 / 7 索引（B3 的 period_item_log + 2 索引已落地，logs() 存在；C3 加 period_memo 0 显式索引）",
+    check("B组·B2·守门·全程 period_% 6 表 / 10 索引（B3 的 period_item_log + 2 索引已落地，logs() 存在；C3 加 period_memo 0 显式索引；阶段二加 period_eval_item + 3 索引）",
           (_b2_tabs_end, len(_b2_idx_end), hasattr(pa_mod.PeriodArchiveStore, "logs")),
-          (["period_file", "period_item_log", "period_link", "period_memo", "period_note"], 7, True))
+          (["period_eval_item", "period_file", "period_item_log", "period_link", "period_memo", "period_note"], 10, True))
     check("B组·B2·隔离·仓库 data/report_files 仍不存在（全部落临时库 + 临时 hosted_root）",
           os.path.exists(os.path.join(_a2_repo, "data", "report_files")), False)
 
@@ -10266,10 +10273,11 @@ def main() -> int:
           (["idx_period_log_code", "idx_period_log_end"],
            {"idx_period_log_code": ["ts_code", "end_date"],
             "idx_period_log_end": ["end_date", "seq"]}))
-    check("B组·B3·schema·D2 只加 1 表 + 2 索引（C3 后 period_% 共 5 表 7 索引：period_memo 由 A2 追加）",
+    check("B组·B3·schema·D2 只加 1 表 + 2 索引（阶段二后 period_% 共 6 表 10 索引）",
           (_b3_tabs_all, _b3_idx_all),
-          (["period_file", "period_item_log", "period_link", "period_memo", "period_note"],
-           ["idx_period_file_archive", "idx_period_file_sha", "idx_period_link_archive",
+          (["period_eval_item", "period_file", "period_item_log", "period_link", "period_memo", "period_note"],
+           ["idx_eval_item_pool", "idx_eval_item_stock", "idx_eval_item_veto",
+            "idx_period_file_archive", "idx_period_file_sha", "idx_period_link_archive",
             "idx_period_log_code", "idx_period_log_end",
             "uq_period_file_path", "uq_period_link_url"]))
     check("B组·B3·schema·旧表结构不变（period_file 16 列 / period_link 10 列 / period_note 8 列含 thesis）",
@@ -10331,16 +10339,17 @@ def main() -> int:
     _b3_leg_con.close()
     check("B组·B3·旧库·ensure_schema 自动补建 period_item_log + 2 索引 + period_memo（旧行保持）",
           (_b3_leg_tabs1, _b3_leg_idx1, tuple(_b3_leg_row)),
-          (["period_file", "period_item_log", "period_link", "period_memo", "period_note"],
+          (["period_eval_item", "period_file", "period_item_log", "period_link",
+            "period_memo", "period_note"],
            ["idx_period_log_code", "idx_period_log_end"], ("旧档", "旧要点")))
     check("B组·B3·旧库·再跑 ensure_schema 幂等且 logs() 可读（空列表）",
           (_b3_leg_store.ensure_schema(), _b3_leg_store.logs("2026-09-30")), (None, []))
 
     # ---- 常量 / _log_clip / diff_archive 纯函数 ----
-    check("B组·B3·常量·MAX_LOG_VALUE/MAX_LOG_SUMMARY/LOG_LIMIT/LOG_ENTITIES/LOG_ACTIONS（C组追加 period 与 4 个期次动作）",
+    check("B组·B3·常量·MAX_LOG_VALUE/MAX_LOG_SUMMARY/LOG_LIMIT/LOG_ENTITIES/LOG_ACTIONS（C组追加 period 与 4 个期次动作；阶段二追加 eval）",
           (pa_mod.MAX_LOG_VALUE, pa_mod.MAX_LOG_SUMMARY, pa_mod.LOG_LIMIT,
            pa_mod.LOG_ENTITIES, pa_mod.LOG_ACTIONS),
-          (200, 200, 200, ("archive", "file", "link", "period"),
+          (200, 200, 200, ("archive", "file", "link", "period", "eval"),
            ("create", "delete", "add", "remove", "update", "host", "unhost",
             "freeze", "reopen", "fetch", "backfill")))
     check("B组·B3·常量·LOG_ACTION_LABELS 逐字（新建/删除/添加/移除/修改/纳入托管/取消托管 + C组 封存/重开/拉取/回填）",
@@ -11693,10 +11702,11 @@ def main() -> int:
         "SELECT name FROM sqlite_master WHERE type='index' AND tbl_name LIKE 'period_%' "
         "AND name NOT LIKE 'sqlite_autoindex%'"))
     _c1_con.close()
-    check("C组·C1·守门·P1-7 零 DDL（C3 后复核）：period_% 为 5 表 7 显式索引（period_item_log 未加列未加索引；period_memo 0 显式索引）",
+    check("C组·C1·守门·P1-7 零 DDL（阶段二后复核）：period_% 为 6 表 10 显式索引",
           (_c1_tabs, _c1_idxs),
-          (["period_file", "period_item_log", "period_link", "period_memo", "period_note"],
-           ["idx_period_file_archive", "idx_period_file_sha", "idx_period_link_archive",
+          (["period_eval_item", "period_file", "period_item_log", "period_link", "period_memo", "period_note"],
+           ["idx_eval_item_pool", "idx_eval_item_stock", "idx_eval_item_veto",
+            "idx_period_file_archive", "idx_period_file_sha", "idx_period_link_archive",
             "idx_period_log_code", "idx_period_log_end",
             "uq_period_file_path", "uq_period_link_url"]))
     _c1_footer = periods_page_mod.FOOTER_TEXT
@@ -11933,10 +11943,10 @@ def main() -> int:
         "SELECT name FROM sqlite_master WHERE type='index' AND tbl_name LIKE 'period_%' "
         "AND name NOT LIKE 'sqlite_autoindex%'"))
     _c3_con.close()
-    check("C组·C3·A2·period_memo 存在（3 列 / end_date 主键 / 无外键）；period_% 共 5 表 7 显式索引（autoindex 不计）",
+    check("C组·C3·A2·period_memo 存在（3 列 / end_date 主键 / 无外键）；period_% 共 6 表 10 显式索引（autoindex 不计）",
           (_c3_has_memo, _c3_cols, _c3_pk, _c3_fk, _c3_tabs, len(_c3_idx_all)),
           (True, ["end_date", "memo", "updated_at"], ["end_date"], [],
-           ["period_file", "period_item_log", "period_link", "period_memo", "period_note"], 7))
+           ["period_eval_item", "period_file", "period_item_log", "period_link", "period_memo", "period_note"], 10))
     check("C组·C3·A2·常量 MAX_PERIOD_MEMO=500；clean_period_memo 去首尾空白、500 字通过、501 字报错逐字",
           (pa_mod.MAX_PERIOD_MEMO, pa_mod.clean_period_memo("  补录说明  "),
            len(pa_mod.clean_period_memo("长" * 500)),
@@ -11971,7 +11981,8 @@ def main() -> int:
     check("C组·C3·A2·旧库（无 period_memo）ensure_schema 自动补建 period_memo 且旧行保持；再跑幂等",
           (_c3_leg_tabs0, _c3_leg_tabs1, tuple(_c3_leg_row), _c3_leg_store.ensure_schema()),
           (["period_file", "period_item_log", "period_link", "period_note"],
-           ["period_file", "period_item_log", "period_link", "period_memo", "period_note"],
+           ["period_eval_item", "period_file", "period_item_log", "period_link",
+            "period_memo", "period_note"],
            ("旧备注", "旧要点"), None))
 
     check("C组·C3·A2·memo_of 无行返回空串；非法期次报错「报告期格式无效」",
@@ -15105,16 +15116,33 @@ def main() -> int:
            "【财务指标｜fina_indicator】成功（1 行）" in _pi_b.render()),
           (True, True, True, True))
     _pi_params = dict(_pi_calls)
-    check("结构化导入·请求参数（Tushare 代码后缀/报告期紧凑/时间窗口）",
+    check("结构化导入·请求参数（Tushare 代码后缀/报告期 period/三表 report_type=1/时间窗口）",
           (_pi_params.get("top10_holders"), _pi_params.get("disclosure_date"),
-           _pi_params.get("fina_indicator"),
+           _pi_params.get("fina_indicator"), _pi_params.get("income"),
            (_pi_params.get("anns_d") or {}).get("start_date"),
            (_pi_params.get("anns_d") or {}).get("end_date"),
            (_pi_params.get("anns_d") or {}).get("ts_code")),
           ({"ts_code": "600519.SH", "period": "20260930"},
            {"ts_code": "600519.SH", "end_date": "20260930"},
-           {"ts_code": "600519.SH", "end_date": "20260930"},
+           {"ts_code": "600519.SH", "period": "20260930"},
+           {"ts_code": "600519.SH", "period": "20260930", "report_type": "1"},
            "20260915", "20261220", "600519.SH"))
+    check("结构化导入·三表/指标只认目标报告期行（end_date 过滤防御）",
+          (pi_mod._parse_fina(
+               [{"end_date": "20260630", "ann_date": "20260830", "debt_to_assets": 1.0},
+                {"end_date": "20260930", "ann_date": "20261031", "debt_to_assets": 2.0},
+                {"end_date": "20231231", "ann_date": "20261231", "debt_to_assets": 9.0}],
+               {"end": "2026-09-30"}).lines,
+           pi_mod._parse_fin_table(pi_mod._INCOME_SPEC)(
+               [{"end_date": "20260630", "ann_date": "20260830", "total_revenue": 1e8},
+                {"end_date": "20260930", "ann_date": "20261031", "total_revenue": 2e8}],
+               {"end": "2026-09-30"}).lines,
+           pi_mod._parse_fin_table(pi_mod._INCOME_SPEC)(
+               [{"end_date": "20260630", "ann_date": "20261231", "total_revenue": 1e8},
+                {"end_date": "20260930", "ann_date": "20261031", "total_revenue": 2e8}],
+               {"end": "2026-09-30"}).lines),
+          (("资产负债率(%) 2.00%", "公告日 2026-10-31"),
+           ("营业总收入 2.00 亿",), ("营业总收入 2.00 亿",)))
 
     def _pi_deny(api, params):
         if api in ("anns_d", "research_report"):
@@ -15385,6 +15413,910 @@ def main() -> int:
            False, None))
     _pi_page.shutdown()
     _pi_page.deleteLater()
+
+    # ---- 策略评估·阶段一：纯函数（块/标签/口径行）+ 弹窗表单（不改库结构） ----
+    check("策略评估·纯函数池别与开关",
+          (ps_mod.pool_tag("core"), ps_mod.pool_tag(""),
+           ps_mod.pool_from_tags(["白酒", "策略:待核池"]),
+           ps_mod.strategy_enabled("", {}), ps_mod.strategy_enabled("watch", {})),
+          ("策略:核心池", "", "insufficient", False, True))
+    _ps_block = ps_mod.build_strategy_block(
+        "2026-09-30", "watch",
+        {"T01": {"status": "pending", "note": "客户级证据 0/5 类"},
+         "T02": {"status": "pass", "note": "红旗 0"},
+         "T03": {"status": "veto", "note": ""},
+         "T04": {"status": "na", "note": "无应收"},
+         "T99": {"status": "pass", "note": "非法项忽略"}},
+    )
+    _ps_lines = _ps_block.split("\n")
+    check("策略评估·策略块格式（头部/五项/未评不出行/长度≤400）",
+          (_ps_lines[0], _ps_lines[1], _ps_lines[2], _ps_lines[3], _ps_lines[4],
+           "T99" in _ps_block, "T05" in _ps_block, len(_ps_lines),
+           len(_ps_block) <= ps_mod.MEMO_BLOCK_MAX,
+           ps_mod.build_strategy_block("2026-09-30", "", {})),
+          ("#策略评估 v1｜期=2026-09-30｜池=观察池",
+           "[T01] 待核 | 客户级证据 0/5 类", "[T02] 通过 | 红旗 0",
+           "[T03] 否决", "[T04] 不适用 | 无应收", False, False, 5, True, ""))
+    _ps_long = ps_mod.build_strategy_block(
+        "2026-09-30", "core",
+        {c: {"status": "pending", "note": "长" * 40} for c, _l in ps_mod.P0_ITEMS},
+        max_len=120,
+    )
+    _ps_tiny = ps_mod.build_strategy_block(
+        "2026-09-30", "core",
+        {"T01": {"status": "pending", "note": "长" * 40}}, max_len=10,
+    )
+    check("策略评估·策略块超长压缩（≤max_len 且保留头部/单行化）",
+          (len(_ps_long) <= 120, _ps_long.startswith("#策略评估 v1"),
+           _ps_long.count("[T0"), len(_ps_tiny) <= 10,
+           ps_mod.build_strategy_block(
+               "2026-09-30", "core", {"T01": {"status": "pending", "note": " a\nb "}})),
+          (True, True, 5, True,
+           "#策略评估 v1｜期=2026-09-30｜池=核心池\n[T01] 待核 | a b"))
+    _ps_body = "正文第一段\n\n正文第二段"
+    _ps_m1, _ps_l1 = ps_mod.merge_memo_strategy_block(_ps_body, _ps_block)
+    _ps_m2, _ps_l2 = ps_mod.merge_memo_strategy_block(
+        _ps_m1, _ps_block.replace("观察池", "核心池"))
+    _ps_sb, _ps_sr = ps_mod.strip_strategy_block(_ps_m1)
+    _ps_m3, _ps_l3 = ps_mod.merge_memo_strategy_block(_ps_m1, "")
+    check("策略评估·策略块合并/替换/剥离（块恒在头部，正文不动）",
+          (_ps_m1.startswith(_ps_block), _ps_m1.endswith("正文第二段"), _ps_l1,
+           _ps_m2.startswith("#策略评估 v1｜期=2026-09-30｜池=核心池"),
+           _ps_m2.count("#策略评估"), _ps_m2.endswith("正文第二段"), _ps_l2,
+           _ps_sb == _ps_block, _ps_sr == _ps_body, (_ps_m3, _ps_l3)),
+          (True, True, 0, True, 1, True, 0, True, True, (_ps_body, 0)))
+    _ps_m4, _ps_l4 = ps_mod.merge_memo_strategy_block("正" * 2000, _ps_block)
+    check("策略评估·备注超长只截正文尾部、策略块完整",
+          (len(_ps_m4) <= pa_mod.MAX_MEMO, _ps_m4.startswith(_ps_block),
+           _ps_m4[: len(_ps_block)] == _ps_block, _ps_l4 > 0),
+          (True, True, True, True))
+    _ps_parsed = ps_mod.parse_strategy_block(_ps_m1)
+    check("策略评估·策略块解析往返",
+          (_ps_parsed["pool"], _ps_parsed["items"].get("T01"),
+           _ps_parsed["items"].get("T02"), _ps_parsed["items"].get("T03"),
+           ps_mod.parse_strategy_block("纯正文")["pool"],
+           ps_mod.parse_strategy_block("纯正文")["items"]),
+          ("watch", {"status": "pending", "note": "客户级证据 0/5 类"},
+           {"status": "pass", "note": "红旗 0"}, {"status": "veto", "note": ""},
+           "", {}))
+    _ps_tags = ps_mod.sync_strategy_tags(
+        ["白酒", "待读", "策略:核心池", "V-自循环"], "watch",
+        {"T01": {"status": "pending", "note": ""},
+         "T03": {"status": "veto", "note": ""},
+         "T02": {"status": "pass", "note": ""}})
+    check("策略评估·标签同步（保留用户标签/换池别/只给待核否决挂旗标）",
+          (_ps_tags, ps_mod.sync_strategy_tags([], "core", {"T02": {"status": "pass"}}),
+           ps_mod.sync_strategy_tags(["策略:核心池", "V-真实性"], "", {})),
+          (["白酒", "待读", "策略:观察池", "V-真实性", "V-受益权"],
+           ["策略:核心池"], []))
+    _ps_many = [f"标{i}" for i in range(20)]
+    _ps_tag_err = _a2_err(lambda: ps_mod.sync_strategy_tags(_ps_many, "core", {}))
+    check("策略评估·标签超 20 个抛错不静默丢弃",
+          ("最多 20" in _ps_tag_err,
+           len(ps_mod.sync_strategy_tags(_ps_many[:19], "core", {}))),
+          (True, 20))
+    _ps_line = ps_mod.build_params_line(ps_mod.DEFAULT_PARAMS)
+    _ps_pm1, _ps_pml1 = ps_mod.merge_period_params("期级正文", _ps_line)
+    _ps_line2 = ps_mod.build_params_line(
+        {**ps_mod.DEFAULT_PARAMS, "lev_mode": "half_median"})
+    _ps_pm2, _ps_pml2 = ps_mod.merge_period_params(_ps_pm1, _ps_line2)
+    _ps_pm3, _ps_pml3 = ps_mod.merge_period_params("期" * 490, _ps_line)
+    _ps_strip_line, _ps_strip_rest = ps_mod.strip_params_line(_ps_pm1)
+    check("策略评估·期级口径行生成/合并/替换/超长截断",
+          (_ps_line.startswith("【策略评估口径 v1】"), len(_ps_line),
+           ps_mod.parse_params_text(_ps_pm1) == ps_mod.DEFAULT_PARAMS,
+           ps_mod.parse_params_text("无关文本\n" + _ps_line2)["lev_mode"],
+           ps_mod.parse_params_text(
+               "【策略评估口径 v1】lev_mode=bogus；os_den=revenue")["lev_mode"],
+           ps_mod.parse_params_text(
+               "【策略评估口径 v1】lev_mode=bogus；os_den=revenue")["os_den"],
+           _ps_pm1 == _ps_line + "\n期级正文", _ps_pml1,
+           _ps_pm2.count("【策略评估口径"), _ps_pml2, _ps_pm2.startswith(_ps_line2),
+           len(_ps_pm3) <= pa_mod.MAX_PERIOD_MEMO, _ps_pm3.startswith(_ps_line),
+           _ps_pml3 > 0, _ps_strip_line == _ps_line, _ps_strip_rest == "期级正文"),
+          (True, 130, True, "half_median", "below_median", "revenue",
+           True, 0, 1, 0, True, True, True, True, True, True))
+
+    # ---- 策略评估·弹窗：默认态 / 未写入拦截 / 写入 / 口径落库 / 编辑态恢复 / 导入保留块 ----
+    _a2_wipe()
+    _ps_dlg = pa_dlg_mod.ArchiveDialog(_a2_store, "2026-09-30", import_poster=_pi_fake)
+    _ps_dlg.cb_stock.setCurrentIndex(_ps_dlg.cb_stock.findData("600519"))
+    check("策略评估·弹窗新建态默认（未设置/未评/口径默认/预览占位）",
+          (_ps_dlg.cb_strategy_pool.currentData(),
+           [_ps_dlg._strategy_status[c].currentData() for c, _l in ps_mod.P0_ITEMS],
+           _ps_dlg._collect_strategy_params() == ps_mod.DEFAULT_PARAMS,
+           _ps_dlg.ed_strategy_preview.toPlainText(),
+           _ps_dlg._strategy_snapshot == _ps_dlg._strategy_widget_key(),
+           _ps_dlg._params_applied, _ps_dlg.btn_strategy_apply.isEnabled()),
+          ("", ["", "", "", "", ""], True, "（未填策略评估）", True, False, True))
+    _ps_dlg.cb_strategy_pool.setCurrentIndex(
+        _ps_dlg.cb_strategy_pool.findData("watch"))
+    _ps_dlg._strategy_status["T01"].setCurrentIndex(
+        _ps_dlg._strategy_status["T01"].findData("pending"))
+    _ps_dlg._strategy_note["T01"].setText("客户级证据 0/5 类")
+    _ps_dlg._strategy_status["T02"].setCurrentIndex(
+        _ps_dlg._strategy_status["T02"].findData("pass"))
+    _ps_dlg._strategy_note["T02"].setText("红旗 0")
+    _ps_pv = _ps_dlg.ed_strategy_preview.toPlainText()
+    _ps_save_blocked = _ps_dlg.save()
+    check("策略评估·控件改动未写入时保存被拦截、预览同步",
+          (_ps_pv.split("\n")[0], "[T01] 待核 | 客户级证据 0/5 类" in _ps_pv,
+           _ps_save_blocked, "尚未写入" in _ps_dlg.lb_hint.text(),
+           _a2_store.archive("600519", "2026-09-30") is None),
+          ("#策略评估 v1｜期=2026-09-30｜池=观察池", True, False, True, True))
+    _ps_ap1 = _ps_dlg._on_strategy_apply()
+    _ps_memo1 = _ps_dlg.ed_memo.toPlainText()
+    check("策略评估·写入策略块（备注头部/标签/口径挂起/提示）",
+          (_ps_ap1, _ps_memo1.startswith("#策略评估 v1｜期=2026-09-30｜池=观察池"),
+           "[T01] 待核 | 客户级证据 0/5 类" in _ps_memo1,
+           _ps_dlg.tags, _ps_dlg._params_applied, _ps_dlg._period_params_target,
+           ("策略块" in _ps_dlg.lb_hint.text()
+            and "保存后生效" in _ps_dlg.lb_hint.text()),
+           _ps_dlg._strategy_snapshot == _ps_dlg._strategy_widget_key()),
+          (True, True, True, ["策略:观察池", "V-真实性"], True, _ps_line, True, True))
+    _ps_dlg._param_combos["lev_mode"].setCurrentIndex(
+        _ps_dlg._param_combos["lev_mode"].findData("half_median"))
+    _ps_ap_blocked = _ps_dlg.save()
+    _ps_ap2 = _ps_dlg._on_strategy_apply()
+    _ps_saved2 = _ps_dlg.save()
+    _ps_det = _a2_store.archive("600519", "2026-09-30")
+    _ps_pm_saved = _a2_store.memo_of("2026-09-30")
+    check("策略评估·口径改动后须重写入；保存落库（备注块/标签/期级口径）",
+          (_ps_ap_blocked, _ps_ap2, _ps_saved2, _ps_det is not None,
+           (_ps_det.memo if _ps_det else "").startswith(
+               "#策略评估 v1｜期=2026-09-30｜池=观察池\n"
+               "[T01] 待核 | 客户级证据 0/5 类\n[T02] 通过 | 红旗 0"),
+           (list(_ps_det.tags) if _ps_det else []),
+           _ps_pm_saved == _ps_line2, _ps_dlg._params_applied),
+          (False, True, True, True, True, ["策略:观察池", "V-真实性"], True, True))
+    _ps_dlg.deleteLater()
+    _ps_dlg2 = pa_dlg_mod.ArchiveDialog(_a2_store, "2026-09-30", ts_code="600519")
+    check("策略评估·编辑态恢复（池别/五项/口径/预览）",
+          (_ps_dlg2.cb_strategy_pool.currentData(),
+           _ps_dlg2._strategy_status["T01"].currentData(),
+           _ps_dlg2._strategy_note["T01"].text(),
+           _ps_dlg2._strategy_status["T02"].currentData(),
+           _ps_dlg2._collect_strategy_params()["lev_mode"],
+           _ps_dlg2.ed_strategy_preview.toPlainText().startswith(
+               "#策略评估 v1｜期=2026-09-30｜池=观察池"),
+           _ps_dlg2._strategy_snapshot == _ps_dlg2._strategy_widget_key(),
+           _ps_dlg2._params_applied),
+          ("watch", "pending", "客户级证据 0/5 类", "pass", "half_median",
+           True, True, False))
+    _ps_dlg2._force_close = True
+    _ps_dlg2.reject()
+    _ps_dlg2.deleteLater()
+    _ps_dlg3 = pa_dlg_mod.ArchiveDialog(_a2_store, "2026-06-30", import_poster=_pi_fake)
+    _ps_dlg3.cb_stock.setCurrentIndex(_ps_dlg3.cb_stock.findData("600519"))
+    _ps_dlg3.cb_strategy_pool.setCurrentIndex(
+        _ps_dlg3.cb_strategy_pool.findData("core"))
+    _ps_dlg3._strategy_status["T05"].setCurrentIndex(
+        _ps_dlg3._strategy_status["T05"].findData("veto"))
+    _ps_ap3 = _ps_dlg3._on_strategy_apply()
+    _ps_imp = _ps_dlg3.apply_import(_pi_b3)
+    _ps_memo3 = _ps_dlg3.ed_memo.toPlainText()
+    check("策略评估·自动导入后策略块仍在头部不被截断",
+          (_ps_ap3, _ps_imp.get("memo_written"),
+           _ps_memo3.startswith("#策略评估 v1｜期=2026-06-30｜池=核心池"),
+           _ps_memo3.count("#策略评估"), "【披露日程】" in _ps_memo3,
+           len(_ps_memo3) <= pa_mod.MAX_MEMO, _ps_dlg3.tags),
+          (True, True, True, 1, True, True, ["策略:核心池", "V-融资风险"]))
+    _a2_store.set_memo("2026-03-31", "期" * 490)
+    _ps_dlg4 = pa_dlg_mod.ArchiveDialog(_a2_store, "2026-03-31", import_poster=_pi_fake)
+    _ps_dlg4.cb_stock.setCurrentIndex(_ps_dlg4.cb_stock.findData("600519"))
+    _ps_dlg4.cb_strategy_pool.setCurrentIndex(
+        _ps_dlg4.cb_strategy_pool.findData("watch"))
+    _ps_apply_blocked = _ps_dlg4._on_strategy_apply()
+    check("策略评估·期级备注超 500 字时拒绝写入口径（不静默截断）",
+          (_ps_apply_blocked, "超 500 字" in _ps_dlg4.lb_hint.text(),
+           _ps_dlg4.ed_memo.toPlainText(),
+           _a2_store.memo_of("2026-03-31") == "期" * 490,
+           _ps_dlg4._params_applied),
+          (False, True, "", True, False))
+    _ps_dlg3.deleteLater()
+    _ps_dlg4.deleteLater()
+    _a2_store.set_memo("2026-03-31", "")
+
+
+    # ============ 策略评估·阶段二（数值评估：取数 / median 按需 / 22 项 / 落库 / 回写 / 弹窗 / worker） ============
+    import copy as _pe_copy
+
+    import core.period_eval as pe_mod
+    import ui.period_eval_worker as pew_mod
+    import core.swmap as _pe_swmap_mod
+
+    def _pe_err(fn):
+        try:
+            fn()
+        except pe_mod.PeriodEvalError as exc:
+            return str(exc)
+        return ""
+
+    _pe_con = sqlite3.connect(_a2_db)
+    for _t in ("period_eval_item", "fact_fina_period", "stat_ind_median"):
+        _pe_con.execute(f"DELETE FROM {_t}")
+    _pe_con.execute("DELETE FROM period_item_log WHERE entity='eval'")
+    _pe_con.execute(
+        "INSERT OR IGNORE INTO dim_report_period(end_date,kind,fiscal_year,deadline,created_at,note) "
+        "VALUES ('2024-12-31','FY',2024,'2025-04-30','','')")
+    _pe_con.commit()
+    _pe_con.close()
+
+    check("策略评估·阶段二·清单与常量（22 项 P0 5/P1 10/P2 7、can_veto 全 0、is_fy/eval_periods、口径键）",
+          (pe_mod.EVAL_VERSION, len(pe_mod.ITEM_SPECS), len(pe_mod.P0_CODES),
+           len(pe_mod.P1_CODES), len(pe_mod.P2_CODES),
+           sorted({int(s.can_veto) for s in pe_mod.ITEM_SPECS}),
+           len(pe_mod.T_TO_ITEM),
+           pe_mod.is_fy("2024-12-31"), pe_mod.is_fy("2025-09-30"),
+           pe_mod.eval_periods("2024-12-31"),
+           pe_mod.median_params_key(ps_mod.DEFAULT_PARAMS),
+           pe_mod.params_key_of(ps_mod.DEFAULT_PARAMS) != pe_mod.median_params_key(ps_mod.DEFAULT_PARAMS),
+           "fv=v1" in pe_mod.params_key_of(ps_mod.DEFAULT_PARAMS)),
+          ("v1", 22, 5, 10, 7, [0], 5, True, False,
+           ("2024-12-31", "2023-12-31", "2022-12-31"),
+           "ex_fin=1|ex_st=1|rng=0_100|ind=sw_l2", True, True))
+
+    _pe_all_pass = {c: "pass" for c in pe_mod.P0_CODES + pe_mod.P1_CODES}
+    _pe_p1_fail = dict(_pe_all_pass, F02_OSPROFIT="fail")
+    _pe_p0_pending = dict(_pe_all_pass, T01_TRUTH="pending", Q07_GATE="pending")
+    _pe_p0_veto = dict(_pe_all_pass, T03_ATTR="veto")
+    check("策略评估·阶段二·derive_pool 四池与闸门顺序（core/watch/insufficient/excluded）",
+          (pe_mod.derive_pool(_pe_all_pass), pe_mod.derive_pool(_pe_p1_fail),
+           pe_mod.derive_pool(_pe_p0_pending), pe_mod.derive_pool(_pe_p0_veto)),
+          (("core", {"closed": True, "gate_fail_at": "", "gate_pending_at": ""}),
+           ("watch", {"closed": False, "gate_fail_at": "Gate3 兑现", "gate_pending_at": ""}),
+           ("insufficient", {"closed": False, "gate_fail_at": "",
+                             "gate_pending_at": "Gate1 真实性"}),
+           ("excluded", {"closed": False, "gate_fail_at": "P0 否决", "gate_pending_at": ""})))
+
+    # ---- 假 poster（合成数据：可预测全部 22 项；同时验证 report_type / end_date 过滤）----
+    _pe_calls: list[tuple[str, dict, str]] = []
+
+    def _pe_income(end):
+        return [
+            {"ts_code": "600519.SH", "ann_date": "20250430", "end_date": end, "report_type": "1",
+             "total_revenue": 200e8, "revenue": 200e8, "operate_profit": 60e8, "ebit": 62e8,
+             "fin_exp_int_exp": 1e8, "oth_income": 5e8, "n_income": 50e8, "n_income_attr_p": 48e8},
+            {"ts_code": "600519.SH", "ann_date": "20250429", "end_date": end, "report_type": "6",
+             "total_revenue": 1.0, "revenue": 1.0, "n_income": 1.0, "n_income_attr_p": 1.0},
+            {"ts_code": "600519.SH", "ann_date": "20251101", "end_date": "20250331",
+             "report_type": "1", "total_revenue": 9e8, "revenue": 9e8, "n_income": 9e8},
+        ]
+
+    def _pe_balance(end):
+        return [
+            {"ts_code": "600519.SH", "ann_date": "20250430", "end_date": end, "report_type": "1",
+             "total_assets": 300e8, "total_liab": 90e8, "total_hldr_eqy_exc_min_int": 200e8,
+             "total_hldr_eqy_inc_min_int": 210e8, "minority_int": 10e8, "money_cap": 80e8,
+             "goodwill": 0.0, "intan_assets": 10e8, "cip": 5e8, "fix_assets": 62e8,
+             "use_right_assets": 2e8, "inventories": 20e8, "accounts_receiv": 15e8,
+             "notes_receiv": 2e8, "oth_receiv": 1e8, "contract_liab": 3e8,
+             "acct_payable": 20e8, "notes_payable": 2e8, "adv_receipts": 1e8,
+             "st_borr": 10e8, "lt_borr": 5e8, "bond_payable": 0.0, "st_bonds_payable": 0.0,
+             "non_cur_liab_due_1y": 0.0, "lease_liab": 1e8},
+            {"ts_code": "600519.SH", "ann_date": "20250429", "end_date": end, "report_type": "6",
+             "total_assets": 1.0, "total_liab": 1.0, "total_hldr_eqy_exc_min_int": 0.0,
+             "minority_int": 0.0, "st_borr": 1.0},
+        ]
+
+    def _pe_cash(end):
+        return [
+            {"ts_code": "600519.SH", "ann_date": "20250430", "end_date": end, "report_type": "1",
+             "n_cashflow_act": 55e8, "free_cashflow": 30e8, "c_pay_acq_const_fiolta": 12e8,
+             "c_fr_sale_sg": 190e8, "c_recp_borrow": 5e8, "c_prepay_amt_borr": 2e8,
+             "c_pay_dist_dpcp_int_exp": 15e8, "decr_inventories": 1e8,
+             "incr_oper_payable": 2e8, "decr_oper_payable": 1e8},
+        ]
+
+    def _pe_ind(end):
+        return [{"ts_code": "600519.SH", "ann_date": "20250430", "end_date": end,
+                 "debt_to_assets": 30.0, "ocf_to_or": 27.5, "profit_dedt": 46e8,
+                 "interestdebt": 15.2e8, "netdebt": 0.0, "ebit_to_interest": None}]
+
+    def _pe_div(end):
+        return [
+            {"ts_code": "600519.SH", "end_date": end, "ann_date": "20250601",
+             "div_proc": "预案", "cash_div_tax": 3.0, "base_share": 100000.0},
+            {"ts_code": "600519.SH", "end_date": end, "ann_date": "20250510",
+             "div_proc": "实施", "cash_div_tax": 2.5},
+            {"ts_code": "600519.SH", "end_date": end, "ann_date": "20250510",
+             "div_proc": "实施", "cash_div_tax": 2.0, "base_share": 100000.0},
+            {"ts_code": "600519.SH", "end_date": "20240930", "ann_date": "20241201",
+             "div_proc": "实施", "cash_div_tax": 9.9, "base_share": 100000.0},
+        ]
+
+    def _pe_bz(end):
+        return [
+            {"ts_code": "600519.SH", "end_date": end, "bz_item": "境外",
+             "bz_sales": 120e8, "bz_cost": 55e8, "bz_profit": 65e8, "curr_type": "CNY"},
+            {"ts_code": "600519.SH", "end_date": end, "bz_item": "境内",
+             "bz_sales": 80e8, "bz_cost": 50e8, "bz_profit": 30e8, "curr_type": "CNY"},
+            {"ts_code": "600519.SH", "end_date": end, "bz_item": "合计",
+             "bz_sales": 200e8, "bz_cost": 105e8, "bz_profit": 95e8, "curr_type": "CNY"},
+        ]
+
+    def _pe_fake(api, params, fields="", _calls=_pe_calls):
+        _calls.append((api, dict(params), fields))
+        compact = str(params.get("period") or params.get("end_date") or "")
+        end = f"{compact[:4]}-{compact[4:6]}-{compact[6:8]}" if len(compact) >= 8 else compact
+        if api == "income":
+            return _pe_income(end)
+        if api == "balancesheet":
+            return _pe_balance(end)
+        if api == "cashflow":
+            return _pe_cash(end)
+        if api == "fina_indicator":
+            return _pe_ind(end)
+        if api == "dividend":
+            return _pe_div(end)
+        if api == "fina_mainbz":
+            return _pe_bz(end)
+        return []
+
+    _pe_fetch = pe_mod.fetch_fina_period(
+        "600519", ["2024-12-31", "2023-12-31", "2022-12-31"], poster=_pe_fake,
+        now_fn=lambda: "2026-12-22 10:00:00",
+    )
+    _pe_by_api = {}
+    for _api, _params, _flds in _pe_calls:
+        _pe_by_api.setdefault(_api, []).append((_params, _flds))
+    _pe_inc_params, _pe_inc_fields = _pe_by_api["income"][0]
+    _pe_ind_params, _pe_ind_fields = _pe_by_api["fina_indicator"][0]
+    _pe_div_params, _pe_div_fields = _pe_by_api["dividend"][0]
+    _pe_bz_params, _pe_bz_fields = _pe_by_api["fina_mainbz"][0]
+    check("策略评估·阶段二·fetch 请求参数与显式字段（三表 period+report_type=1 / 指标 period / 分红 end_date / 分部仅最近 2 期）",
+          (_pe_fetch.requests, len(_pe_by_api["income"]), len(_pe_by_api["fina_mainbz"]),
+           _pe_inc_params, "total_revenue" in _pe_inc_fields and "n_income_attr_p" in _pe_inc_fields,
+           _pe_ind_params, "debt_to_assets" in _pe_ind_fields,
+           _pe_div_params, "base_share" in _pe_div_fields,
+           _pe_bz_params, "bz_cost" in _pe_bz_fields,
+           _pe_fetch.errors, len(_pe_fetch.fetched_groups), len(_pe_fetch.facts) > 100),
+          (17, 3, 2,
+           {"ts_code": "600519.SH", "period": "20241231", "report_type": "1"}, True,
+           {"ts_code": "600519.SH", "period": "20241231"}, True,
+           {"ts_code": "600519.SH", "end_date": "20241231"}, True,
+           {"ts_code": "600519.SH", "period": "20241231", "type": "D"}, True,
+           {}, 17, True))
+
+    # ---- 取数降级 + 两参 poster 兼容 ----
+    import core.period_import as _pe_pi_mod
+
+    def _pe_fake_2arg(api, params):
+        if api == "cashflow":
+            raise _pe_pi_mod.TushareDenied("无权限")
+        if api == "dividend":
+            return []
+        return _pe_fake(api, params)
+
+    _pe_fetch_deg = pe_mod.fetch_fina_period(
+        "600519", ["2024-12-31"], poster=_pe_fake_2arg,
+        now_fn=lambda: "2026-12-22 10:00:00",
+    )
+    _pe_2arg_rows = pe_mod._call_poster(_pe_fake_2arg, "income", {"ts_code": "600519.SH", "period": "20241231"}, fields="x")
+    check("策略评估·阶段二·取数降级（无权限/空行记 errors 不中断）+ 两参 poster 兼容",
+          (pe_mod._poster_accepts_fields(_pe_fake), pe_mod._poster_accepts_fields(_pe_fake_2arg),
+           sorted(_pe_fetch_deg.errors), "income@2024-12-31" in _pe_fetch_deg.errors,
+           len(_pe_fetch_deg.facts) > 0, len(_pe_2arg_rows)),
+          (True, False,
+           ["cashflow@2024-12-31", "dividend@2024-12-31"], False, True, 3))
+
+    _pe_div_rows = _pe_div("2024-12-31")
+    _pe_pick = pe_mod._pick_dividend_row(_pe_div_rows, "20241231")
+    check("策略评估·阶段二·分红行选取（实施优先 / 有 base_share 优先 / 其它期末行忽略）",
+          (_pe_pick.get("cash_div_tax"), _pe_pick.get("base_share"), _pe_pick.get("div_proc")),
+          (2.0, 100000.0, "实施"))
+
+    # ---- save_facts / load_facts 往返 ----
+    _pe_saved_facts = pe_mod.save_facts(_a2_store, _pe_fetch)
+    _pe_book = pe_mod.load_facts(_a2_store, "600519", ["2024-12-31", "2023-12-31", "2022-12-31"])
+    _pe_bz_rows = _pe_book["2024-12-31"].get("fina_mainbz") or []
+    check("策略评估·阶段二·事实落库与读取往返（三表/指标/分红/分部 bz_item/div_proc 文本）",
+          (_pe_saved_facts == len(_pe_fetch.facts),
+           _pe_book["2024-12-31"]["income"].get("total_revenue"),
+           _pe_book["2024-12-31"]["income"].get("n_income_attr_p"),
+           _pe_book["2024-12-31"]["fina_indicator"].get("debt_to_assets"),
+           _pe_book["2024-12-31"]["dividend"].get("base_share"),
+           _pe_book["2024-12-31"]["dividend"].get("div_proc"),
+           len(_pe_bz_rows), sorted(r["bz_item"] for r in _pe_bz_rows),
+           _pe_book["2024-12-31"].get("fina_mainbz") is not None
+           and len(_pe_book["2022-12-31"].get("fina_mainbz") or [])),
+          (True, 200e8, 48e8, 30.0, 100000.0, "实施", 3, ["合计", "境内", "境外"], 0))
+
+    # ---- 行业中位数：按需物化 / 缓存 / 退级 ----
+    from core.swmap import SwEntry as _PeEntry
+
+    class _PeSw:
+        def __init__(self, entries):
+            self._idx = dict(entries)
+
+        def get(self, code):
+            return self._idx.get(str(code).strip())
+
+        def members_of(self, l2_code="", l1_code=""):
+            l2 = str(l2_code or "").strip()
+            l1 = str(l1_code or "").strip()
+            if not l2 and not l1:
+                return []
+            out = []
+            for c, e in self._idx.items():
+                if l2:
+                    if e.l2_code == l2:
+                        out.append(c)
+                elif e.l1_code == l1:
+                    out.append(c)
+            return sorted(out)
+
+    _pe_sw_entries = {
+        "600519": _PeEntry("340000", "食品饮料", "340500", "白酒Ⅱ", "", "", name="贵州茅台"),
+        "600013": _PeEntry("340000", "食品饮料", "340500", "白酒Ⅱ", "", "", name="ST测试"),
+        "600014": _PeEntry("480000", "银行", "340500", "白酒Ⅱ", "", "", name="示例银行"),
+        "600015": _PeEntry("340000", "食品饮料", "340500", "白酒Ⅱ", "", "", name="超界"),
+        "600016": _PeEntry("340000", "食品饮料", "340500", "白酒Ⅱ", "", "", name="空行"),
+    }
+    _pe_peer_vals = {}
+    for _i, _v in enumerate([38, 29, 35, 31, 39, 33, 28, 36, 32, 37, 30, 34], start=1):
+        _c = f"6000{_i:02d}"
+        _pe_sw_entries[_c] = _PeEntry("340000", "食品饮料", "340500", "白酒Ⅱ", "", "", name=f"同业{_i}")
+        _pe_peer_vals[_c] = float(_v)
+    _pe_peer_vals["600015"] = 100.0
+    _pe_sw = _PeSw(_pe_sw_entries)
+    _pe_peer_calls = []
+
+    def _pe_peer_poster(api, params, fields="", _calls=_pe_peer_calls):
+        _code = str(params.get("ts_code") or "").split(".")[0]
+        _calls.append((api, dict(params), fields))
+        if api != "fina_indicator":
+            return []
+        if _code not in _pe_peer_vals:
+            return []
+        _p = str(params.get("period") or "")
+        _end = f"{_p[:4]}-{_p[4:6]}-{_p[6:8]}"
+        return [{"ts_code": params["ts_code"], "ann_date": "20250430", "end_date": _end,
+                 "debt_to_assets": _pe_peer_vals[_code]}]
+
+    _pe_med1 = pe_mod.ensure_ind_median(
+        _a2_store, "600519", "2024-12-31", ps_mod.DEFAULT_PARAMS,
+        poster=_pe_peer_poster, swmap=_pe_sw, now_fn=lambda: "2026-12-22 10:05:00",
+    )
+    _pe_med2 = pe_mod.ensure_ind_median(
+        _a2_store, "600519", "2024-12-31", ps_mod.DEFAULT_PARAMS,
+        poster=_pe_peer_poster, swmap=_pe_sw, now_fn=lambda: "2026-12-22 10:06:00",
+    )
+    check("策略评估·阶段二·median 按需物化（剔 ST/金融/超界/空行；n=12 median=33.5；二次命中缓存零请求）",
+          (_pe_med1["ok"], _pe_med1["ind_level"], _pe_med1["ind_code"], _pe_med1["n"],
+           _pe_med1["median"], round(_pe_med1["p25"], 4), round(_pe_med1["p75"], 4),
+           _pe_med1["requests"], _pe_med1["cached"],
+           _pe_med2["ok"], _pe_med2["median"], _pe_med2["requests"], _pe_med2["cached"],
+           len(_pe_peer_calls)),
+          (True, "sw_l2", "340500", 12, 33.5, 30.75, 36.25, 15, False,
+           True, 33.5, 0, True, 15))
+
+    # 二级样本 <10 → 退一级；一级仍 <10 → ok=False
+    class _PeSwSmall:
+        def __init__(self, l2_codes, l1_codes):
+            self._idx = {
+                "000002": _PeEntry("340000", "食品饮料", "340600", "小行业", "", "", name="主股"),
+            }
+            self._vals = {}
+            for i, c in enumerate(sorted(l2_codes)):
+                self._idx[c] = _PeEntry("340000", "食品饮料", "340600", "小行业", "", "", name="L2")
+                self._vals[c] = float(10 + i)
+            for i, c in enumerate(sorted(l1_codes)):
+                if c not in self._idx:
+                    self._idx[c] = _PeEntry("340000", "食品饮料", "340700", "另一行业", "", "", name="L1")
+                    self._vals[c] = float(20 + i)
+
+        def get(self, code):
+            return self._idx.get(str(code).strip())
+
+        def members_of(self, l2_code="", l1_code=""):
+            l2 = str(l2_code or "").strip()
+            l1 = str(l1_code or "").strip()
+            if not l2 and not l1:
+                return []
+            out = []
+            for c, e in self._idx.items():
+                if l2:
+                    if e.l2_code == l2:
+                        out.append(c)
+                elif e.l1_code == l1:
+                    out.append(c)
+            return sorted(out)
+
+    _pe_small2 = _PeSwSmall(["000003", "000004", "000005"],
+                            [f"0001{i:02d}" for i in range(10)])
+
+    def _pe_small_poster(api, params, fields=""):
+        _code = str(params.get("ts_code") or "").split(".")[0]
+        _v = _pe_small2._vals.get(_code)
+        if _v is None or api != "fina_indicator":
+            return []
+        _p = str(params.get("period") or "")
+        return [{"ts_code": params["ts_code"], "ann_date": "20250430",
+                 "end_date": f"{_p[:4]}-{_p[4:6]}-{_p[6:8]}", "debt_to_assets": _v}]
+
+    _pe_med_small = pe_mod.ensure_ind_median(
+        _a2_store, "000002", "2024-12-31", ps_mod.DEFAULT_PARAMS,
+        poster=_pe_small_poster, swmap=_pe_small2, now_fn=lambda: "2026-12-22 10:07:00",
+    )
+    _pe_small_tiny = _PeSwSmall(["000003", "000004"], ["000101"])
+    _pe_med_tiny = pe_mod.ensure_ind_median(
+        _a2_store, "000002", "2023-12-31", ps_mod.DEFAULT_PARAMS,
+        poster=_pe_small_poster, swmap=_pe_small_tiny, now_fn=lambda: "2026-12-22 10:08:00",
+    )
+    check("策略评估·阶段二·median 二级 n<10 退一级（fallback_from=sw_l2）；一级仍不足 ok=False",
+          (_pe_med_small["ok"], _pe_med_small["ind_level"], _pe_med_small["fallback_from"],
+           _pe_med_small["n"], _pe_med_small["median"],
+           _pe_med_tiny["ok"], _pe_med_tiny["n"], "样本不足" in _pe_med_tiny["error"]),
+          (True, "sw_l1", "sw_l2", 13, 23.0, False, 3, True))
+
+    # ---- SwMap.members_of（真实本地映射表，只读） ----
+    _pe_sm = _pe_swmap_mod.SwMap().load()
+    _pe_m_l2 = _pe_sm.members_of(l2_code="480300")
+    _pe_m_l1 = _pe_sm.members_of(l1_code="480000")
+    check("策略评估·阶段二·SwMap.members_of（二级 / 一级 / 空参 / 同时传时二级优先）",
+          (_pe_sm.rows > 5000, len(_pe_m_l2) > 0, _pe_m_l2 == sorted(_pe_m_l2),
+           _pe_m_l2 == _pe_sm.members_of(l2_code="480300", l1_code="480000"),
+           len(_pe_m_l1) >= len(_pe_m_l2),
+           all(_pe_sm.get(c).l2_code == "480300" for c in _pe_m_l2),
+           all(_pe_sm.get(c).l1_code == "480000" for c in _pe_m_l1),
+           _pe_sm.members_of()),
+          (True, True, True, True, True, True, True, []))
+
+    # ---- evaluate_stock 端到端（清掉上文 median 测试缓存，走完整"取数+补 median"链路）----
+    def _pe_poster_all(api, params, fields=""):
+        """主股走 _pe_fake；同行业 peer 走 _pe_peer_poster（含主股自身 30.0 → n=13）。"""
+        _c = str(params.get("ts_code") or "").split(".")[0]
+        if api == "fina_indicator" and _c != "600519":
+            return _pe_peer_poster(api, params, fields)
+        return _pe_fake(api, params, fields)
+
+    _pe_con = sqlite3.connect(_a2_db)
+    _pe_con.execute("DELETE FROM stat_ind_median")
+    _pe_con.commit()
+    _pe_con.close()
+    _pe_stamp = "2026-12-22 10:10:00"
+    _pe_res = pe_mod.evaluate_stock(
+        _a2_store, "600519", "2024-12-31", poster=_pe_poster_all, swmap=_pe_sw,
+        now_fn=lambda: _pe_stamp,
+    )
+    _pe_items = pe_mod.load_eval_items(_a2_store, "600519", "2024-12-31")
+    _pe_tally = {k: sum(1 for r in _pe_items if r["result"] == k) for k in pe_mod.RESULTS}
+    _pe_con = sqlite3.connect(_a2_db)
+    _pe_logs1 = _pe_con.execute(
+        "SELECT action, summary FROM period_item_log WHERE ts_code='600519' "
+        "AND end_date='2024-12-31' AND entity='eval' ORDER BY seq").fetchall()
+    _pe_con.close()
+    check("策略评估·阶段二·evaluate_stock 端到端（22 项落库 / 池=待核池 / 14 通过 8 待核 / 请求 31 / 留痕 create）",
+          (_pe_res["ok"], _pe_res["pool"], _pe_res["pool_label"], _pe_res["saved"],
+           len(_pe_items), _pe_tally,
+           _pe_res["requests"], _pe_res["median"]["n"], _pe_res["median"]["cached"],
+           _pe_res["errors"], _pe_res["gate"]["gate_pending_at"],
+           _pe_res["gate"]["closed"],
+           [tuple(r) for r in _pe_logs1]),
+          (True, "insufficient", "待核池", 22, 22,
+           {"pass": 14, "fail": 0, "pending": 8, "na": 0, "veto": 0},
+           32, 13, False, {}, "Gate1 真实性", False,
+           [("create", "写入策略评估 22 项（池=待核池；通过 14 / 未过 0 / 待核 8 / 不适用 0）")]))
+
+    _pe_byc = {r["item_code"]: r for r in _pe_items}
+    check("策略评估·阶段二·P0 五项结果（T01/T02/T04 待核、T03 通过、T05 通过；永不 veto）",
+          (_pe_byc["T01_TRUTH"]["result"], _pe_byc["T01_TRUTH"]["value_json"].count('"evidence_count": 0'),
+           _pe_byc["T02_SELFLOOP"]["result"], '"SL": 0' in _pe_byc["T02_SELFLOOP"]["value_json"],
+           _pe_byc["T03_ATTR"]["result"], _pe_byc["T04_FLOW"]["result"],
+           _pe_byc["T05_FINRISK"]["result"],
+           '"CASH_ST": 8.0' in _pe_byc["T05_FINRISK"]["value_json"],
+           all(r["result"] != "veto" for r in _pe_items)),
+          ("pending", 1, "pending", True, "pass", "pending", "pass", True, True))
+
+    check("策略评估·阶段二·P1 十项结果（F01/F02/Q01-Q06 通过、F03/Q07 待核；Q02 含租赁差>5% 由不含租赁互校通过）",
+          (_pe_byc["F01_OS40"]["result"], '"os_ratio_FY": 0.6' in _pe_byc["F01_OS40"]["value_json"],
+           _pe_byc["F02_OSPROFIT"]["result"], _pe_byc["F03_ASSETEVID"]["result"],
+           _pe_byc["Q01_LEV_IND"]["result"],
+           '"median": 0.33' in _pe_byc["Q01_LEV_IND"]["value_json"],
+           '"n": 13' in _pe_byc["Q01_LEV_IND"]["value_json"],
+           _pe_byc["Q02_IB_STRUCT"]["result"],
+           '"diff_to_interestdebt": 0.0526' in _pe_byc["Q02_IB_STRUCT"]["value_json"],
+           '"diff_ex_lease": 0.0132' in _pe_byc["Q02_IB_STRUCT"]["value_json"],
+           _pe_byc["Q03_INT_COVER"]["result"], _pe_byc["Q04_OCF_POS3"]["result"],
+           _pe_byc["Q05_OCF_COVER"]["result"], _pe_byc["Q06_FCF3"]["result"],
+           _pe_byc["Q07_GATE"]["result"],
+           '"F03": null' in _pe_byc["Q07_GATE"]["value_json"]),
+          ("pass", True, "pass", "pending", "pass", True, True, "pass", True, True,
+           "pass", "pass", "pass", "pass", "pending", True))
+
+    check("策略评估·阶段二·P2 七项结果（O01 通过 payout 41.7% / O02 待核旗标 / O03/O04/O06 通过 / O05/O07 待核）",
+          (_pe_byc["O01_DIV"]["result"],
+           '"payout": 0.4167' in _pe_byc["O01_DIV"]["value_json"],
+           '"streak": 3' in _pe_byc["O01_DIV"]["value_json"],
+           _pe_byc["O02_CONC"]["result"],
+           '"top_share": 0.6' in _pe_byc["O02_CONC"]["value_json"],
+           '"flag": true' in _pe_byc["O02_CONC"]["value_json"],
+           _pe_byc["O03_PQ"]["result"], _pe_byc["O04_ORGANIC"]["result"],
+           _pe_byc["O05_MODE"]["result"],
+           "EXPORT_cand" in _pe_byc["O05_MODE"]["value_json"],
+           _pe_byc["O06_STRESS"]["result"], _pe_byc["O07_DEGRADE"]["result"]),
+          ("pass", True, True, "pending", True, True, "pass", "pass", "pending", True,
+           "pass", "pending"))
+
+    # ---- 二次评估：median 缓存命中（0 请求）+ 留痕 update ----
+    _pe_res2 = pe_mod.evaluate_stock(
+        _a2_store, "600519", "2024-12-31", poster=_pe_poster_all, swmap=_pe_sw,
+        now_fn=lambda: "2026-12-22 10:20:00",
+    )
+    _pe_con = sqlite3.connect(_a2_db)
+    _pe_logs2 = _pe_con.execute(
+        "SELECT action, new_value FROM period_item_log WHERE ts_code='600519' "
+        "AND end_date='2024-12-31' AND entity='eval' ORDER BY seq").fetchall()
+    _pe_con.close()
+    check("策略评估·阶段二·二次评估命中 median 缓存（请求 17、cached=True）+ 留痕 create→update",
+          (_pe_res2["requests"], _pe_res2["median"]["cached"],
+           _pe_res2["saved"], [tuple(r) for r in _pe_logs2],
+           _pe_res2["pool"], _pe_items[0]["item_code"]),
+          (17, True, 22,
+           [("create", "22 项；池=待核池"), ("update", "22 项；池=待核池")],
+           "insufficient", "T01_TRUTH"))
+
+    # ---- 非年报期：22 项全 na，不产生池 ----
+    _pe_res_nfy = pe_mod.evaluate_from_facts(
+        "600519", "2025-09-30", _pe_book, params=ps_mod.DEFAULT_PARAMS,
+        median=_pe_med1, evaluated_at=_pe_stamp,
+    )
+    check("策略评估·阶段二·非年报期 22 项全不适用且不产生池（A10）",
+          (len(_pe_res_nfy.items), sorted({r["result"] for r in _pe_res_nfy.items}),
+           _pe_res_nfy.pool, "非年报期" in _pe_res_nfy.items[0]["result_reason"],
+           all(r["item_code"] == s.code for r, s in zip(_pe_res_nfy.items, pe_mod.ITEM_SPECS)),
+           pe_mod.format_eval_summary(_pe_res_nfy.items).splitlines()[0]),
+          (22, ["na"], "", True, True,
+           "数值评估 · 22 项：通过 0 / 未过 0 / 待核 0 / 不适用 22"))
+
+    # ---- 异常路径：亏损年 / P1 fail → watch / veto 被拒 / 口径切换 / Q05 累计 ----
+    _pe_book_loss = _pe_copy.deepcopy(_pe_book)
+    _pe_book_loss["2024-12-31"]["income"]["n_income"] = -5e8
+    _pe_book_loss["2024-12-31"]["income"]["n_income_attr_p"] = -6e8
+    for _p in ("2024-12-31", "2023-12-31", "2022-12-31"):
+        _pe_book_loss[_p]["cashflow"]["c_pay_acq_const_fiolta"] = 100e8
+    _pe_out_loss = pe_mod.evaluate_from_facts(
+        "600519", "2024-12-31", _pe_book_loss, params=ps_mod.DEFAULT_PARAMS,
+        median=_pe_med1, evaluated_at=_pe_stamp,
+    )
+    _pe_loss_byc = _pe_out_loss.by_code()
+    check("策略评估·阶段二·亏损年 T03 不适用（A18）/ Q06 未过 → 观察池且闸门 Gate5；全程无 veto",
+          (_pe_loss_byc["T03_ATTR"]["result"], "亏损年" in _pe_loss_byc["T03_ATTR"]["result_reason"],
+           _pe_loss_byc["Q06_FCF3"]["result"], _pe_out_loss.pool,
+           _pe_out_loss.gate["gate_fail_at"],
+           any(r["result"] == "veto" for r in _pe_out_loss.items)),
+          ("na", True, "fail", "watch", "Gate5 抗风险", False))
+
+    _pe_veto_err = _pe_err(lambda: pe_mod._make_item(
+        pe_mod.ITEM_BY_CODE["T03_ATTR"], "veto", "人工确证",
+        ts_code="600519", end_date="2024-12-31", params_key="k", evaluated_at=_pe_stamp))
+    _pe_bad_val = pe_mod.validate_item_row
+    _pe_val_errs = []
+    for _row in (
+        {"item_code": "T03_ATTR", "result": "veto", "can_veto": 0, "result_reason": "x", "note": ""},
+        {"item_code": "T03_ATTR", "result": "bogus", "can_veto": 0, "result_reason": "x", "note": ""},
+        {"item_code": "T03_ATTR", "result": "pass", "can_veto": 0, "result_reason": "长" * 201, "note": ""},
+        {"item_code": "T03_ATTR", "result": "pass", "can_veto": 0, "result_reason": "x", "note": "长" * 501},
+    ):
+        _pe_val_errs.append(_pe_err(lambda r=_row: _pe_bad_val(r)))
+    check("策略评估·阶段二·veto 禁止自动产出 + validate_item_row 四类拒绝",
+          (_pe_veto_err, "不合" in _pe_val_errs[0] or "不允许自动 veto" in _pe_val_errs[0],
+           "非法 result" in _pe_val_errs[1], "200" in _pe_val_errs[2], "500" in _pe_val_errs[3]),
+          ("T03_ATTR 不允许自动 veto（can_veto=0）", True, True, True, True))
+
+    _pe_out_half = pe_mod.evaluate_from_facts(
+        "600519", "2024-12-31", _pe_book,
+        params={**ps_mod.DEFAULT_PARAMS, "lev_mode": "half_median"},
+        median=_pe_med1, evaluated_at=_pe_stamp,
+    )
+    check("策略评估·阶段二·Q01 口径切换（lev_mode=half_median：30.0% vs 中位 33.5% → 未过）+ 参数键变化",
+          (_pe_out_half.by_code()["Q01_LEV_IND"]["result"], _pe_out_half.pool,
+           _pe_out_half.gate["gate_fail_at"],
+           _pe_out_half.params_key != _pe_out_loss.params_key,
+           "≤0.5×中位数" in _pe_out_half.by_code()["Q01_LEV_IND"]["result_reason"]),
+          ("fail", "watch", "Gate5 抗风险", True, True))
+
+    _pe_book_cum = _pe_copy.deepcopy(_pe_book)
+    for _p, _ocf in (("2024-12-31", 40e8), ("2023-12-31", 60e8), ("2022-12-31", 55e8)):
+        _pe_book_cum[_p]["cashflow"]["n_cashflow_act"] = _ocf
+    _pe_q05_y = pe_mod.evaluate_from_facts(
+        "600519", "2024-12-31", _pe_book_cum, params=ps_mod.DEFAULT_PARAMS,
+        median=_pe_med1, evaluated_at=_pe_stamp,
+    ).by_code()["Q05_OCF_COVER"]
+    _pe_q05_c = pe_mod.evaluate_from_facts(
+        "600519", "2024-12-31", _pe_book_cum,
+        params={**ps_mod.DEFAULT_PARAMS, "ocf_cover": "cumulative"},
+        median=_pe_med1, evaluated_at=_pe_stamp,
+    ).by_code()["Q05_OCF_COVER"]
+    check("策略评估·阶段二·Q05 逐年未过 / 累计口径通过（155/135=1.148）",
+          (_pe_q05_y["result"], "未过" in _pe_q05_y["result_reason"],
+           _pe_q05_c["result"], "累计 COVER 1.03" in _pe_q05_c["result_reason"]),
+          ("fail", True, "pass", True))
+
+    _pe_summary = pe_mod.format_eval_summary(
+        _pe_items, title="数值评估 · 600519 · 2024-12-31 · 池=待核池")
+    _pe_sum_lines = _pe_summary.splitlines()
+    check("策略评估·阶段二·format_eval_summary（分组/计数/22 行逐项 + 无否决字样）",
+          (_pe_sum_lines[0], "—— P0 否决候选 ——" in _pe_sum_lines,
+           "—— P1 硬门槛 ——" in _pe_sum_lines, "—— P2 观察 ——" in _pe_sum_lines,
+           "[F01_OS40] 通过 | 海外占比 FY 60.0% / FY-1 60.0%" in _pe_summary,
+           any(ln.startswith("[") and "否决" in ln for ln in _pe_sum_lines),
+           len([ln for ln in _pe_sum_lines if ln.startswith("[")])),
+          ("数值评估 · 600519 · 2024-12-31 · 池=待核池 · 22 项：通过 14 / 未过 0 / 待核 8 / 不适用 0",
+           True, True, True, True, False, 22))
+
+    # ---- 回写档案（无档案 → applied False；有档案 → 块/标签/口径；保留正文与要点）----
+    _pe_out = _pe_res["outcome"]
+    _pe_wb0 = pe_mod.apply_outcome_to_archive(_a2_store, _pe_out, params=_pe_out.params)
+    check("策略评估·阶段二·回写无档案返回 applied=False（先建档再回写）",
+          (_pe_wb0.get("applied"), "档案不存在" in str(_pe_wb0.get("reason"))),
+          (False, True))
+
+    _a2_wipe()
+    _a2_store.set_memo("2024-12-31", "")
+    _a2_store.save_archive(
+        "600519", "2024-12-31", conclusion="ok", tags=["白酒"], memo="正文A", thesis="要点B")
+    _pe_wb = pe_mod.apply_outcome_to_archive(_a2_store, _pe_out, params=_pe_out.params)
+    _pe_det = _a2_store.archive("600519", "2024-12-31")
+    _pe_pm = _a2_store.memo_of("2024-12-31")
+    _pe_memo_w = _pe_det.memo if _pe_det else ""
+    check("策略评估·阶段二·回写档案（备注块头部 / 策略标签 / 期级口径；保留结论、正文、要点）",
+          (_pe_wb.get("applied"), _pe_wb.get("lost"),
+           _pe_memo_w.startswith("#策略评估 v1｜期=2024-12-31｜池=待核池"),
+           _pe_memo_w.endswith("正文A"), "[T03] 通过 | " in _pe_memo_w,
+           "[T05] 通过 | " in _pe_memo_w, "V-真实性" in _pe_wb.get("tags", []),
+           "策略:待核池" in _pe_wb.get("tags", []),
+           _pe_det.conclusion if _pe_det else "", _pe_det.thesis if _pe_det else "",
+           _pe_pm.startswith("【策略评估口径 v1】"), _pe_wb.get("period_params", {}).get("written")),
+          (True, 0, True, True, True, True, True, True, "ok", "要点B", True, True))
+
+    # ---- worker 同步执行 / 取消 / 异常 ----
+    _pe_wres, _pe_werr, _pe_wprog = [], [], []
+    _pe_worker = pew_mod.PeriodEvalWorker(
+        _a2_store, "600519", "2024-12-31", poster=_pe_poster_all, swmap=_pe_sw,
+    )
+    _pe_worker.done.connect(lambda r: _pe_wres.append(r))
+    _pe_worker.failed.connect(lambda e: _pe_werr.append(e))
+    _pe_worker.progress.connect(lambda p: _pe_wprog.append(p))
+    _pe_worker.run()
+    _pe_worker_c = pew_mod.PeriodEvalWorker(
+        _a2_store, "600519", "2024-12-31", poster=_pe_fake, swmap=_pe_sw)
+    _pe_wres_c, _pe_werr_c = [], []
+    _pe_worker_c.done.connect(lambda r: _pe_wres_c.append(r))
+    _pe_worker_c.failed.connect(lambda e: _pe_werr_c.append(e))
+    _pe_worker_c.cancel()
+    _pe_worker_c.run()
+    _pe_worker_e = pew_mod.PeriodEvalWorker(
+        _a2_store, "600519", "2024/13/40", poster=_pe_fake, swmap=_pe_sw)
+    _pe_werr_e = []
+    _pe_worker_e.failed.connect(lambda e: _pe_werr_e.append(e))
+    _pe_worker_e.run()
+    check("策略评估·阶段二·worker（同步 done + progress / 取消 E04 / 异常 E03）",
+          (len(_pe_wres), _pe_werr, _pe_wres[0]["pool"] if _pe_wres else "",
+           len(_pe_wprog) > 0,
+           _pe_wres_c, _pe_werr_c[0]["code"] if _pe_werr_c else "",
+           "已取消" in (_pe_werr_c[0]["message"] if _pe_werr_c else ""),
+           _pe_werr_e[0]["code"] if _pe_werr_e else "",
+           "数值评估异常" in (_pe_werr_e[0]["message"] if _pe_werr_e else "")),
+          (1, [], "insufficient", True, [], "E04", True, "E03", True))
+
+    # ---- 弹窗：按钮态 / 非年报禁用 / 无股票拦截 / 评估完成填入 / 未写入拦截 / 互斥与取消关闭 ----
+    _a2_wipe()
+    _pe_dlg = pa_dlg_mod.ArchiveDialog(_a2_store, "2024-12-31", import_poster=_pe_fake)
+    _pe_dlg.cb_stock.setCurrentIndex(_pe_dlg.cb_stock.findData("600519"))
+    _pe_dlg_nonfy = pa_dlg_mod.ArchiveDialog(_a2_store, "2025-09-30", import_poster=_pe_fake)
+    _pe_dlg_nostock = pa_dlg_mod.ArchiveDialog(_a2_store, "2024-12-31", import_poster=_pe_fake)
+    _pe_dlg_nostock.cb_stock.setCurrentIndex(-1)
+    _pe_dlg_nostock.cb_stock.setEditText("")
+    _pe_nostock_click = _pe_dlg_nostock._on_eval_clicked()
+    check("策略评估·阶段二·弹窗按钮态（年报期可用 / 非年报禁用并提示 / 未选股票拦截 / 非年报点击拦截）",
+          (_pe_dlg.btn_eval.text(), _pe_dlg.btn_eval.isEnabled(),
+           _pe_dlg_nonfy.btn_eval.isEnabled(), "年报期" in _pe_dlg_nonfy.btn_eval.toolTip(),
+           _pe_dlg_nostock.btn_eval.isEnabled(), _pe_nostock_click,
+           "请先选择股票" in _pe_dlg_nostock.lb_hint.text(),
+           _pe_dlg_nonfy._on_eval_clicked(),
+           "年报期" in _pe_dlg_nonfy.lb_hint.text(),
+           _pe_dlg_nonfy.start_eval("600519")),
+          ("运行数值评估", True, False, True, True, False, True, False, True, False))
+
+    _pe_dlg._eval_running = True
+    _pe_dlg._apply_eval_ui()
+    _pe_dlg._apply_import_ui()
+    _pe_busy = (_pe_dlg.btn_eval.text(), _pe_dlg.btn_eval.isEnabled(),
+                _pe_dlg.btn_import.isEnabled(),
+                _pe_dlg.save(), "数值评估" in _pe_dlg.lb_hint.text(),
+                _pe_dlg._on_strategy_apply(),
+                _pe_dlg._on_import_clicked())
+    _pe_dlg.click_cancel = _pe_dlg._on_eval_clicked()
+    check("策略评估·阶段二·弹窗运行中三态与互斥（取消评估 / 保存·写入·导入均拦截）",
+          _pe_busy, ("取消评估", True, False, False, True, False, False))
+    check("策略评估·阶段二·弹窗点击取消置位（取消中… 禁用）",
+          (_pe_dlg._eval_cancel_requested, _pe_dlg.click_cancel,
+           _pe_dlg.btn_eval.text(), _pe_dlg.btn_eval.isEnabled()),
+          (True, False, "取消中…", False))
+    _pe_dlg._on_eval_failed({"code": "E04", "message": "已取消数值评估"})
+    check("策略评估·阶段二·弹窗取消回执（状态回到运行数值评估 / 提示已取消）",
+          (_pe_dlg._eval_running, _pe_dlg._eval_cancel_requested,
+           _pe_dlg.btn_eval.text(), _pe_dlg.btn_eval.isEnabled(),
+           _pe_dlg.lb_eval_status.text(), "已取消" in _pe_dlg.lb_hint.text()),
+          (False, False, "运行数值评估", True, "已取消数值评估", True))
+
+    # 评估完成 → 填入策略控件（未写入 → 保存被拦截）→ 写入 → 保存落库
+    _pe_dlg._eval_running = True
+    _pe_dlg._on_eval_done(_pe_res)
+    _pe_fill_state = (
+        _pe_dlg.cb_strategy_pool.currentData(),
+        [_pe_dlg._strategy_status[c].currentData() for c, _l in ps_mod.P0_ITEMS],
+        all(_pe_dlg._strategy_note[c].text() for c, _l in ps_mod.P0_ITEMS),
+        not _pe_dlg.ed_eval_preview.isHidden(),
+        _pe_dlg.ed_eval_preview.toPlainText().splitlines()[0],
+        _pe_dlg.ed_strategy_preview.toPlainText().splitlines()[0],
+        _pe_dlg.lb_eval_status.text(),
+    )
+    _pe_save_blocked = _pe_dlg.save()
+    check("策略评估·阶段二·弹窗评估完成（池别 + P0 五项填入 / 预览显示 / 未写入保存被拦截）",
+          _pe_fill_state + (_pe_save_blocked, "尚未写入" in _pe_dlg.lb_hint.text(),
+                            _pe_dlg._strategy_snapshot != _pe_dlg._strategy_widget_key()),
+          ("insufficient", ["pending", "pending", "pass", "pending", "pass"], True, True,
+           "数值评估 · 600519 · 2024-12-31 · 池=待核池 · 22 项：通过 14 / 未过 0 / 待核 8 / 不适用 0",
+           "#策略评估 v1｜期=2024-12-31｜池=待核池",
+           "数值评估 · 600519 · 2024-12-31 · 池=待核池 · 22 项：通过 14 / 未过 0 / 待核 8 / 不适用 0",
+           False, True, True))
+
+    _pe_dlg_apply = _pe_dlg._on_strategy_apply()
+    _pe_dlg_saved = _pe_dlg.save()
+    _pe_det2 = _a2_store.archive("600519", "2024-12-31")
+    _pe_memo2 = _pe_det2.memo if _pe_det2 else ""
+    check("策略评估·阶段二·弹窗写入策略块并保存（备注头部池=待核池 / 标签 / 期级口径）",
+          (_pe_dlg_apply, _pe_dlg_saved, _pe_memo2.startswith("#策略评估 v1｜期=2024-12-31｜池=待核池"),
+           "[T03] 通过 | " in _pe_memo2, _pe_det2 is not None and "策略:待核池" in _pe_det2.tags,
+           "V-真实性" in (_pe_det2.tags if _pe_det2 else []),
+           _a2_store.memo_of("2024-12-31").startswith("【策略评估口径 v1】")),
+          (True, True, True, True, True, True, True))
+
+    # 不勾选填入 → 只显示预览不改控件
+    _pe_dlg_no = pa_dlg_mod.ArchiveDialog(_a2_store, "2024-12-31", import_poster=_pe_fake)
+    _pe_dlg_no.cb_eval_fill.setChecked(False)
+    _pe_dlg_no._eval_running = True
+    _pe_dlg_no._on_eval_done(_pe_res)
+    check("策略评估·阶段二·弹窗取消勾选填入（只显示结果预览，不改策略控件）",
+          (_pe_dlg_no.cb_strategy_pool.currentData(),
+           [_pe_dlg_no._strategy_status[c].currentData() for c, _l in ps_mod.P0_ITEMS],
+           not _pe_dlg_no.ed_eval_preview.isHidden(),
+           _pe_dlg_no.ed_eval_preview.toPlainText().startswith("数值评估"),
+           _pe_dlg_no._strategy_snapshot == _pe_dlg_no._strategy_widget_key(),
+           _pe_dlg_no.is_dirty()),
+          ("", ["", "", "", "", ""], True, True, True, False))
+
+    # 编辑态仍可评估；评估中关闭先取消再关闭
+    _pe_dlg_edit = pa_dlg_mod.ArchiveDialog(_a2_store, "2024-12-31", ts_code="600519")
+    _pe_edit_ok = (_pe_dlg_edit._edit_mode, _pe_dlg_edit.btn_eval.isEnabled(),
+                   _pe_dlg_edit.btn_import.isEnabled())
+    _pe_dlg_edit._eval_running = True
+    _pe_dlg_edit._eval_worker = None
+    _pe_dlg_edit.reject()
+    _pe_close_flag = _pe_dlg_edit._close_after_eval
+    _pe_dlg_edit._on_eval_failed({"code": "E04", "message": "已取消数值评估"})
+    check("策略评估·阶段二·弹窗编辑态可评估（导入仍禁用）+ 评估中关闭先取消、取消完成后关闭",
+          _pe_edit_ok + (_pe_close_flag, _pe_dlg_edit._close_after_eval,
+                         _pe_dlg_edit._force_close, _pe_dlg_edit.result() == 0),
+          (True, True, False, True, False, True, True))
+
+    for _d in (_pe_dlg, _pe_dlg_nonfy, _pe_dlg_nostock, _pe_dlg_no, _pe_dlg_edit):
+        _d.deleteLater()
+
+    # 清理阶段二夹具（评估表 + 2024 档案），避免影响后续段
+    _pe_con = sqlite3.connect(_a2_db)
+    for _t in ("period_eval_item", "fact_fina_period", "stat_ind_median"):
+        _pe_con.execute(f"DELETE FROM {_t}")
+    _pe_con.execute("DELETE FROM period_item_log WHERE entity='eval'")
+    _pe_con.execute("DELETE FROM period_memo WHERE end_date IN ('2024-12-31','2025-09-30')")
+    _pe_con.execute("DELETE FROM dim_report_period WHERE end_date='2024-12-31'")
+    _pe_con.commit()
+    _pe_con.close()
+    _a2_wipe()
+
 
     for ext in ("", "-wal", "-shm"):
         if os.path.exists(tmp_old + ext):

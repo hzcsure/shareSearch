@@ -154,8 +154,9 @@ MAX_LOG_VALUE = 200
 MAX_LOG_SUMMARY = 200
 LOG_LIMIT = 200
 
-#: 留痕实体白名单（C1/docs/46 P1-7：追加 ``'period'`` = 期次写操作：封存/重开/拉取/回填）
-LOG_ENTITIES: tuple[str, ...] = ("archive", "file", "link", "period")
+#: 留痕实体白名单（C1/docs/46 P1-7：追加 ``'period'`` = 期次写操作：封存/重开/拉取/回填；
+#: docs/48 阶段二追加 ``'eval'`` = 策略数值评估写入 / 重算）
+LOG_ENTITIES: tuple[str, ...] = ("archive", "file", "link", "period", "eval")
 #: 留痕动作白名单（C1 追加 freeze/reopen/fetch/backfill 4 个期次写操作）
 LOG_ACTIONS: tuple[str, ...] = (
     "create", "delete", "add", "remove", "update", "host", "unhost",
@@ -274,6 +275,77 @@ CREATE TABLE IF NOT EXISTS period_memo (
     end_date   TEXT PRIMARY KEY,
     memo       TEXT NOT NULL DEFAULT '',
     updated_at TEXT NOT NULL DEFAULT ''
+);
+
+-- docs/48 §2.3（阶段二）：策略评估项（一股票 × 一期 × 一项 一行；只新建、不改旧表）。
+CREATE TABLE IF NOT EXISTS period_eval_item (
+    ts_code        TEXT    NOT NULL,
+    end_date       TEXT    NOT NULL,
+    item_code      TEXT    NOT NULL,
+    item_name      TEXT    NOT NULL DEFAULT '',
+    dimension      TEXT    NOT NULL DEFAULT '',
+    result         TEXT    NOT NULL DEFAULT 'pending',
+    result_reason  TEXT    NOT NULL DEFAULT '',
+    formula_or_rule TEXT   NOT NULL DEFAULT '',
+    threshold      TEXT    NOT NULL DEFAULT '',
+    unit           TEXT    NOT NULL DEFAULT '',
+    period_basis   TEXT    NOT NULL DEFAULT '',
+    inputs_json    TEXT    NOT NULL DEFAULT '[]',
+    value_num      REAL,
+    value_json     TEXT    NOT NULL DEFAULT '{}',
+    value_text     TEXT    NOT NULL DEFAULT '',
+    data_source    TEXT    NOT NULL DEFAULT '',
+    priority       TEXT    NOT NULL DEFAULT 'P1',
+    auto_level     TEXT    NOT NULL DEFAULT 'L4',
+    can_veto       INTEGER NOT NULL DEFAULT 0,
+    estimated      INTEGER NOT NULL DEFAULT 0,
+    formula_version TEXT   NOT NULL DEFAULT 'v1',
+    params_key     TEXT    NOT NULL DEFAULT '',
+    scope          TEXT    NOT NULL DEFAULT 'ALL',
+    evidence_json  TEXT    NOT NULL DEFAULT '[]',
+    evidence_at    TEXT    NOT NULL DEFAULT '',
+    evaluated_at   TEXT    NOT NULL DEFAULT '',
+    evaluator      TEXT    NOT NULL DEFAULT '',
+    note           TEXT    NOT NULL DEFAULT '',
+    updated_at     TEXT    NOT NULL DEFAULT '',
+    PRIMARY KEY (ts_code, end_date, item_code)
+);
+CREATE INDEX IF NOT EXISTS idx_eval_item_pool  ON period_eval_item(end_date, item_code, result);
+CREATE INDEX IF NOT EXISTS idx_eval_item_stock ON period_eval_item(ts_code, item_code, end_date);
+CREATE INDEX IF NOT EXISTS idx_eval_item_veto  ON period_eval_item(can_veto, result);
+
+-- docs/48 §2.3（阶段二）：结构化财务数值长表（field 即 Tushare 字段名；按批次整批覆盖）。
+CREATE TABLE IF NOT EXISTS fact_fina_period (
+    ts_code     TEXT NOT NULL,
+    end_date    TEXT NOT NULL,
+    api         TEXT NOT NULL,
+    field       TEXT NOT NULL,
+    bz_type     TEXT NOT NULL DEFAULT '',
+    bz_item     TEXT NOT NULL DEFAULT '',
+    report_type TEXT NOT NULL DEFAULT '1',
+    value       REAL,
+    value_text  TEXT NOT NULL DEFAULT '',
+    unit        TEXT NOT NULL DEFAULT '',
+    ann_date    TEXT NOT NULL DEFAULT '',
+    fetched_at  TEXT NOT NULL DEFAULT '',
+    src_batch   TEXT NOT NULL DEFAULT '',
+    PRIMARY KEY (ts_code, end_date, api, field, bz_type, bz_item, report_type)
+);
+CREATE INDEX IF NOT EXISTS idx_fina_field ON fact_fina_period(api, field, end_date);
+
+-- docs/48 §2.3（阶段二）：行业分位物化（按需补齐：有档案股票所在申万行业那次评估时生成）。
+CREATE TABLE IF NOT EXISTS stat_ind_median (
+    ind_level   TEXT NOT NULL,
+    ind_code    TEXT NOT NULL,
+    end_date    TEXT NOT NULL,
+    field       TEXT NOT NULL,
+    params_key  TEXT NOT NULL,
+    median      REAL,
+    p25         REAL,
+    p75         REAL,
+    n           INTEGER NOT NULL DEFAULT 0,
+    updated_at  TEXT NOT NULL DEFAULT '',
+    PRIMARY KEY (ind_level, ind_code, end_date, field, params_key)
 );
 """
 
@@ -1973,7 +2045,7 @@ class PeriodArchiveStore:
             conn.close()
 
     def ensure_schema(self) -> None:
-        """只创建 5 张新表（CREATE IF NOT EXISTS），不碰任何旧表；旧库补 ``thesis`` 列。"""
+        """只创建 8 张新表（CREATE IF NOT EXISTS），不碰任何旧表；旧库补 ``thesis`` 列。"""
         with self._lock:
             if self._ready:
                 return

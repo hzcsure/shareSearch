@@ -73,8 +73,13 @@ class PeriodImportCancelled(PeriodImportError):
 
 
 # ---------------------------------------------------------------- 默认网络请求
-def default_poster(api_name: str, params: dict[str, Any]) -> list[dict[str, Any]]:
-    """POST Tushare 并返回 ``list[dict]``；无权限立即抛 ``TushareDenied``，网络错误重试 1 次。"""
+def default_poster(api_name: str, params: dict[str, Any], fields: str = "") -> list[dict[str, Any]]:
+    """POST Tushare 并返回 ``list[dict]``；无权限立即抛 ``TushareDenied``，网络错误重试 1 次。
+
+    ``fields`` 为空 = Tushare 默认列（不一定含全部字段）；需要完整字段时显式传入
+    逗号分隔字段名（docs/48 §7 实测：``fields=""`` 会漏 ``oth_income``、``base_share``
+    等非默认列）。
+    """
     try:
         token = load_token()
     except Exception as exc:  # noqa: BLE001 —— token 缺失属于导入失败，降级为提示
@@ -84,7 +89,7 @@ def default_poster(api_name: str, params: dict[str, Any]) -> list[dict[str, Any]
         try:
             resp = requests.post(
                 TUSHARE_API,
-                json={"api_name": api_name, "token": token, "params": params, "fields": ""},
+                json={"api_name": api_name, "token": token, "params": params, "fields": fields},
                 timeout=REQUEST_TIMEOUT,
             )
             resp.raise_for_status()
@@ -282,6 +287,20 @@ def _latest(rows: list[dict[str, Any]], keys: tuple[str, ...]) -> dict[str, Any]
     return sorted(valid, key=sort_key)[-1]
 
 
+def _period_rows(rows: list[dict[str, Any]], compact: str) -> list[dict[str, Any]]:
+    """只留报告期（``end_date``）匹配的行；无匹配返回全部（兼容旧假数据/缺字段）。
+
+    三张表与财务指标的取数已改为 ``period=compact``，正常只会返回目标期；这里再
+    本地过滤一次是防御：若上游将来忽略 ``period``（旧实现用 ``end_date`` 时就是
+    这样，语义是公告日上限 → 最新行会落到上一期），也不会把错期数值当本期。
+    """
+    valid = [r for r in rows if isinstance(r, dict)]
+    if not valid:
+        return []
+    matched = [r for r in valid if _safe_compact(r.get("end_date")) == compact]
+    return matched or valid
+
+
 def _lines_from_pairs(pairs: Iterable[tuple[str, str]]) -> list[str]:
     """把 ``(标签, 值)`` 拼成每行若干项（跳过值为 — 的项）。"""
     items = [f"{label} {value}" for label, value in pairs if value and value != "—"]
@@ -339,7 +358,8 @@ _FINA_SPEC = (
 
 
 def _parse_fina(rows: list[dict[str, Any]], ctx: dict[str, Any]) -> _Parsed:
-    row = _latest(rows, ("ann_date", "end_date"))
+    compact = rp.to_compact(ctx["end"])
+    row = _latest(_period_rows(rows, compact), ("ann_date", "end_date"))
     if row is None:
         return _Parsed()
     pairs = _pick_pairs(row, _FINA_SPEC)
@@ -369,7 +389,8 @@ _INCOME_SPEC = (
 
 def _parse_fin_table(spec: tuple[tuple[str, str, str], ...]) -> Callable[[list[dict[str, Any]], dict[str, Any]], _Parsed]:
     def _parse(rows: list[dict[str, Any]], ctx: dict[str, Any]) -> _Parsed:
-        row = _latest(rows, ("ann_date", "end_date"))
+        compact = rp.to_compact(ctx["end"])
+        row = _latest(_period_rows(rows, compact), ("ann_date", "end_date"))
         if row is None:
             return _Parsed()
         pairs = _pick_pairs(row, spec)
@@ -639,10 +660,20 @@ _THESIS_ORDER: tuple[str, ...] = ("report_rc", "research_report")
 
 
 def _build_params(api: str, code: str, end: str, compact: str, start: str, stop: str) -> dict[str, Any]:
+    """按来源构造请求参数。
+
+    口径（docs/48 §7 实测，2026-12-22）：三张表与 ``fina_indicator`` 必须传
+    ``period=YYYYMMDD``；``income/balancesheet/cashflow`` 的 ``end_date`` 语义是
+    **公告日上限**（年报披露日晚于期末就会被整体滤掉，``_latest`` 会落到上一期），
+    且默认已只返回 ``report_type='1'``（合并报表）——仍显式传 ``report_type='1'`` 固化。
+    ``dividend`` 的 ``end_date`` 实测就是报告期过滤，保持不动。
+    """
     if api == "disclosure_date":
         return {"ts_code": code, "end_date": compact}
-    if api in ("fina_indicator", "income", "balancesheet", "cashflow"):
-        return {"ts_code": code, "end_date": compact}
+    if api == "fina_indicator":
+        return {"ts_code": code, "period": compact}
+    if api in ("income", "balancesheet", "cashflow"):
+        return {"ts_code": code, "period": compact, "report_type": "1"}
     if api == "dividend":
         return {"ts_code": code, "end_date": compact}
     if api in ("report_rc", "anns_d", "research_report"):

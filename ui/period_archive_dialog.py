@@ -14,6 +14,13 @@
   自动识别首个 http/https 链接并归一填回（``extract_urls``，docs/45 P1-10；
   不读剪贴板 = 不 import ``QApplication`` / ``QClipboard``，只看 ``ed_url`` 的文本变化）；
 * 保存 = 一个事务（``PeriodArchiveStore.save_archive``）；空档案拒绝保存；
+* 策略评估（docs/48 阶段一，仅人读结论 / 不改库结构）：池别 + P0 五项结论 + 期级口径，
+  点【写入策略块】写入备注头部（≤400 字）并同步 ``策略:`` / ``V-`` 标签；
+  期级口径行在保存时写入 ``period_memo``（≤500 字，保留原期级备注）；
+* 数值评估（docs/48 阶段二，仅年报期）：【运行数值评估】在后台线程拉取 5 接口 × 3 个年报期
+  并落 ``fact_fina_period`` / ``period_eval_item``（按需补齐申万行业分位到 ``stat_ind_median``），
+  结果在只读面板展示 22 项；可勾选【评估后填入策略控件】把池别 + P0 五项填回表单，
+  仍需【写入策略块】+【保存】才落到档案（自动路径永不产出 veto，阈值红旗只到待核）；
 * 文件/链接行右键：打开 / 编辑标题与类别（类型）/ 纳入托管 / 取消托管 / 移除。
 """
 from __future__ import annotations
@@ -26,11 +33,13 @@ from PySide6.QtCore import QAbstractTableModel, QModelIndex, Qt, QThread, QUrl
 from PySide6.QtGui import QColor, QDesktopServices, QKeySequence, QShortcut
 from PySide6.QtWidgets import (
     QAbstractItemView,
+    QCheckBox,
     QComboBox,
     QCompleter,
     QDialog,
     QFileDialog,
     QFrame,
+    QGridLayout,
     QHBoxLayout,
     QHeaderView,
     QLabel,
@@ -50,7 +59,25 @@ from PySide6.QtWidgets import (
 
 from core import report_period as rp
 from core.applog import get_logger
+from core.period_eval import T_TO_ITEM, is_fy
 from core.period_import import ImportBundle, clip_text
+from core.period_strategy import (
+    MAX_ITEM_NOTE,
+    P0_ITEMS,
+    PARAM_SPECS,
+    POOL_OPTIONS,
+    STATUS_OPTIONS,
+    build_params_line,
+    build_strategy_block,
+    merge_memo_strategy_block,
+    merge_period_params,
+    parse_params_text,
+    parse_strategy_block,
+    pool_from_tags,
+    strip_strategy_block,
+    sync_strategy_tags,
+)
+from ui.period_eval_worker import PeriodEvalWorker
 from ui.period_import_worker import PeriodImportWorker
 from core.period_archive import (
     CONCLUSION_UNCHECKED,
@@ -62,6 +89,7 @@ from core.period_archive import (
     LINK_TYPE_TEXT,
     LINK_TYPES,
     MAX_MEMO,
+    MAX_PERIOD_MEMO,
     MAX_TAG_LEN,
     MAX_TAGS,
     MAX_THESIS,
@@ -826,12 +854,25 @@ class ArchiveDialog(QDialog):
         self._auto_memo = ""
         self._auto_thesis = ""
         self.last_import_stats: dict[str, Any] = {}
+        # ---- 策略评估（docs/48 阶段一：仅人读结论；不改库结构） ----
+        self._strategy_snapshot: tuple = ()
+        self._params_applied = False
+        self._period_params_target = ""
+        # ---- 数值评估（docs/48 阶段二：后台线程取数 + 22 项落库；仅年报期） ----
+        self._eval_worker: PeriodEvalWorker | None = None
+        self._eval_thread: QThread | None = None
+        self._eval_running = False
+        self._eval_cancel_requested = False
+        self._close_after_eval = False
+        self.last_eval_result: dict[str, Any] | None = None
 
         # 880×700：加「研报要点」输入区（78px + 标签行）后保持与 B1 前等量的可见高度
         # （内容仍在 QScrollArea 内，小屏可滚动）
         self.resize(880, 700)
         self._build_ui()
+        self._reset_strategy_ui()
         self._apply_import_ui()
+        self._apply_eval_ui()
         # P1-10：粘贴分享文案 → 归一为首个链接（不读剪贴板，只看文本变化；信号在
         # lb_hint 建好之后连接，保证槽里可以安全用 _hint / _warn）
         self.ed_url.textChanged.connect(self._on_url_text_changed)
@@ -957,6 +998,119 @@ class ArchiveDialog(QDialog):
         row_c.addWidget(self.cb_conclusion)
         row_c.addStretch(1)
         cv.addLayout(row_c)
+
+        # 策略评估（docs/48 阶段一：池别 + P0 五项结论 + 期级口径；只生成人读块，不改库结构）
+        strat_head = QHBoxLayout()
+        strat_head.setSpacing(8)
+        lb_strat = QLabel("策略评估")
+        lb_strat.setObjectName("fieldLabel")
+        lb_strat.setFixedWidth(64)
+        strat_head.addWidget(lb_strat)
+        lb_pool = QLabel("池别")
+        strat_head.addWidget(lb_pool)
+        self.cb_strategy_pool = QComboBox()
+        for key, label in POOL_OPTIONS:
+            self.cb_strategy_pool.addItem(label, key)
+        self.cb_strategy_pool.setToolTip(
+            "策略评估池别（四选一）：核心池 / 观察池 / 剔除池 / 待核池；\n"
+            "点【写入策略块】后同步标签（策略:核心池）与备注头部；不改核对结论语义"
+        )
+        self.cb_strategy_pool.currentIndexChanged.connect(self._on_strategy_changed)
+        strat_head.addWidget(self.cb_strategy_pool)
+        strat_head.addStretch(1)
+        self.btn_strategy_apply = QPushButton("写入策略块")
+        self.btn_strategy_apply.setToolTip(
+            "把池别 + P0 五项结论写入备注头部（≤400 字）并同步策略标签；\n"
+            "同时把期级口径写入期级备注（period_memo ≤500 字）；点【保存】后生效"
+        )
+        self.btn_strategy_apply.clicked.connect(self._on_strategy_apply)
+        strat_head.addWidget(self.btn_strategy_apply)
+        cv.addLayout(strat_head)
+
+        strat_grid = QGridLayout()
+        strat_grid.setHorizontalSpacing(6)
+        strat_grid.setVerticalSpacing(4)
+        strat_grid.setColumnStretch(2, 1)
+        self._strategy_status: dict[str, QComboBox] = {}
+        self._strategy_note: dict[str, QLineEdit] = {}
+        for row_i, (code, label) in enumerate(P0_ITEMS):
+            lb_item = QLabel(f"{code} {label}")
+            lb_item.setToolTip("P0 否决候选（原文：真实性 / 受益权 / 融资风险）：阈值红旗只到「待核」，证据确证才「否决」")
+            combo = QComboBox()
+            for key, lab in STATUS_OPTIONS:
+                combo.addItem(lab, key)
+            combo.currentIndexChanged.connect(self._on_strategy_changed)
+            ed_note = QLineEdit()
+            ed_note.setMaxLength(MAX_ITEM_NOTE)
+            ed_note.setPlaceholderText("一句话依据 / 关键数值（≤40 字）")
+            ed_note.textChanged.connect(self._on_strategy_changed)
+            strat_grid.addWidget(lb_item, row_i, 0)
+            strat_grid.addWidget(combo, row_i, 1)
+            strat_grid.addWidget(ed_note, row_i, 2)
+            self._strategy_status[code] = combo
+            self._strategy_note[code] = ed_note
+        cv.addLayout(strat_grid)
+
+        params_grid = QGridLayout()
+        params_grid.setHorizontalSpacing(8)
+        params_grid.setVerticalSpacing(4)
+        self._param_combos: dict[str, QComboBox] = {}
+        for i, (key, label, opts, default) in enumerate(PARAM_SPECS):
+            cell = QHBoxLayout()
+            cell.setSpacing(4)
+            lb_param = QLabel(label)
+            lb_param.setObjectName("hint")
+            combo = QComboBox()
+            for val, lab in opts:
+                combo.addItem(lab, val)
+            idx = combo.findData(default)
+            if idx >= 0:
+                combo.setCurrentIndex(idx)
+            combo.setToolTip("期级口径（整期共用；写入 period_memo 头部一行，≤500 字）")
+            combo.currentIndexChanged.connect(self._on_strategy_changed)
+            cell.addWidget(lb_param)
+            cell.addWidget(combo)
+            params_grid.addLayout(cell, i // 3, i % 3)
+            self._param_combos[key] = combo
+        cv.addLayout(params_grid)
+
+        self.ed_strategy_preview = QPlainTextEdit()
+        self.ed_strategy_preview.setReadOnly(True)
+        self.ed_strategy_preview.setFixedHeight(86)
+        self.ed_strategy_preview.setPlaceholderText("策略块预览（点【写入策略块】写入备注头部）")
+        cv.addWidget(self.ed_strategy_preview)
+
+        # 数值评估（docs/48 阶段二：仅年报期；后台线程取数 + 22 项落库）
+        eval_head = QHBoxLayout()
+        eval_head.setSpacing(8)
+        lb_eval = QLabel("数值评估")
+        lb_eval.setObjectName("fieldLabel")
+        lb_eval.setFixedWidth(64)
+        eval_head.addWidget(lb_eval)
+        self.btn_eval = QPushButton("运行数值评估")
+        self.btn_eval.clicked.connect(self._on_eval_clicked)
+        eval_head.addWidget(self.btn_eval)
+        self.cb_eval_fill = QCheckBox("评估后填入策略控件")
+        self.cb_eval_fill.setChecked(True)
+        self.cb_eval_fill.setToolTip(
+            "评估完成后把池别 + P0 五项结论填入上方控件（不改备注 / 标签）；\n"
+            "仍需点【写入策略块】并【保存】才会写入档案"
+        )
+        eval_head.addWidget(self.cb_eval_fill)
+        self.lb_eval_status = QLabel("尚未评估")
+        self.lb_eval_status.setObjectName("hint")
+        self.lb_eval_status.setSizePolicy(QSizePolicy.Ignored, QSizePolicy.Preferred)
+        self.lb_eval_status.setMinimumWidth(1)
+        eval_head.addWidget(self.lb_eval_status, 1)
+        cv.addLayout(eval_head)
+        self.ed_eval_preview = QPlainTextEdit()
+        self.ed_eval_preview.setReadOnly(True)
+        self.ed_eval_preview.setFixedHeight(170)
+        self.ed_eval_preview.setPlaceholderText(
+            "数值评估结果（22 项：通过 / 未过 / 待核 / 不适用，仅年报期可用）"
+        )
+        self.ed_eval_preview.setVisible(False)
+        cv.addWidget(self.ed_eval_preview)
 
         # 标签
         row_t = QHBoxLayout()
@@ -1104,6 +1258,160 @@ class ArchiveDialog(QDialog):
 
     def _error(self, text: str) -> None:
         _style_hint(self.lb_hint, text, "errorHint", 170)
+
+    # ---------------- 策略评估（docs/48 阶段一：不改库，只写人读结论） ----------------
+    def _collect_strategy_state(self) -> dict[str, Any]:
+        """当前控件的策略状态 → ``{"pool": key, "items": {code: {"status","note"}}}``。"""
+        pool = str(self.cb_strategy_pool.currentData() or "")
+        items: dict[str, dict[str, str]] = {}
+        for code, _label in P0_ITEMS:
+            status = str(self._strategy_status[code].currentData() or "")
+            note = self._strategy_note[code].text().strip()
+            if status:
+                items[code] = {"status": status, "note": note}
+        return {"pool": pool, "items": items}
+
+    def _collect_strategy_params(self) -> dict[str, str]:
+        """当前控件的期级口径 → 参数字典。"""
+        return {
+            key: str(self._param_combos[key].currentData() or default)
+            for key, _label, _opts, default in PARAM_SPECS
+        }
+
+    def _strategy_widget_key(self) -> tuple:
+        """策略控件状态快照（用于 dirty 与「是否已写入」判定）。"""
+        state = self._collect_strategy_state()
+        params = self._collect_strategy_params()
+        return (
+            state["pool"],
+            tuple(
+                (
+                    code,
+                    state["items"].get(code, {}).get("status", ""),
+                    state["items"].get(code, {}).get("note", ""),
+                )
+                for code, _label in P0_ITEMS
+            ),
+            tuple(sorted(params.items())),
+        )
+
+    def _refresh_strategy_preview(self) -> None:
+        state = self._collect_strategy_state()
+        block = build_strategy_block(self.end_date, state["pool"], state["items"])
+        self.ed_strategy_preview.setPlainText(block or "（未填策略评估）")
+
+    def _reset_strategy_ui(self) -> None:
+        """新建态默认：池未设置 / 五项未评 / 口径默认；快照与控件一致。"""
+        prev_loading = self._loading
+        self._loading = True
+        try:
+            self.cb_strategy_pool.setCurrentIndex(0)
+            for code, _label in P0_ITEMS:
+                self._strategy_status[code].setCurrentIndex(0)
+                self._strategy_note[code].clear()
+            for key, _label, _opts, default in PARAM_SPECS:
+                combo = self._param_combos[key]
+                idx = combo.findData(default)
+                if idx >= 0:
+                    combo.setCurrentIndex(idx)
+        finally:
+            self._loading = prev_loading
+        self._strategy_snapshot = self._strategy_widget_key()
+        self._params_applied = False
+        self._refresh_strategy_preview()
+
+    def _load_strategy_ui(self, detail: ArchiveDetail) -> None:
+        """编辑态：从档案备注块 + 标签 + 期级备注恢复策略控件。"""
+        state = parse_strategy_block(detail.memo)
+        pool = state["pool"] or pool_from_tags(detail.tags)
+        try:
+            period_memo = self._store.memo_of(self.end_date)
+        except Exception:  # noqa: BLE001 —— 读取期级备注失败退默认口径
+            log.warning("读取期级备注失败，策略口径退回默认", exc_info=True)
+            period_memo = ""
+        params = parse_params_text(period_memo)
+        prev_loading = self._loading
+        self._loading = True
+        try:
+            idx = self.cb_strategy_pool.findData(pool)
+            self.cb_strategy_pool.setCurrentIndex(idx if idx >= 0 else 0)
+            for code, _label in P0_ITEMS:
+                entry = state["items"].get(code) or {}
+                s_idx = self._strategy_status[code].findData(entry.get("status", ""))
+                self._strategy_status[code].setCurrentIndex(s_idx if s_idx >= 0 else 0)
+                self._strategy_note[code].setText(str(entry.get("note") or "")[:MAX_ITEM_NOTE])
+            for key, _label, _opts, default in PARAM_SPECS:
+                combo = self._param_combos[key]
+                idx = combo.findData(params.get(key, default))
+                if idx >= 0:
+                    combo.setCurrentIndex(idx)
+        finally:
+            self._loading = prev_loading
+        self._strategy_snapshot = self._strategy_widget_key()
+        self._params_applied = False
+        self._refresh_strategy_preview()
+
+    def _on_strategy_changed(self, *_args) -> None:
+        if self._loading:
+            return
+        self._refresh_strategy_preview()
+        self._on_changed()
+
+    def _on_strategy_apply(self) -> bool:
+        """把策略控件写入备注头部 + 策略标签 + 期级口径（只改表单；保存才落库）。"""
+        if self._eval_running:
+            self._error("正在运行数值评估，请等待完成或先取消评估")
+            return False
+        if self._import_running:
+            self._error("正在导入结构化信息，请等待完成或先取消导入")
+            return False
+        state = self._collect_strategy_state()
+        params = self._collect_strategy_params()
+        block = build_strategy_block(self.end_date, state["pool"], state["items"])
+        memo = self.ed_memo.toPlainText()
+        new_memo, lost = merge_memo_strategy_block(memo, block)
+        try:
+            new_tags = sync_strategy_tags(self.tags, state["pool"], state["items"])
+        except PeriodArchiveError as exc:
+            self._error(str(exc))
+            return False
+        params_line = build_params_line(params)
+        try:
+            period_memo = self._store.memo_of(self.end_date)
+        except Exception as exc:  # noqa: BLE001
+            self._error(f"读取期级备注失败：{clip(str(exc), 40)}")
+            return False
+        new_period_memo, pm_lost = merge_period_params(period_memo, params_line)
+        if pm_lost > 0:
+            self._error(
+                f"期级口径写入期级备注将超 {MAX_PERIOD_MEMO} 字（需再删 {pm_lost} 字），"
+                "请先到报告期管理页精简期级备注"
+            )
+            return False
+        self.ed_memo.blockSignals(True)
+        self.ed_memo.setPlainText(new_memo)
+        self.ed_memo.blockSignals(False)
+        self.lb_count.setText(f"{len(new_memo)}/{MAX_MEMO}")
+        self.tags = new_tags
+        self._rebuild_tags()
+        self._strategy_snapshot = self._strategy_widget_key()
+        self._params_applied = True
+        self._period_params_target = new_period_memo
+        self._refresh_strategy_preview()
+        self._on_changed()
+        bits = [
+            f"策略块 {len(block)} 字已置于备注头部"
+            if block
+            else "未填策略评估，已清除旧策略块"
+        ]
+        if lost > 0:
+            bits.append(f"备注尾部截断 {lost} 字（≤{MAX_MEMO} 字）")
+        text = "；".join(bits) + f"（备注 {len(new_memo)}/{MAX_MEMO}，保存后生效）"
+        if lost > 0:
+            self._warn(text)
+        else:
+            self._hint(text)
+        return True
 
     # ---------------- 链接输入框：粘贴识别（P1-10） ----------------
     def _clear_url_input(self) -> None:
@@ -1256,6 +1564,7 @@ class ArchiveDialog(QDialog):
             self.cb_conclusion.setCurrentIndex(max(idx, 0))
             self.ed_memo.setPlainText(detail.memo)
             self.ed_thesis.setPlainText(detail.thesis or "")
+            self._load_strategy_ui(detail)
             self._set_stock_display(ts_code, detail.name or self._store.stock_name(ts_code))
             self.cb_stock.setEnabled(False)
             self._clear_url_input()
@@ -1366,6 +1675,7 @@ class ArchiveDialog(QDialog):
         self._refresh_links()
         self.lb_count.setText(f"{len(self.ed_memo.toPlainText())}/{MAX_MEMO}")
         self.lb_thesis_count.setText(f"{len(self.ed_thesis.toPlainText())}/{MAX_THESIS}")
+        self._refresh_strategy_preview()
 
     def _refresh_files(self) -> None:
         for f in self.files:
@@ -1401,6 +1711,7 @@ class ArchiveDialog(QDialog):
                 for f in self.files
             ),
             tuple((l.url, l.title, l.link_type, l.pub_date, l.note) for l in self.links),
+            self._strategy_widget_key(),
         )
 
     def is_dirty(self) -> bool:
@@ -1952,6 +2263,9 @@ class ArchiveDialog(QDialog):
         if self._edit_mode:
             self.btn_import.setEnabled(False)
             self.btn_import.setToolTip("自动导入只在新建档案时可用（编辑已有档案请手工补充）")
+        elif self._eval_running:
+            self.btn_import.setEnabled(False)
+            self.btn_import.setToolTip("正在运行数值评估，完成或取消后再导入")
         else:
             self.btn_import.setEnabled(True)
             self.btn_import.setToolTip(
@@ -1970,6 +2284,9 @@ class ArchiveDialog(QDialog):
         return sender is self._import_worker
 
     def _on_import_clicked(self) -> bool:
+        if self._eval_running:
+            self._error("正在运行数值评估，请等待完成或先取消评估")
+            return False
         if self._import_running:
             if self._import_cancel_requested:
                 return False
@@ -1994,7 +2311,7 @@ class ArchiveDialog(QDialog):
 
     def start_import(self, code: str = "") -> bool:
         """启动后台结构化导入（``code`` 为空则取当前股票框）。"""
-        if self._import_running:
+        if self._import_running or self._eval_running:
             return False
         if self._edit_mode:
             self._hint("自动导入只在新建档案时可用")
@@ -2007,6 +2324,7 @@ class ArchiveDialog(QDialog):
         self._import_cancel_requested = False
         self._close_after_import = False
         self._apply_import_ui()
+        self._apply_eval_ui()
         self.lb_import_status.setText(f"正在导入 {code} · {self.end_date}…")
         worker = PeriodImportWorker(code, self.end_date, poster=self._import_poster)
         thread = QThread(self)
@@ -2043,6 +2361,7 @@ class ArchiveDialog(QDialog):
         self._import_running = False
         self._import_cancel_requested = False
         self._apply_import_ui()
+        self._apply_eval_ui()
         if self._close_after_import:
             self._finish_close_after_import()
             return
@@ -2063,6 +2382,7 @@ class ArchiveDialog(QDialog):
         else:
             msg = str(payload or "")
         self._apply_import_ui()
+        self._apply_eval_ui()
         if self._close_after_import:
             self._finish_close_after_import()
             return
@@ -2132,11 +2452,16 @@ class ArchiveDialog(QDialog):
             self._refresh_links()
         memo_written = False
         if bundle.memo:
-            cur = self.ed_memo.toPlainText().strip()
+            cur_block, cur_rest = strip_strategy_block(self.ed_memo.toPlainText())
+            cur = cur_rest.strip()
             if not cur or cur == self._auto_memo.strip():
-                new_memo = clip_text(bundle.memo, MAX_MEMO)
+                new_rest = clip_text(bundle.memo, MAX_MEMO)
             else:
-                new_memo = clip_text(cur.rstrip() + "\n\n" + bundle.memo, MAX_MEMO)
+                new_rest = clip_text(cur.rstrip() + "\n\n" + bundle.memo, MAX_MEMO)
+            if cur_block:
+                new_memo, _lost = merge_memo_strategy_block(new_rest, cur_block)
+            else:
+                new_memo = new_rest
             self.ed_memo.setPlainText(new_memo)
             self._auto_memo = bundle.memo
             memo_written = True
@@ -2206,8 +2531,287 @@ class ArchiveDialog(QDialog):
         self._reclaim_session_copies(set())
         super().reject()
 
+
+    # ---------------- 数值评估（docs/48 阶段二：后台线程；仅年报期） ----------------
+    def _eval_callback_is_current(self) -> bool:
+        try:
+            sender = self.sender()
+        except Exception:  # noqa: BLE001
+            sender = None
+        if sender is None:
+            return True
+        return sender is self._eval_worker
+
+    def _apply_eval_ui(self) -> None:
+        """评估按钮三态：空闲年报期可用 / 运行中「取消评估」/ 非年报期或导入中禁用。"""
+        if not hasattr(self, "btn_eval"):
+            return
+        if self._eval_running:
+            if self._eval_cancel_requested:
+                self.btn_eval.setText("取消中…")
+                self.btn_eval.setEnabled(False)
+            else:
+                self.btn_eval.setText("取消评估")
+                self.btn_eval.setEnabled(True)
+            self.btn_eval.setToolTip("正在取数 / 计算行业分位 / 评估 22 项：点击请求取消（已完成部分保留）")
+            return
+        self.btn_eval.setText("运行数值评估")
+        if not is_fy(self.end_date):
+            self.btn_eval.setEnabled(False)
+            self.btn_eval.setToolTip("数值评估只支持年报期（12-31）；非年报期 22 项均为不适用")
+        elif self._import_running:
+            self.btn_eval.setEnabled(False)
+            self.btn_eval.setToolTip("正在导入结构化信息，完成或取消后再运行数值评估")
+        else:
+            self.btn_eval.setEnabled(True)
+            self.btn_eval.setToolTip(
+                "年报期可用：后台从 Tushare 取 5 接口 × 3 个年报期（只读请求）→ 落 fact_fina_period →\n"
+                "按需补齐所属申万行业负债率分位 → 计算 22 项并落 period_eval_item；\n"
+                "结果先预览，可填入策略控件（仍需【写入策略块】+【保存】才写入档案）"
+            )
+
+    def _on_eval_clicked(self) -> bool:
+        if self._import_running:
+            self._error("正在导入结构化信息，请等待完成或先取消导入")
+            return False
+        if self._eval_running:
+            if self._eval_cancel_requested:
+                return False
+            self._eval_cancel_requested = True
+            worker = self._eval_worker
+            if worker is not None:
+                try:
+                    worker.cancel()
+                except Exception:  # noqa: BLE001
+                    pass
+            self._apply_eval_ui()
+            self._hint("正在取消评估…")
+            return False
+        if not is_fy(self.end_date):
+            self._hint("数值评估只支持年报期（12-31）；非年报期 22 项均为不适用")
+            return False
+        code = self.ts_code if self._edit_mode else self._code_from_combo()
+        if not code:
+            self._error("请先选择股票（输入代码或名称片段后从候选选择）")
+            return False
+        return self.start_eval(code)
+
+    def start_eval(self, code: str = "") -> bool:
+        """启动后台数值评估（``code`` 为空则取当前股票 / 编辑态股票）。"""
+        if self._eval_running or self._import_running:
+            return False
+        if not is_fy(self.end_date):
+            self._hint("数值评估只支持年报期（12-31）；非年报期 22 项均为不适用")
+            return False
+        code = str(code or "").strip()
+        if not code:
+            code = self.ts_code if self._edit_mode else self._code_from_combo()
+        if not code:
+            self._error("请先选择股票（输入代码或名称片段后从候选选择）")
+            return False
+        self._eval_running = True
+        self._eval_cancel_requested = False
+        self._close_after_eval = False
+        self._apply_eval_ui()
+        self._apply_import_ui()
+        self.lb_eval_status.setText(f"正在评估 {code} · {self.end_date}…")
+        self.lb_eval_status.setToolTip("")
+        worker = PeriodEvalWorker(
+            self._store,
+            code,
+            self.end_date,
+            poster=self._import_poster,
+            params=self._collect_strategy_params(),
+        )
+        thread = QThread(self)
+        worker.moveToThread(thread)
+        thread.started.connect(worker.run)
+        worker.progress.connect(self._on_eval_progress)
+        worker.done.connect(self._on_eval_done)
+        worker.failed.connect(self._on_eval_failed)
+        worker.done.connect(thread.quit)
+        worker.failed.connect(thread.quit)
+        thread.finished.connect(self._on_eval_thread_finished)
+        self._eval_worker = worker
+        self._eval_thread = thread
+        thread.start()
+        log.info("开始数值评估 · %s · %s", code, self.end_date)
+        return True
+
+    def _eval_progress_text(self, payload: Any) -> str:
+        if not isinstance(payload, dict):
+            return str(payload or "")
+        phase = str(payload.get("phase") or "")
+        done = payload.get("done")
+        total = payload.get("total")
+        end = str(payload.get("end_date") or "")
+        if phase == "median":
+            return f"行业分位补齐 {done}/{total} · {end}"
+        api = str(payload.get("api") or "")
+        if api:
+            return f"取数 {done}/{total} · {end} {api}"
+        return f"取数 {done}/{total} 完成"
+
+    def _on_eval_progress(self, payload) -> None:
+        if not self._eval_callback_is_current():
+            return
+        text = self._eval_progress_text(payload)
+        if text:
+            self.lb_eval_status.setText(clip(text, 70))
+            self.lb_eval_status.setToolTip(text)
+        if self._eval_cancel_requested:
+            self.lb_eval_status.setText("正在取消评估…")
+
+    def _on_eval_done(self, result) -> None:
+        if not self._eval_callback_is_current():
+            return
+        self._eval_running = False
+        self._eval_cancel_requested = False
+        self._apply_eval_ui()
+        self._apply_import_ui()
+        if self._close_after_eval:
+            self._finish_close_after_eval()
+            return
+        if not isinstance(result, dict) or not result.get("ok"):
+            self._error("评估结果无效")
+            return
+        self.last_eval_result = result
+        summary = str(result.get("summary") or "")
+        self.ed_eval_preview.setPlainText(summary)
+        self.ed_eval_preview.setVisible(True)
+        head = summary.splitlines()[0] if summary else "数值评估完成"
+        fill = False
+        if self.cb_eval_fill.isChecked():
+            fill = self._fill_strategy_from_eval(result)
+        self.lb_eval_status.setText(clip(head, 70))
+        self.lb_eval_status.setToolTip(head)
+        errors = result.get("errors") or {}
+        median = result.get("median") or {}
+        med_bad = bool(median) and median.get("ok") is False
+        msg = f"评估完成 · 池={result.get('pool_label') or ''}"
+        if fill:
+            msg += "；已填入策略控件（点【写入策略块】后保存生效）"
+        elif self.cb_eval_fill.isChecked():
+            msg += "；未找到可填入的 P0 项"
+        if errors:
+            msg += f"；取数降级 {len(errors)} 项（见预览）"
+        if med_bad and median.get("error"):
+            msg += f"；行业分位不可用（{clip(str(median.get('error')), 30)}）"
+        if errors or med_bad:
+            self._warn(msg)
+        else:
+            self._hint(msg)
+
+    def _fill_strategy_from_eval(self, result: dict[str, Any]) -> bool:
+        """把评估结果里的池别 + P0 五项填入策略控件（只改表单，不写备注 / 标签）。"""
+        rows = result.get("items") or []
+        by_code = {
+            str(r.get("item_code") or ""): r for r in rows if isinstance(r, dict)
+        }
+        pool = str(result.get("pool") or "")
+        filled = 0
+        prev_loading = self._loading
+        self._loading = True
+        try:
+            idx = self.cb_strategy_pool.findData(pool)
+            if idx >= 0:
+                self.cb_strategy_pool.setCurrentIndex(idx)
+            for t_code, item_code in T_TO_ITEM.items():
+                row = by_code.get(item_code)
+                if row is None:
+                    continue
+                res = str(row.get("result") or "")
+                status = {
+                    "pass": "pass", "pending": "pending", "na": "na",
+                    "fail": "pending", "veto": "veto",
+                }.get(res, "")
+                if not status:
+                    continue
+                combo = self._strategy_status.get(t_code)
+                if combo is None:
+                    continue
+                s_idx = combo.findData(status)
+                if s_idx < 0:
+                    continue
+                combo.setCurrentIndex(s_idx)
+                note = str(row.get("result_reason") or "")[:MAX_ITEM_NOTE]
+                self._strategy_note[t_code].setText(note)
+                filled += 1
+        finally:
+            self._loading = prev_loading
+        if filled:
+            self._refresh_strategy_preview()
+            self._on_changed()
+        return filled > 0
+
+    def _on_eval_failed(self, payload) -> None:
+        if not self._eval_callback_is_current():
+            return
+        self._eval_running = False
+        code = ""
+        msg = ""
+        if isinstance(payload, dict):
+            code = str(payload.get("code") or "")
+            msg = str(payload.get("message") or "")
+        else:
+            msg = str(payload or "")
+        self._apply_eval_ui()
+        self._apply_import_ui()
+        if self._close_after_eval:
+            self._finish_close_after_eval()
+            return
+        self._eval_cancel_requested = False
+        if code == "E04":
+            text = msg or "已取消评估"
+            self.lb_eval_status.setText(text)
+            self._hint(text)
+        else:
+            text = f"评估失败 · {msg or '未知错误'}"
+            self.lb_eval_status.setText(clip(text, 70))
+            self.lb_eval_status.setToolTip(text)
+            self._error(text)
+
+    def _on_eval_thread_finished(self) -> None:
+        thread = self.sender()
+        if thread is not self._eval_thread:
+            return
+        worker = self._eval_worker
+        self._eval_thread = None
+        self._eval_worker = None
+        try:
+            if worker is not None:
+                worker.deleteLater()
+            if thread is not None:
+                thread.deleteLater()
+        except Exception:  # noqa: BLE001
+            pass
+
+    def _request_close_after_eval(self) -> None:
+        if self._close_after_eval:
+            return
+        self._close_after_eval = True
+        self._eval_cancel_requested = True
+        worker = self._eval_worker
+        if worker is not None:
+            try:
+                worker.cancel()
+            except Exception:  # noqa: BLE001
+                pass
+        self._apply_eval_ui()
+        self._hint("正在取消数值评估，完成后关闭…")
+
+    def _finish_close_after_eval(self) -> None:
+        self._close_after_eval = False
+        self._eval_cancel_requested = False
+        self._force_close = True
+        self._reclaim_session_copies(set())
+        super().reject()
+
     # ---------------- 保存 / 取消 ----------------
     def save(self) -> bool:
+        if self._eval_running:
+            self._error("正在运行数值评估，请等待完成或先取消评估")
+            return False
         if self._import_running:
             self._error("正在导入结构化信息，请等待完成或先取消导入")
             return False
@@ -2218,6 +2822,31 @@ class ArchiveDialog(QDialog):
         conclusion = self.cb_conclusion.currentData() or CONCLUSION_UNCHECKED
         memo = self.ed_memo.toPlainText()
         thesis = self.ed_thesis.toPlainText()
+        # 策略评估：控件有改动必须已写入表单（避免备注/标签与控件不一致）
+        if self._strategy_snapshot != self._strategy_widget_key():
+            self._error("策略评估有改动尚未写入（请先点【写入策略块】）")
+            return False
+        period_target: str | None = None
+        if self._params_applied:
+            try:
+                existing_pm = self._store.memo_of(self.end_date)
+                merged_pm, pm_lost = merge_period_params(
+                    existing_pm, build_params_line(self._collect_strategy_params())
+                )
+            except PeriodArchiveError as exc:
+                self._error(str(exc))
+                return False
+            except Exception as exc:  # noqa: BLE001
+                log.exception("读取期级备注失败")
+                self._error(f"读取期级备注失败：{clip(str(exc), 40)}")
+                return False
+            if pm_lost > 0:
+                self._error(
+                    f"期级口径写入期级备注将超 {MAX_PERIOD_MEMO} 字（需再删 {pm_lost} 字），"
+                    "请先到报告期管理页精简期级备注"
+                )
+                return False
+            period_target = merged_pm
         try:
             result = self._store.save_archive(
                 code,
@@ -2242,6 +2871,11 @@ class ArchiveDialog(QDialog):
                 f"保存失败 · 数据库被占用，请稍后重试（{clip(str(exc), 30)}）{suffix}"
             )
             return False
+        if period_target is not None:
+            try:
+                self._store.set_memo(self.end_date, period_target)
+            except Exception:  # noqa: BLE001 —— 档案已保存；期级口径写入失败只记日志
+                log.warning("写入期级口径失败 · %s", self.end_date, exc_info=True)
         self._reclaim_session_copies(self._hosted_rels())
         self.ts_code = code
         self.last_result = result
@@ -2271,6 +2905,9 @@ class ArchiveDialog(QDialog):
         return "有未保存的修改，确定放弃并关闭？"
 
     def reject(self) -> None:  # noqa: D401
+        if self._eval_running:
+            self._request_close_after_eval()
+            return
         if self._import_running:
             self._request_close_after_import()
             return
@@ -2289,6 +2926,10 @@ class ArchiveDialog(QDialog):
         super().reject()
 
     def closeEvent(self, event) -> None:  # noqa: N802
+        if self._eval_running:
+            self._request_close_after_eval()
+            event.ignore()
+            return
         if self._import_running:
             self._request_close_after_import()
             event.ignore()

@@ -211,6 +211,25 @@ class SwMap:
         entry = self.get(code)
         return entry.l2_code if entry else ""
 
+    def members_of(self, l2_code: str = "", l1_code: str = "") -> list[str]:
+        """按二级 / 一级行业代码返回成分股 6 位代码（升序）；两者都空返回 ``[]``。
+
+        给「行业 median 按需补齐」用（docs/48 §2.3 / §7.3 方案①）：只查本地映射表，
+        零请求。传了 ``l2_code`` 时忽略 ``l1_code``。
+        """
+        l2 = str(l2_code or "").strip()
+        l1 = str(l1_code or "").strip()
+        if not l2 and not l1:
+            return []
+        out: list[str] = []
+        for code, entry in self._idx.items():
+            if l2:
+                if entry.l2_code == l2:
+                    out.append(code)
+            elif entry.l1_code == l1:
+                out.append(code)
+        return sorted(out)
+
     def l2_name_of(self, l2_code: str) -> str:
         for item in self._catalog:
             if item["l2_code"] == l2_code:
