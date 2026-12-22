@@ -11,7 +11,11 @@
   流通·十大股东（复用既有 ``HolderNumStore.set_frozen`` / 两个既有 worker，不直接写旧表 SQL）；
   写操作成功后才经 ``log_period_event`` 独立事务记 1 条留痕（``entity='period'``）；
 * 不联网取数之外零网络：链接只存不访问，打开走系统默认浏览器；文件只登记路径、打开走系统默认程序；
-* 档案写操作三处：弹窗【保存】、明细【移除】、档案【删除】（后两者二次确认，只删登记）；
+* 档案写操作三处：弹窗【保存】、明细【移除】、档案【删除】；后两者二次确认；
+  删除档案同时删除登记与磁盘文件（托管副本按引用计数回收、原文件仅删无其它档案引用者；
+  共用路径保留），明细【移除】只删登记（托管副本按引用计数回收）；
+* 结构化导入（Tushare，``core.period_import``）：新建档案弹窗【自动导入结构化信息】与
+  工具行【批量建档…】（CSV 首列股票代码，默认自动导入）；只在用户显式触发时联网；
 * B 组（docs/45）：B2 加第 4 个 Tab「待办」（纯派生）、B3 加第 5 个 Tab「操作留痕」
   （只读 ``period_item_log``；档案留痕与业务写同事务，期次写操作留痕在业务成功后独立写）。
 """
@@ -90,7 +94,9 @@ from core.period_archive import (
     todo_of,
 )
 from ui.period_archive_dialog import ArchiveDialog, open_external_url, open_local_path
+from ui.period_batch_dialog import BatchArchiveDialog
 from ui.period_check_worker import PeriodCheckWorker
+from ui.period_import_worker import PeriodBatchWorker
 from ui.table_page import PageSplitter, TablePage, clip, friendly_error
 
 log = get_logger("periods")
@@ -1023,6 +1029,11 @@ class PeriodsPage(TablePage):
         self._check_cancel_requested = False
         self._check_reports: dict[str, CheckReport] = {}
         self._check_worker: PeriodCheckWorker | None = None
+        # ---- 批量建档（CSV 清单，默认自动导入结构化信息） ----
+        self._batch_running = False
+        self._batch_cancel_requested = False
+        self._batch_worker: PeriodBatchWorker | None = None
+        self._last_batch_result: object | None = None
         self._scope_base = "本期档案 0 只 · 文件 0 · 链接 0"
 
         root = QVBoxLayout(self)
@@ -1049,8 +1060,8 @@ class PeriodsPage(TablePage):
 
     # ---------------- 状态信号 ----------------
     def _is_busy(self) -> bool:
-        """取数/读库、体检与期次写操作共用一根进度条：任一在跑即忙碌。"""
-        return self._busy or self._check_running or self._write_running
+        """取数/读库、体检、期次写操作与批量建档共用一根进度条：任一在跑即忙碌。"""
+        return self._busy or self._check_running or self._write_running or self._batch_running
 
     def status_payload(self) -> dict:
         return {
@@ -1293,6 +1304,12 @@ class PeriodsPage(TablePage):
         )
         self.btn_check.clicked.connect(self._on_check_clicked)
         tool_row.addWidget(self.btn_check)
+        self.btn_batch = QPushButton("批量建档…")
+        self.btn_batch.setToolTip(
+            "按 CSV 清单（首列股票代码，逗号分隔）为当前报告期批量建档；默认自动导入结构化信息"
+        )
+        self.btn_batch.clicked.connect(self._on_batch_clicked)
+        tool_row.addWidget(self.btn_batch)
         self.btn_new = QPushButton("+ 新建档案")
         self.btn_new.setObjectName("primary")
         self.btn_new.setToolTip("为当前报告期新建一份「股票 × 报告期」档案：结论 / 标签 / 备注 / 文件 / 链接")
@@ -2488,12 +2505,25 @@ class PeriodsPage(TablePage):
         self.lb_write_state.setText(state)
         self.lb_write_state.setToolTip(state)
 
-        # 写操作运行中禁用会改期次 / 档案 / 筛选的控件（tabs 只读仍可切）
-        self.btn_refresh.setEnabled(not running)
+        # 批量建档运行中：期次写操作与期级备注一律禁用，避免并发写
+        if self._batch_running:
+            for w in (
+                self.btn_freeze,
+                self.btn_fetch,
+                self.btn_backfill,
+                self.btn_edit_memo,
+                self.cb_write_ds,
+            ):
+                w.setEnabled(False)
+                w.setToolTip("批量建档进行中，完成后再试")
+
+        # 写操作 / 批量建档运行中禁用会改期次 / 档案 / 筛选的控件（tabs 只读仍可切）
+        locked = running or self._batch_running
+        self.btn_refresh.setEnabled(not locked)
         for w in (self.cb_year, self.cb_kind, self.cb_status, self.cb_tag, self.ed_stock, self.chk_archive):
-            w.setEnabled(not running)
-        self.period_table.setEnabled(not running)
-        if running:
+            w.setEnabled(not locked)
+        self.period_table.setEnabled(not locked)
+        if locked:
             self.btn_new.setEnabled(False)
             self.btn_export.setEnabled(False)
             self.ed_search.setEnabled(False)
@@ -2502,6 +2532,33 @@ class PeriodsPage(TablePage):
             self.ed_search.setEnabled(has_period)
             self.btn_new.setEnabled(has_period)
             self.btn_export.setEnabled(has_period and bool(self._archives))
+        self._apply_batch_ui()
+
+    def _apply_batch_ui(self) -> None:
+        """批量建档按钮三态：空闲「批量建档…」/ 运行中「取消批量建档」/ 取消中禁用。"""
+        if not hasattr(self, "btn_batch"):
+            return
+        if self._batch_running:
+            if self._batch_cancel_requested:
+                self.btn_batch.setText("取消中…")
+                self.btn_batch.setEnabled(False)
+            else:
+                self.btn_batch.setText("取消批量建档")
+                self.btn_batch.setEnabled(True)
+            self.btn_batch.setToolTip("正在批量建档：点击请求取消（当前股票完成后停止，已建档保留）")
+            return
+        self.btn_batch.setText("批量建档…")
+        if not self._selected_end:
+            self.btn_batch.setEnabled(False)
+            self.btn_batch.setToolTip("请先在左侧选择报告期")
+        elif self._write_running or self._check_running:
+            self.btn_batch.setEnabled(False)
+            self.btn_batch.setToolTip("写操作或体检进行中，完成后再试")
+        else:
+            self.btn_batch.setEnabled(True)
+            self.btn_batch.setToolTip(
+                "按 CSV 清单（首列股票代码，逗号分隔）为当前报告期批量建档；默认自动导入结构化信息"
+            )
 
     def _apply_write_ui(self) -> None:
         """写操作开始/结束时的统一刷新（体检按钮三态 + 写操作行 + 其余控件）。"""
@@ -3040,10 +3097,157 @@ class PeriodsPage(TablePage):
         self._emit_busy(False)
         self._apply_check_ui()
 
+    # ---------------- 批量建档（CSV 清单 · 默认自动导入结构化信息） ----------------
+    def _on_batch_clicked(self) -> None:
+        if self._batch_running:
+            if self._batch_cancel_requested:
+                return
+            self._batch_cancel_requested = True
+            worker = self._batch_worker
+            if worker is not None:
+                try:
+                    worker.cancel()
+                except Exception:  # noqa: BLE001
+                    pass
+            self._apply_batch_ui()
+            self._say("正在取消批量建档：当前股票完成后停止…")
+            return
+        if not self._selected_end:
+            self._hint("请先在左侧选择报告期")
+            return
+        if self._write_running or self._check_running:
+            self._hint("写操作或体检进行中，完成后再试")
+            return
+        dlg = BatchArchiveDialog(self._store, self._selected_end, parent=self)
+        result = dlg.exec()
+        codes = list(dlg.result_codes)
+        auto_import = bool(dlg.result_auto_import)
+        dlg.deleteLater()
+        if result != QDialog.Accepted or not codes:
+            return
+        self._start_batch(codes, auto_import)
+
+    def _batch_callback_is_current(self) -> bool:
+        try:
+            sender = self.sender()
+        except Exception:  # noqa: BLE001
+            sender = None
+        if sender is None:
+            return True
+        return sender is self._batch_worker
+
+    def _start_batch(
+        self,
+        codes: list[str],
+        auto_import: bool = True,
+        poster=None,
+    ) -> bool:
+        """启动批量建档后台任务（``codes`` 为规范化后的股票代码列表）。"""
+        if self._batch_running:
+            return False
+        if self._write_running or self._check_running:
+            self._hint("写操作或体检进行中，完成后再试")
+            return False
+        end = self._selected_end
+        if not end:
+            self._hint("请先在左侧选择报告期")
+            return False
+        code_list = [str(c or "").strip() for c in codes if str(c or "").strip()]
+        if not code_list:
+            self._hint("清单为空，未启动批量建档")
+            return False
+        self._batch_running = True
+        self._batch_cancel_requested = False
+        self._apply_batch_ui()
+        self._emit_busy(True)
+        worker = PeriodBatchWorker(
+            self._store,
+            end,
+            code_list,
+            auto_import=bool(auto_import),
+            poster=poster,
+        )
+        self._batch_worker = worker
+        worker.progress.connect(self._on_batch_progress)
+        self._run_worker(worker, self._on_batch_done, self._on_batch_failed)
+        self._say(f"开始批量建档 {len(code_list)} 只（{end}）…")
+        return True
+
+    def _on_batch_progress(self, payload) -> None:
+        if not self._batch_callback_is_current():
+            return
+        if isinstance(payload, dict):
+            text = str(payload.get("text") or "")
+        else:
+            text = str(payload or "")
+        if text:
+            self._say(text)
+
+    def _on_batch_done(self, result) -> None:
+        if not self._batch_callback_is_current():
+            return
+        self._batch_running = False
+        self._batch_cancel_requested = False
+        self._batch_worker = None
+        self._emit_busy(False)
+        self._apply_batch_ui()
+        if result is None or not hasattr(result, "summary_text"):
+            self._error("批量建档结果无效")
+            return
+        self._last_batch_result = result
+        end = str(getattr(result, "end_date", "") or self._selected_end)
+        self.reload(keep_end=end, hint=False)
+        summary = result.summary_text()
+        detail = result.detail_text() if hasattr(result, "detail_text") else summary
+        if result.created and not (result.failed or result.empty or result.cancelled):
+            self._hint(summary)
+        else:
+            self._warn(summary)
+        self.lb_hint.setToolTip(detail)
+        log.info("批量建档 · %s", summary)
+        try:
+            QMessageBox.information(self, "批量建档完成", detail)
+        except Exception:  # noqa: BLE001 —— 弹窗失败不影响结果提示
+            pass
+
+    def _on_batch_failed(self, payload) -> None:
+        if not self._batch_callback_is_current():
+            return
+        if isinstance(payload, dict):
+            msg = str(payload.get("message") or "")
+        else:
+            msg = str(payload or "")
+        self._batch_running = False
+        self._batch_cancel_requested = False
+        self._batch_worker = None
+        self._emit_busy(False)
+        self._apply_batch_ui()
+        raw_msg = msg or "未知错误"
+        self._error(f"批量建档失败 · {clip(raw_msg, 60)}")
+        self.lb_hint.setToolTip(f"批量建档失败 · {raw_msg}")
+
+    def _abort_batch_state(self) -> None:
+        """取消在跑的批量建档并复位状态（关闭 / 退出用）；已提交的档案保留。"""
+        worker = self._batch_worker
+        if worker is not None:
+            try:
+                worker.cancel()
+            except Exception:  # noqa: BLE001
+                pass
+        self._batch_worker = None
+        was_running = self._batch_running
+        self._batch_running = False
+        self._batch_cancel_requested = False
+        if was_running:
+            self._emit_busy(False)
+        if hasattr(self, "btn_batch"):
+            self._apply_batch_ui()
+
     def shutdown(self) -> None:
-        """页面关闭/退出：取消失检与写操作并等待后台线程结束（不留悬空 QThread）。"""
+        """页面关闭/退出：取消失检、写操作与批量建档并等待后台线程结束（不留悬空 QThread）。"""
         self._abort_check_state()
         self._abort_write_state()
+        self._abort_batch_state()
         deadline = time.monotonic() + 5.0
         app = QApplication.instance()
         while self._threads and time.monotonic() < deadline:
@@ -3125,19 +3329,25 @@ class PeriodsPage(TablePage):
         memo_flag = "有" if (row is not None and row.memo) else "无"
         nh = self._hosted_count_for(code, end)
         if nh > 0:
-            # P7：含托管副本的删除确认
+            # 含托管副本：同时删原文件 + 托管副本
             text = (
                 f"删除 {code}{(' ' + name) if name else ''} 在 {end} 的档案："
                 f"文件 {nf}（其中托管 {nh}）· 链接 {nl} · 备注 {memo_flag}？\n"
-                f"将同时删除 {nh} 份托管副本（位于 {HOSTED_TIP_PREFIX}/，原文件不受影响）；"
-                "其余只删登记，不删磁盘文件。此操作不可撤销"
+                f"将同时删除登记的磁盘文件：原文件 {nf} 个 + 托管副本 {nh} 份"
+                f"（位于 {HOSTED_TIP_PREFIX}/）；被其它档案共用引用的文件保留。此操作不可撤销"
             )
-        else:
-            # P0 原文（nh == 0 保持逐字不变）
+        elif nf > 0:
             text = (
                 f"删除 {code}{(' ' + name) if name else ''} 在 {end} 的档案："
                 f"文件 {nf} · 链接 {nl} · 备注 {memo_flag}？\n"
-                "只删登记，不删磁盘文件。此操作不可撤销"
+                f"将同时删除登记的磁盘文件：原文件 {nf} 个；"
+                "被其它档案共用引用的文件保留。此操作不可撤销"
+            )
+        else:
+            text = (
+                f"删除 {code}{(' ' + name) if name else ''} 在 {end} 的档案："
+                f"文件 0 · 链接 {nl} · 备注 {memo_flag}？\n"
+                "将删除档案登记（无文件登记，不涉及磁盘文件）。此操作不可撤销"
             )
         ans = QMessageBox.question(
             self, "删除档案", text, QMessageBox.Yes | QMessageBox.No, QMessageBox.No
@@ -3152,16 +3362,30 @@ class PeriodsPage(TablePage):
             return False
         self._selected_code = ""
         self.reload(keep_end=end, hint=False)
-        if res.hosted > 0:
-            # P8：回收了托管副本的回执
-            self._hint(
-                f"已删除 {code} · {end} 的档案（只删登记，不删磁盘文件；"
-                f"含托管副本 {res.hosted} 份已删；共 {res.total} 条记录）"
-            )
+        disk_bits: list[str] = []
+        if res.originals_removed:
+            disk_bits.append(f"原文件 {res.originals_removed}")
+        if res.hosted:
+            disk_bits.append(f"托管副本 {res.hosted}")
+        disk_extra: list[str] = []
+        if res.originals_shared:
+            disk_extra.append(f"共用保留 {res.originals_shared} 份")
+        if res.originals_missing and not disk_bits:
+            disk_extra.append(f"原文件已不存在 {res.originals_missing} 份")
+        if res.originals_failed:
+            disk_extra.append(f"删除失败 {res.originals_failed} 份")
+        tail = f"（{'；'.join(disk_extra)}）" if disk_extra else ""
+        if disk_bits:
+            disk_text = f"磁盘文件已删 {res.disk_removed} 份：{' + '.join(disk_bits)}{tail}"
+        elif res.files == 0:
+            disk_text = "无文件登记"
         else:
-            self._hint(
-                f"已删除 {code} · {end} 的档案（只删登记，不删磁盘文件；共 {res.total} 条记录）"
-            )
+            disk_text = f"磁盘文件未删{tail}"
+        msg = f"已删除 {code} · {end} 的档案（{disk_text}；共 {res.total} 条记录）"
+        if res.originals_failed:
+            self._warn(msg)
+        else:
+            self._hint(msg)
         log.info("删除报告期档案 · %s · %s · %s", code, end, res)
         return True
 

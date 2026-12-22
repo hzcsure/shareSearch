@@ -611,10 +611,23 @@ class DeleteResult:
     hosted: int = 0
     #: 本次删除写入 ``period_item_log`` 的留痕行数（docs/45 P1-6；追加在末尾带默认值）
     logged: int = 0
+    #: 本次删除从磁盘删掉的登记原文件数（含托管条目的原始 path）
+    originals_removed: int = 0
+    #: 登记原文件已不存在（无需删除）的数量
+    originals_missing: int = 0
+    #: 登记原文件仍被其它档案登记引用而保留的数量（跨档共享同一路径）
+    originals_shared: int = 0
+    #: 登记原文件删除失败的数量（只记日志，不回滚登记删除）
+    originals_failed: int = 0
 
     @property
     def total(self) -> int:
         return self.note + self.files + self.links
+
+    @property
+    def disk_removed(self) -> int:
+        """本次从磁盘实际删除的文件总数（托管副本 + 登记原文件）。"""
+        return self.hosted + self.originals_removed
 
 
 @dataclass(frozen=True)
@@ -3113,11 +3126,68 @@ class PeriodArchiveStore:
             )
         return out, dup
 
-    def delete_archive(self, ts_code: str, end_date: str) -> DeleteResult:
-        """删除一份档案（级联删 3 表行）；**提交后**回收无引用的托管副本（原文件不动）。
+    def _remove_original_files(self, paths: Iterable[str]) -> tuple[int, int, int, int]:
+        """删除登记原文件（**永不抛**）：返回（已删 / 已缺失 / 跨档共享保留 / 失败）。
 
-        留痕（docs/45 P1-6）：删到 ≥1 行时，同事务写 1 条 ``delete``（``summary`` 用
-        **删除前**统计的文件/链接数）；托管副本数只进 ``log.info``，不写表。
+        同路径只处理一次；仍被其它 ``period_file`` 行引用的路径保留（跨档共享），
+        避免删一份档案把另一份档案的文件删没。仅删普通文件，不删目录。
+        """
+        cleaned: list[str] = []
+        seen: set[str] = set()
+        for raw in paths or ():
+            text = str(raw or "").strip()
+            if not text:
+                continue
+            norm = os.path.normcase(os.path.abspath(text))
+            if norm in seen:
+                continue
+            seen.add(norm)
+            cleaned.append(text)
+        if not cleaned:
+            return 0, 0, 0, 0
+        try:
+            with self._read() as conn:
+                remaining = {
+                    os.path.normcase(os.path.abspath(r["path"]))
+                    for r in conn.execute("SELECT path FROM period_file").fetchall()
+                    if str(r["path"] or "").strip()
+                }
+        except Exception:  # noqa: BLE001 —— 查引用失败时保守处理：全部视为共享不删
+            log.warning("删除档案：查询剩余文件引用失败，原文件一律保留", exc_info=True)
+            return 0, 0, len(cleaned), 0
+        removed = missing = shared = failed = 0
+        for text in cleaned:
+            norm = os.path.normcase(os.path.abspath(text))
+            if norm in remaining:
+                shared += 1
+                continue
+            try:
+                if not os.path.exists(text):
+                    missing += 1
+                    continue
+                if not os.path.isfile(text) or os.path.islink(text):
+                    failed += 1
+                    log.warning("拒绝删除非普通文件：%s", text)
+                    continue
+                os.remove(text)
+                removed += 1
+            except FileNotFoundError:
+                missing += 1
+            except OSError as exc:
+                failed += 1
+                log.warning("删除登记原文件失败 %s：%s", text, exc)
+        return removed, missing, shared, failed
+
+    def delete_archive(self, ts_code: str, end_date: str) -> DeleteResult:
+        """删除一份档案（级联删 3 表行 + 删除登记的磁盘文件）。
+
+        * 托管副本：提交后按引用计数回收无任何登记引用的副本（``hosted``）；
+        * 登记原文件（``period_file.path``，含托管条目的原始路径）：提交后删除；
+          仍被其它档案登记引用的路径保留（``originals_shared``）；文件本就不存在
+          计入 ``originals_missing``；删除失败只记日志计入 ``originals_failed``，
+          **不回滚**登记删除、不抛异常；
+        * 留痕（docs/45 P1-6）：删到 ≥1 行时，同事务写 1 条 ``delete``（``summary``
+          用**删除前**统计的文件/链接数）；磁盘删除结果只进 ``log.info``，不写表。
         """
         self.ensure_schema()
         code = str(ts_code or "").strip()
@@ -3127,15 +3197,14 @@ class PeriodArchiveStore:
         now = self._now()
         logged = 0
         rels: list[str] = []
+        paths: list[str] = []
         with self._tx() as conn:
-            rels = [
-                (r["hosted_rel"] or "")
-                for r in conn.execute(
-                    "SELECT DISTINCT hosted_rel FROM period_file "
-                    "WHERE ts_code=? AND end_date=? AND hosted_rel<>''",
-                    (code, end),
-                ).fetchall()
-            ]
+            file_rows = conn.execute(
+                "SELECT path, hosted_rel FROM period_file WHERE ts_code=? AND end_date=?",
+                (code, end),
+            ).fetchall()
+            rels = [str(r["hosted_rel"] or "") for r in file_rows if str(r["hosted_rel"] or "")]
+            paths = [str(r["path"] or "") for r in file_rows if str(r["path"] or "")]
             n_note = conn.execute(
                 "DELETE FROM period_note WHERE ts_code=? AND end_date=?", (code, end)
             ).rowcount
@@ -3163,15 +3232,22 @@ class PeriodArchiveStore:
                     now,
                 )
         hosted = self._reclaim_hosted(rels) if rels else 0
+        orig_removed, orig_missing, orig_shared, orig_failed = (
+            self._remove_original_files(paths) if paths else (0, 0, 0, 0)
+        )
         res = DeleteResult(
             note=max(0, n_note),
             files=max(0, n_file),
             links=max(0, n_link),
             hosted=hosted,
             logged=logged,
+            originals_removed=orig_removed,
+            originals_missing=orig_missing,
+            originals_shared=orig_shared,
+            originals_failed=orig_failed,
         )
         if res.total:
-            log.info("删除报告期档案 %s · %s · %s · 副本 %s", code, end, res, hosted)
+            log.info("删除报告期档案 %s · %s · %s · 磁盘删除 %s", code, end, res, res.disk_removed)
         if logged:
             log.info("留痕 %s 条 · %s · %s", logged, code, end)
         return res

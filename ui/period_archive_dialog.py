@@ -22,7 +22,7 @@ import dataclasses
 import os
 from typing import Any, Iterable
 
-from PySide6.QtCore import QAbstractTableModel, QModelIndex, Qt, QUrl
+from PySide6.QtCore import QAbstractTableModel, QModelIndex, Qt, QThread, QUrl
 from PySide6.QtGui import QColor, QDesktopServices, QKeySequence, QShortcut
 from PySide6.QtWidgets import (
     QAbstractItemView,
@@ -50,6 +50,8 @@ from PySide6.QtWidgets import (
 
 from core import report_period as rp
 from core.applog import get_logger
+from core.period_import import ImportBundle, clip_text
+from ui.period_import_worker import PeriodImportWorker
 from core.period_archive import (
     CONCLUSION_UNCHECKED,
     CONCLUSIONS,
@@ -781,6 +783,8 @@ class ArchiveDialog(QDialog):
         ts_code: str = "",
         stocks: list[StockOption] | None = None,
         parent: QWidget | None = None,
+        *,
+        import_poster: Any = None,
     ) -> None:
         super().__init__(parent)
         self._store = store
@@ -810,11 +814,24 @@ class ArchiveDialog(QDialog):
         self._baseline: tuple = ()
         #: 本次会话新建的托管副本（相对路径）；保存 / 放弃 / 失败时按引用计数回收
         self._session_copies: list[str] = []
+        # ---- 结构化导入（Tushare；只在新建时可用，后台线程抓取） ----
+        self._import_poster = import_poster
+        self._import_worker: PeriodImportWorker | None = None
+        self._import_thread: QThread | None = None
+        self._import_running = False
+        self._import_cancel_requested = False
+        self._close_after_import = False
+        self._last_bundle: ImportBundle | None = None
+        #: 上一次自动写入的备注 / 要点（再次导入时若用户未改动则覆盖，改过则追加）
+        self._auto_memo = ""
+        self._auto_thesis = ""
+        self.last_import_stats: dict[str, Any] = {}
 
         # 880×700：加「研报要点」输入区（78px + 标签行）后保持与 B1 前等量的可见高度
         # （内容仍在 QScrollArea 内，小屏可滚动）
         self.resize(880, 700)
         self._build_ui()
+        self._apply_import_ui()
         # P1-10：粘贴分享文案 → 归一为首个链接（不读剪贴板，只看文本变化；信号在
         # lb_hint 建好之后连接，保证槽里可以安全用 _hint / _warn）
         self.ed_url.textChanged.connect(self._on_url_text_changed)
@@ -895,6 +912,34 @@ class ArchiveDialog(QDialog):
         cv.setSpacing(10)
         scroll.setWidget(content)
         root.addWidget(scroll, 1)
+
+        # 结构化导入（Tushare）：仅新建档案时可用；点击后后台抓取并排版展示
+        import_head = QHBoxLayout()
+        import_head.setSpacing(8)
+        lb_import = QLabel("结构化导入")
+        lb_import.setObjectName("fieldLabel")
+        lb_import.setFixedWidth(64)
+        import_head.addWidget(lb_import)
+        self.btn_import = QPushButton("自动导入结构化信息")
+        self.btn_import.setToolTip(
+            "从 Tushare 抓取披露日程 / 财务指标 / 利润表 / 资产负债表 / 现金流量表 / 分红 /\n"
+            "盈利预测 / 公告 / 研报 / 机构调研 / 股东户数 / 十大股东（只读请求，不写库）；\n"
+            "无权限或失败的来源自动跳过并标注，结果先预览再写入 备注 / 研报要点 / 链接"
+        )
+        self.btn_import.clicked.connect(self._on_import_clicked)
+        import_head.addWidget(self.btn_import)
+        self.lb_import_status = QLabel("尚未导入")
+        self.lb_import_status.setObjectName("hint")
+        self.lb_import_status.setSizePolicy(QSizePolicy.Ignored, QSizePolicy.Preferred)
+        self.lb_import_status.setMinimumWidth(1)
+        import_head.addWidget(self.lb_import_status, 1)
+        cv.addLayout(import_head)
+        self.ed_import_preview = QPlainTextEdit()
+        self.ed_import_preview.setReadOnly(True)
+        self.ed_import_preview.setFixedHeight(150)
+        self.ed_import_preview.setPlaceholderText("导入结果预览（按来源分节：状态 / 数据行）")
+        self.ed_import_preview.setVisible(False)
+        cv.addWidget(self.ed_import_preview)
 
         # 核对结论
         row_c = QHBoxLayout()
@@ -1214,6 +1259,7 @@ class ArchiveDialog(QDialog):
             self._set_stock_display(ts_code, detail.name or self._store.stock_name(ts_code))
             self.cb_stock.setEnabled(False)
             self._clear_url_input()
+            self._apply_import_ui()
             self._refresh_all()
             self._baseline = self._state_key()
             self._set_window_title()
@@ -1888,8 +1934,283 @@ class ArchiveDialog(QDialog):
         self._hint(f"已从待保存列表移除链接：{entry.title or entry.url}（保存后生效）")
         return True
 
+    # ---------------- 结构化导入（Tushare；仅新建可用） ----------------
+    def _apply_import_ui(self) -> None:
+        """导入按钮三态：新建空闲「自动导入…」/ 运行中「取消导入」/ 编辑态禁用。"""
+        if not hasattr(self, "btn_import"):
+            return
+        if self._import_running:
+            if self._import_cancel_requested:
+                self.btn_import.setText("取消中…")
+                self.btn_import.setEnabled(False)
+            else:
+                self.btn_import.setText("取消导入")
+                self.btn_import.setEnabled(True)
+            self.btn_import.setToolTip("正在抓取结构化信息：点击请求取消（结果不写入）")
+            return
+        self.btn_import.setText("自动导入结构化信息")
+        if self._edit_mode:
+            self.btn_import.setEnabled(False)
+            self.btn_import.setToolTip("自动导入只在新建档案时可用（编辑已有档案请手工补充）")
+        else:
+            self.btn_import.setEnabled(True)
+            self.btn_import.setToolTip(
+                "从 Tushare 抓取披露日程 / 财务指标 / 利润表 / 资产负债表 / 现金流量表 / 分红 /\n"
+                "盈利预测 / 公告 / 研报 / 机构调研 / 股东户数 / 十大股东（只读请求，不写库）；\n"
+                "无权限或失败的来源自动跳过并标注，结果先预览再写入 备注 / 研报要点 / 链接"
+            )
+
+    def _import_callback_is_current(self) -> bool:
+        try:
+            sender = self.sender()
+        except Exception:  # noqa: BLE001
+            sender = None
+        if sender is None:
+            return True
+        return sender is self._import_worker
+
+    def _on_import_clicked(self) -> bool:
+        if self._import_running:
+            if self._import_cancel_requested:
+                return False
+            self._import_cancel_requested = True
+            worker = self._import_worker
+            if worker is not None:
+                try:
+                    worker.cancel()
+                except Exception:  # noqa: BLE001
+                    pass
+            self._apply_import_ui()
+            self._hint("正在取消导入…")
+            return False
+        if self._edit_mode:
+            self._hint("自动导入只在新建档案时可用")
+            return False
+        code = self._code_from_combo()
+        if not code:
+            self._error("请先选择股票（输入代码或名称片段后从候选选择）")
+            return False
+        return self.start_import(code)
+
+    def start_import(self, code: str = "") -> bool:
+        """启动后台结构化导入（``code`` 为空则取当前股票框）。"""
+        if self._import_running:
+            return False
+        if self._edit_mode:
+            self._hint("自动导入只在新建档案时可用")
+            return False
+        code = str(code or "").strip() or self._code_from_combo()
+        if not code:
+            self._error("请先选择股票（输入代码或名称片段后从候选选择）")
+            return False
+        self._import_running = True
+        self._import_cancel_requested = False
+        self._close_after_import = False
+        self._apply_import_ui()
+        self.lb_import_status.setText(f"正在导入 {code} · {self.end_date}…")
+        worker = PeriodImportWorker(code, self.end_date, poster=self._import_poster)
+        thread = QThread(self)
+        worker.moveToThread(thread)
+        thread.started.connect(worker.run)
+        worker.progress.connect(self._on_import_progress)
+        worker.done.connect(self._on_import_done)
+        worker.failed.connect(self._on_import_failed)
+        worker.done.connect(thread.quit)
+        worker.failed.connect(thread.quit)
+        thread.finished.connect(self._on_import_thread_finished)
+        self._import_worker = worker
+        self._import_thread = thread
+        thread.start()
+        log.info("开始结构化导入 · %s · %s", code, self.end_date)
+        return True
+
+    def _on_import_progress(self, payload) -> None:
+        if not self._import_callback_is_current():
+            return
+        if isinstance(payload, dict):
+            text = str(payload.get("text") or "")
+        else:
+            text = str(payload or "")
+        if text:
+            self.lb_import_status.setText(clip(text, 70))
+            self.lb_import_status.setToolTip(text)
+        if self._import_cancel_requested:
+            self.lb_import_status.setText("正在取消导入…")
+
+    def _on_import_done(self, bundle) -> None:
+        if not self._import_callback_is_current():
+            return
+        self._import_running = False
+        self._import_cancel_requested = False
+        self._apply_import_ui()
+        if self._close_after_import:
+            self._finish_close_after_import()
+            return
+        if not isinstance(bundle, ImportBundle):
+            self._error("导入结果无效")
+            return
+        self.apply_import(bundle)
+
+    def _on_import_failed(self, payload) -> None:
+        if not self._import_callback_is_current():
+            return
+        self._import_running = False
+        code = ""
+        msg = ""
+        if isinstance(payload, dict):
+            code = str(payload.get("code") or "")
+            msg = str(payload.get("message") or "")
+        else:
+            msg = str(payload or "")
+        self._apply_import_ui()
+        if self._close_after_import:
+            self._finish_close_after_import()
+            return
+        if code == "E04":
+            text = msg or "已取消导入"
+            self.lb_import_status.setText(text)
+            self._hint(text)
+        else:
+            text = f"导入失败 · {msg or '未知错误'}"
+            self.lb_import_status.setText(clip(text, 70))
+            self.lb_import_status.setToolTip(text)
+            self._error(text)
+        self._import_cancel_requested = False
+
+    def _on_import_thread_finished(self) -> None:
+        thread = self.sender()
+        if thread is not self._import_thread:
+            return
+        worker = self._import_worker
+        self._import_thread = None
+        self._import_worker = None
+        try:
+            if worker is not None:
+                worker.deleteLater()
+            if thread is not None:
+                thread.deleteLater()
+        except Exception:  # noqa: BLE001
+            pass
+
+    def apply_import(self, bundle: ImportBundle) -> dict[str, Any]:
+        """把导入结果排版展示并写入表单（备注 / 研报要点 / 链接）。
+
+        * 备注 / 要点：表单为空或与上次自动写入内容相同时覆盖，否则追加（超长截断）；
+        * 链接：按 URL 去重后追加到待保存链接列表；
+        * 只改表单，不落库（点【保存】才写入）。
+        """
+        self._last_bundle = bundle
+        self.ed_import_preview.setPlainText(bundle.render())
+        self.ed_import_preview.setVisible(True)
+        added_links = 0
+        for link in bundle.links:
+            if any(l.url == link.url for l in self.links):
+                continue
+            try:
+                clean = validate_url(link.url)
+                clean_pub = clean_pub_date(link.pub_date)
+                clean_note_text = clean_note(link.note)
+                title_text = clean_title(
+                    link.title, field_label="链接标题", default=default_link_title(clean)
+                )
+            except PeriodArchiveError:
+                continue
+            if any(l.url == clean for l in self.links):
+                continue
+            link_type = link.link_type if link.link_type in LINK_TYPE_TEXT else "other"
+            self.links.append(
+                PeriodLink(
+                    url=clean,
+                    title=title_text,
+                    link_type=link_type,
+                    pub_date=clean_pub,
+                    note=clean_note_text,
+                )
+            )
+            added_links += 1
+        if added_links:
+            self._refresh_links()
+        memo_written = False
+        if bundle.memo:
+            cur = self.ed_memo.toPlainText().strip()
+            if not cur or cur == self._auto_memo.strip():
+                new_memo = clip_text(bundle.memo, MAX_MEMO)
+            else:
+                new_memo = clip_text(cur.rstrip() + "\n\n" + bundle.memo, MAX_MEMO)
+            self.ed_memo.setPlainText(new_memo)
+            self._auto_memo = bundle.memo
+            memo_written = True
+        thesis_written = False
+        if bundle.thesis:
+            cur_th = self.ed_thesis.toPlainText().strip()
+            if not cur_th or cur_th == self._auto_thesis.strip():
+                new_thesis = clip_text(bundle.thesis, MAX_THESIS)
+            else:
+                new_thesis = clip_text(cur_th.rstrip() + "\n\n" + bundle.thesis, MAX_THESIS)
+            self.ed_thesis.setPlainText(new_thesis)
+            self._auto_thesis = bundle.thesis
+            thesis_written = True
+        if added_links or memo_written or thesis_written:
+            self._on_changed()
+        writes: list[str] = []
+        if memo_written:
+            writes.append("备注")
+        if thesis_written:
+            writes.append("要点")
+        if added_links:
+            writes.append(f"链接 {added_links}")
+        stats = {
+            "memo_written": memo_written,
+            "thesis_written": thesis_written,
+            "links_added": added_links,
+            "ok": bundle.ok_count,
+            "empty": bundle.empty_count,
+            "denied": bundle.denied_count,
+            "error": bundle.error_count,
+            "summary": bundle.summary_text(),
+        }
+        self.last_import_stats = stats
+        head = f"导入完成：{bundle.summary_text()}"
+        if writes:
+            msg = f"{head}；已写入 {' / '.join(writes)}（保存后生效）"
+        else:
+            msg = f"{head}；无可写入内容"
+        self.lb_import_status.setText(clip(msg, 70))
+        self.lb_import_status.setToolTip(msg)
+        if bundle.denied_count or bundle.error_count:
+            self._warn(msg)
+        elif writes:
+            self._hint(msg)
+        else:
+            self._warn(msg)
+        return stats
+
+    def _request_close_after_import(self) -> None:
+        if self._close_after_import:
+            return
+        self._close_after_import = True
+        self._import_cancel_requested = True
+        worker = self._import_worker
+        if worker is not None:
+            try:
+                worker.cancel()
+            except Exception:  # noqa: BLE001
+                pass
+        self._apply_import_ui()
+        self._hint("正在取消导入，完成后关闭…")
+
+    def _finish_close_after_import(self) -> None:
+        self._close_after_import = False
+        self._import_cancel_requested = False
+        self._force_close = True
+        self._reclaim_session_copies(set())
+        super().reject()
+
     # ---------------- 保存 / 取消 ----------------
     def save(self) -> bool:
+        if self._import_running:
+            self._error("正在导入结构化信息，请等待完成或先取消导入")
+            return False
         code = self._code_from_combo() if not self._edit_mode else self.ts_code
         if not code:
             self._error("请先选择股票（输入代码或名称片段后从候选选择）")
@@ -1950,6 +2271,9 @@ class ArchiveDialog(QDialog):
         return "有未保存的修改，确定放弃并关闭？"
 
     def reject(self) -> None:  # noqa: D401
+        if self._import_running:
+            self._request_close_after_import()
+            return
         if not self._force_close and self.is_dirty():
             ans = QMessageBox.question(
                 self,
@@ -1965,6 +2289,10 @@ class ArchiveDialog(QDialog):
         super().reject()
 
     def closeEvent(self, event) -> None:  # noqa: N802
+        if self._import_running:
+            self._request_close_after_import()
+            event.ignore()
+            return
         if not self._force_close and self.is_dirty():
             ans = QMessageBox.question(
                 self,

@@ -7498,18 +7498,20 @@ def main() -> int:
         [a.ts_code for a in pa_store.archives("2026-09-30", keyword="调研公告")]),
         (["600519"], ["600519"]))
 
+    pa_del_file = _pa_file("删除样本.txt", b"del-sample")
     pa_r3 = pa_store.save_archive(
         "000001", "2026-09-30", conclusion="revised", memo="待核对",
-        files=[{"path": pa_f1}, {"path": pa_f1}],
+        files=[{"path": pa_del_file}, {"path": pa_del_file}],
         links=[{"url": "https://example.com/x"}, {"url": "https://example.com/x"}])
     check("报告期档案·同股同期重复文件/链接去重计数",
           (pa_r3.files, pa_r3.skipped_files, pa_r3.links, pa_r3.skipped_links), (1, 1, 1, 1))
     pa_del = pa_store.delete_archive("000001", "2026-09-30")
-    check("报告期档案·删除档案级联 3 表",
-          (pa_del.note, pa_del.files, pa_del.links, pa_del.total), (1, 1, 1, 3))
-    check("报告期档案·删除只删登记不删磁盘文件",
-          (os.path.exists(pa_f1), pa_store.archive("000001", "2026-09-30"),
-           pa_store.delete_archive("000001", "2026-09-30").total), (True, None, 0))
+    check("报告期档案·删除档案级联 3 表并删磁盘原文件",
+          (pa_del.note, pa_del.files, pa_del.links, pa_del.total,
+           pa_del.originals_removed, pa_del.disk_removed), (1, 1, 1, 3, 1, 1))
+    check("报告期档案·删除档案后磁盘文件与登记一并消失",
+          (os.path.exists(pa_del_file), pa_store.archive("000001", "2026-09-30"),
+           pa_store.delete_archive("000001", "2026-09-30").total), (False, None, 0))
 
     pa_det = pa_store.archive("600519", "2026-09-30")
     check("报告期档案·移除单个文件登记", (
@@ -7698,10 +7700,10 @@ def main() -> int:
               ((True, "2026-09-30"), (True, "600519")))
 
     pa_page.select_archive("000858")
-    check("报告期管理页·删除档案（只删登记）", (
+    check("报告期管理页·删除档案（无文件登记）", (
         pa_page.delete_archive(), pa_page.lb_hint.text(),
         pa_store.archive("000858", "2026-09-30"), len(pa_page._archives)),
-        (True, "已删除 000858 · 2026-09-30 的档案（只删登记，不删磁盘文件；共 1 条记录）",
+        (True, "已删除 000858 · 2026-09-30 的档案（无文件登记；共 1 条记录）",
          None, 1))
 
     pa_page.select_period("2026-06-30")
@@ -8299,10 +8301,11 @@ def main() -> int:
     _g5_del1 = _a2_store.delete_archive("600519", "2026-09-30")
     check("A组·回收·delete_archive 返回 hosted=1 且 total=note+files",
           (_g5_del1.note, _g5_del1.files, _g5_del1.hosted, _g5_del1.total), (1, 1, 1, 2))
-    check("A组·回收·删除后副本已删/原文件仍在/行清零",
+    check("A组·回收·删除后副本与原文件同删/行清零",
           (_g5_copy1.exists(), os.path.exists(_g5_a),
            _a2_store.archive("600519", "2026-09-30"),
-           _a2_store.hosted_count("600519", "2026-09-30")), (False, True, None, 0))
+           _a2_store.hosted_count("600519", "2026-09-30")), (False, False, None, 0))
+    _g5_a = _a2_file("g5_a.pdf", b"%PDF-1.4 g5-a")
     _g5_ent2a, _g5_h2 = _a2_hosted_entry(_g5_b, "600519", "2026-09-30", "q3", "共享样本")
     _g5_ent2b = dataclasses.replace(
         pa_mod.make_file_entry(_g5_b), storage="hosted", hosted_rel=_g5_h2.hosted_rel,
@@ -8321,8 +8324,9 @@ def main() -> int:
     check("A组·回收·两档引用同一 rel→删其一不删副本",
           (_g5_del_a.hosted, _g5_ref_after_a, _g5_copy2.exists()), (0, 1, True))
     _g5_del_b = _a2_store.delete_archive("000858", "2026-09-30")
-    check("A组·回收·删其二才回收副本且原文件永在",
-          (_g5_del_b.hosted, _g5_copy2.exists(), os.path.exists(_g5_b)), (1, False, True))
+    check("A组·回收·删其二才回收副本且原文件同删（跨档共享期保留、最后引用删除）",
+          (_g5_del_b.hosted, _g5_copy2.exists(), os.path.exists(_g5_b)), (1, False, False))
+    _g5_b = _a2_file("g5_b.pdf", b"%PDF-1.4 g5-b")
     _g5_ent3, _g5_h3 = _a2_hosted_entry(_g5_c, "600519", "2026-09-30", "q3", "保留样本")
     _a2_store.save_archive("600519", "2026-09-30", conclusion="ok", files=[_g5_ent3])
     _g5_added_at = _a2_store.archive("600519", "2026-09-30").files[0].added_at
@@ -8351,8 +8355,10 @@ def main() -> int:
           (_g5_rm1, _g5_rm2, _g5_copy4.exists(), os.path.exists(_g5_a)), (True, False, False, True))
     _a2_store.save_archive("000858", "2026-09-30", conclusion="doubt", files=[{"path": _g5_b}])
     _g5_del_l = _a2_store.delete_archive("000858", "2026-09-30")
-    check("A组·回收·linked 档案删除不碰原文件",
-          (_g5_del_l.files, _g5_del_l.hosted, os.path.exists(_g5_b)), (1, 0, True))
+    check("A组·回收·linked 档案删除同删原文件",
+          (_g5_del_l.files, _g5_del_l.hosted, _g5_del_l.originals_removed,
+           os.path.exists(_g5_b)), (1, 0, 1, False))
+    _g5_b = _a2_file("g5_b.pdf", b"%PDF-1.4 g5-b")
     _g5_ext = _a2_file("external.pdf", b"external")
     check("A组·unlink_hosted·越界/盘符/不存在一律 False 且不删外部文件",
           (_a2_store.unlink_hosted("../selfcheck_periods_a_files/external.pdf"),
@@ -8873,16 +8879,16 @@ def main() -> int:
     _a2_page.select_archive("600519")
     _a2_del_ok, _a2_del_calls = _a2_ask(_FakeMB.Yes, _a2_page.delete_archive)
     _a2_p7 = ("删除 600519 贵州茅台 在 2026-12-31 的档案：文件 1（其中托管 1）· 链接 0 · "
-              "备注 无？\n将同时删除 1 份托管副本（位于 data/report_files/，原文件不受影响）；"
-              "其余只删登记，不删磁盘文件。此操作不可撤销")
+              "备注 无？\n将同时删除登记的磁盘文件：原文件 1 个 + 托管副本 1 份"
+              "（位于 data/report_files/）；被其它档案共用引用的文件保留。此操作不可撤销")
     check("A组·页面删除·P7 含托管确认文案与默认按钮",
           (_a2_del_ok, _a2_del_calls[0][0], _a2_del_calls[0][1]),
           (True, "删除档案", _a2_p7))
-    check("A组·页面删除·P8 含托管回执与副本回收",
+    check("A组·页面删除·P8 含托管回执与磁盘文件同删",
           (_a2_page.lb_hint.text(), _a2_del_copy.exists(), os.path.exists(_a2_del_src),
            _a2_store.archive("600519", "2026-12-31")),
-          ("已删除 600519 · 2026-12-31 的档案（只删登记，不删磁盘文件；"
-           "含托管副本 1 份已删；共 2 条记录）", False, True, None))
+          ("已删除 600519 · 2026-12-31 的档案（磁盘文件已删 2 份：原文件 1 + 托管副本 1；"
+           "共 2 条记录）", False, False, None))
     _a2_rm_src = _a2_file("rm_hosted.pdf", b"%PDF-1.4 rm-hosted")
     _a2_rm_hc = _a2_store.host_file(
         _a2_rm_src, "000858", "2026-12-31", doc_type="annual", title="移除样本", ext="pdf")
@@ -14982,6 +14988,403 @@ def main() -> int:
           (["2026-06-30", "2026-09-30"], 2))
 
     _hpage.deleteLater()
+
+    # ============ 结构化导入 / 批量建档 / 删除档案同删磁盘文件（离线注入假 poster） ============
+    import core.period_import as pi_mod
+    import ui.period_batch_dialog as pbd_mod
+    import ui.period_import_worker as piw_mod
+    from datetime import date as _pi_date
+
+    _pi_today = _pi_date(2026, 12, 20)
+    _pi_calls: list[tuple[str, dict]] = []
+    _pi_mb: dict = {"calls": [], "yes": True}
+
+    class _PiMB:
+        """本段专用确认框替身（避开后文同名 _FakeMB 覆盖）。"""
+
+        Yes = QMessageBox.Yes
+        No = QMessageBox.No
+        Ok = QMessageBox.Ok
+
+        @staticmethod
+        def question(_parent, title="", body="", buttons=None, default=None):
+            _pi_mb["calls"].append((title, body, buttons, default))
+            return QMessageBox.Yes if _pi_mb["yes"] else QMessageBox.No
+
+        @staticmethod
+        def warning(*_a, **_k):
+            return QMessageBox.Ok
+
+        @staticmethod
+        def information(*_a, **_k):
+            return QMessageBox.Ok
+
+    def _pi_ask(yes, fn, *args, **kwargs):
+        _pi_mb["calls"] = []
+        _pi_mb["yes"] = bool(yes)
+        orig_page = periods_page_mod.QMessageBox
+        orig_dlg = pa_dlg_mod.QMessageBox
+        periods_page_mod.QMessageBox = _PiMB
+        pa_dlg_mod.QMessageBox = _PiMB
+        try:
+            res = fn(*args, **kwargs)
+        finally:
+            periods_page_mod.QMessageBox = orig_page
+            pa_dlg_mod.QMessageBox = orig_dlg
+        return res, list(_pi_mb["calls"])
+
+    def _pi_fake(api, params, _calls=_pi_calls):
+        _calls.append((api, params))
+        if api == "disclosure_date":
+            return [{"ts_code": "600519.SH", "ann_date": "20261031", "end_date": "20260930",
+                     "pre_date": "20261023", "actual_date": "20261031", "modify_date": None}]
+        if api == "fina_indicator":
+            return [{"ann_date": "20261031", "end_date": "20260930", "eps": 51.53,
+                     "roe": 24.995, "grossprofit_margin": 91.18, "netprofit_yoy": 12.3,
+                     "debt_to_assets": 12.3}]
+        if api == "income":
+            return [{"ann_date": "20261031", "end_date": "20260930",
+                     "total_revenue": 130971000000.0, "revenue": 130000000000.0,
+                     "operate_profit": 90000000000.0, "n_income_attr_p": 65000000000.0,
+                     "rd_exp": 100000000.0}]
+        if api == "balancesheet":
+            return [{"ann_date": "20261031", "end_date": "20260930",
+                     "total_assets": 300000000000.0, "total_liab": 50000000000.0,
+                     "total_hldr_eqy_exc_min_int": 250000000000.0,
+                     "money_cap": 200000000000.0}]
+        if api == "cashflow":
+            return [{"ann_date": "20261031", "end_date": "20260930",
+                     "n_cashflow_act": 50000000000.0, "free_cashflow": 40000000000.0}]
+        if api == "dividend":
+            return [{"end_date": "20260930", "ann_date": "20261031", "div_proc": "实施",
+                     "cash_div_tax": 25.0, "stk_div": 0.0, "ex_date": "20261220"}]
+        if api == "report_rc":
+            return [{"report_date": "20261031", "org_name": "示例证券",
+                     "report_title": "三季报点评", "rating": "买入", "tp": 1800.0,
+                     "eps": 55.0, "pe": 25.0, "np": 70000000000.0}]
+        if api == "anns_d":
+            return [{"ann_date": "20261031", "title": "2026年第三季度报告",
+                     "url": "https://example.com/ann/1.pdf"},
+                    {"ann_date": "20261031", "title": "关于会计政策变更的公告",
+                     "url": "https://example.com/ann/2.pdf"}]
+        if api == "research_report":
+            return [{"trade_date": "20261101", "title": "贵州茅台三季报点评",
+                     "report_type": "点评", "author": "张三", "inst_csname": "示例证券",
+                     "url": "https://example.com/rr/1.pdf"}]
+        if api == "stk_surv":
+            return [{"surv_date": "20261020", "rece_mode": "电话会议", "rece_org": "机构调研"}]
+        if api == "stk_holdernumber":
+            return [{"end_date": "20260930", "holder_num": 200000}]
+        if api == "top10_holders":
+            return [{"end_date": "20260930", "holder_name": "中国贵州茅台酒厂", "hold_ratio": 54.07},
+                    {"end_date": "20260930", "holder_name": "香港中央结算", "hold_ratio": 7.2}]
+        if api == "top10_floatholders":
+            return [{"end_date": "20260930", "holder_name": "中国贵州茅台酒厂", "hold_ratio": 54.07}]
+        return []
+
+    _pi_b = pi_mod.fetch_period_info("600519.SH", "2026-09-30", poster=_pi_fake, today=_pi_today)
+    check("结构化导入·13 个来源逐源解析（全部成功）",
+          (len(_pi_b.results), _pi_b.ok_count, _pi_b.empty_count, _pi_b.denied_count,
+           _pi_b.error_count, _pi_b.ts_code, _pi_b.end_date),
+          (13, 13, 0, 0, 0, "600519", "2026-09-30"))
+    check("结构化导入·公告/研报链接类型、标题、日期与去重",
+          (len(_pi_b.links), [(l.link_type, l.title, l.pub_date) for l in _pi_b.links]),
+          (3, [("announcement", "2026年第三季度报告", "2026-10-31"),
+               ("announcement", "关于会计政策变更的公告", "2026-10-31"),
+               ("research", "贵州茅台三季报点评", "2026-11-01")]))
+    check("结构化导入·备注（披露/财务/三表/分红/股东）与研报要点分段排版",
+          ("【披露日程】" in _pi_b.memo and "实际披露 2026-10-31" in _pi_b.memo
+           and "EPS(元) 51.53" in _pi_b.memo and "营业总收入 1,309.71 亿" in _pi_b.memo
+           and "总资产 3,000.00 亿" in _pi_b.memo and "经营现金流净额 500.00 亿" in _pi_b.memo
+           and "现金分红(税前) 25.0000" in _pi_b.memo and "股东户数 200,000" in _pi_b.memo
+           and "【盈利预测（券商）】" in _pi_b.thesis and "评级 买入" in _pi_b.thesis
+           and "目标价 1,800.00" in _pi_b.thesis and "《贵州茅台三季报点评》" in _pi_b.thesis
+           and len(_pi_b.memo) <= pa_mod.MAX_MEMO and len(_pi_b.thesis) <= pa_mod.MAX_THESIS,
+           _pi_b.render().startswith("结构化导入 · 600519 · 2026-09-30"),
+           "【公告｜anns_d】成功（2 行）" in _pi_b.render(),
+           "【财务指标｜fina_indicator】成功（1 行）" in _pi_b.render()),
+          (True, True, True, True))
+    _pi_params = dict(_pi_calls)
+    check("结构化导入·请求参数（Tushare 代码后缀/报告期紧凑/时间窗口）",
+          (_pi_params.get("top10_holders"), _pi_params.get("disclosure_date"),
+           _pi_params.get("fina_indicator"),
+           (_pi_params.get("anns_d") or {}).get("start_date"),
+           (_pi_params.get("anns_d") or {}).get("end_date"),
+           (_pi_params.get("anns_d") or {}).get("ts_code")),
+          ({"ts_code": "600519.SH", "period": "20260930"},
+           {"ts_code": "600519.SH", "end_date": "20260930"},
+           {"ts_code": "600519.SH", "end_date": "20260930"},
+           "20260915", "20261220", "600519.SH"))
+
+    def _pi_deny(api, params):
+        if api in ("anns_d", "research_report"):
+            raise pi_mod.TushareDenied("抱歉，您没有访问该接口的权限", code="40203")
+        if api == "income":
+            raise pi_mod.PeriodImportError("网络请求失败：timeout")
+        if api == "disclosure_date":
+            return [{"ann_date": "20261031", "end_date": "20260930", "actual_date": "20261031"}]
+        return []
+
+    _pi_b2 = pi_mod.fetch_period_info("600519", "2026-09-30", poster=_pi_deny, today=_pi_today)
+    check("结构化导入·无权限/失败单源降级不中断（denied=2 error=1 链接 0）",
+          (_pi_b2.ok_count, _pi_b2.empty_count, _pi_b2.denied_count, _pi_b2.error_count,
+           len(_pi_b2.links), _pi_b2.summary_text(),
+           "无权限" in _pi_b2.render(), "【公告】" not in _pi_b2.memo,
+           "【披露日程】" in _pi_b2.memo),
+          (1, 9, 2, 1, 0, "成功 1 · 无数据 9 · 无权限 2 · 失败 1 · 链接 0 条",
+           True, True, True))
+
+    def _pi_cancel_name():
+        try:
+            pi_mod.fetch_period_info("600519", "2026-09-30", poster=_pi_fake,
+                                     should_cancel=lambda: True, today=_pi_today)
+        except pi_mod.PeriodImportCancelled:
+            return "cancelled"
+        return "none"
+
+    check("结构化导入·取消抛 PeriodImportCancelled", _pi_cancel_name(), "cancelled")
+    check("结构化导入·代码归一/后缀换算/超长截断",
+          (pi_mod.normalize_ts_code("600519"), pi_mod.normalize_ts_code("600519.SH"),
+           pi_mod.normalize_ts_code("sh600519"), pi_mod.normalize_ts_code("600519.SZ"),
+           pi_mod.normalize_ts_code("510300"), pi_mod.to_tushare_code("600519"),
+           len(pi_mod.clip_text("x" * 3000, 200)) == 200,
+           pi_mod.clip_text("x" * 3000, 200).endswith("…（已截断）")),
+          ("600519", "600519", "600519", "", "", "600519.SH", True, True))
+
+    _pi_parse = pi_mod.parse_code_csv(
+        "\ufeff代码,名称\n600519,贵州茅台\n000858.SZ\nsh600519\n300750\n\n510300\n")
+    check("批量建档·CSV 解析（表头/后缀推断/重复/无效行/空行）",
+          ([e.ts_code for e in _pi_parse.entries],
+           [e.raw for e in _pi_parse.errors], _pi_parse.duplicates,
+           _pi_parse.total_rows, _pi_parse.header_skipped),
+          (["600519", "000858", "300750"], ["510300"], 1, 5, True))
+    _pi_parse2 = pi_mod.parse_code_csv(
+        pi_mod.decode_csv_bytes("股票代码，备注\n000858，测试\n".encode("gbk")))
+    check("批量建档·GBK 编码与全角逗号清单可读",
+          ([e.ts_code for e in _pi_parse2.entries], _pi_parse2.header_skipped),
+          (["000858"], True))
+
+    # ---- 弹窗：自动导入 / 预览排版 / 写入表单 / 去重 / 追回 / 保存 ----
+    _a2_wipe()
+    _pi_dlg = pa_dlg_mod.ArchiveDialog(_a2_store, "2026-09-30", import_poster=_pi_fake)
+    _pi_dlg.cb_stock.setCurrentIndex(_pi_dlg.cb_stock.findData("600519"))
+    check("结构化导入·新建态按钮可用与文案",
+          (_pi_dlg.btn_import.isEnabled(), _pi_dlg.btn_import.text(),
+           _pi_dlg._code_from_combo()),
+          (True, "自动导入结构化信息", "600519"))
+    _pi_b3 = pi_mod.fetch_period_info("600519", "2026-09-30", poster=_pi_fake, today=_pi_today)
+    _pi_st1 = _pi_dlg.apply_import(_pi_b3)
+    check("结构化导入·写入备注/要点/链接并展示预览",
+          (_pi_st1["memo_written"], _pi_st1["thesis_written"], _pi_st1["links_added"],
+           len(_pi_dlg.links), "【披露日程】" in _pi_dlg.ed_memo.toPlainText(),
+           "【盈利预测（券商）】" in _pi_dlg.ed_thesis.toPlainText(),
+           "结构化导入 · 600519 · 2026-09-30" in _pi_dlg.ed_import_preview.toPlainText(),
+           _pi_dlg.is_dirty(), _pi_dlg.ed_memo.toPlainText() == _pi_b3.memo),
+          (True, True, 3, 3, True, True, True, True, True))
+    _pi_st2 = _pi_dlg.apply_import(_pi_b3)
+    check("结构化导入·重复导入链接去重、备注/要点覆盖不叠加",
+          (_pi_st2["links_added"], len(_pi_dlg.links),
+           _pi_dlg.ed_memo.toPlainText() == _pi_b3.memo,
+           _pi_dlg.ed_thesis.toPlainText() == _pi_b3.thesis),
+          (0, 3, True, True))
+    _pi_dlg.ed_memo.setPlainText("手工备注")
+    _pi_dlg.apply_import(_pi_b3)
+    check("结构化导入·手工改过备注后再次导入改为追加（不超上限）",
+          (_pi_dlg.ed_memo.toPlainText().startswith("手工备注\n\n【披露日程】"),
+           len(_pi_dlg.ed_memo.toPlainText()) <= pa_mod.MAX_MEMO,
+           _pi_dlg.ed_thesis.toPlainText() == _pi_b3.thesis),
+          (True, True, True))
+    _pi_dlg.ed_memo.setPlainText(_pi_b3.memo)
+    _pi_saved = _pi_dlg.save()
+    _pi_det = _a2_store.archive("600519", "2026-09-30")
+    check("结构化导入·保存落库（备注/要点/3 链接）",
+          (_pi_saved, _pi_det is not None,
+           (_pi_det.memo if _pi_det else "") == _pi_b3.memo,
+           (_pi_det.thesis if _pi_det else "") == _pi_b3.thesis,
+           [(l.link_type, l.url) for l in (_pi_det.links if _pi_det else [])]),
+          (True, True, True, True,
+           [("announcement", "https://example.com/ann/1.pdf"),
+            ("announcement", "https://example.com/ann/2.pdf"),
+            ("research", "https://example.com/rr/1.pdf")]))
+    _pi_worker = piw_mod.PeriodImportWorker("600519", "2026-09-30", poster=_pi_fake)
+    _pi_wres: list = []
+    _pi_worker.done.connect(lambda b: _pi_wres.append(b))
+    _pi_worker.run()
+    check("结构化导入·worker 同步执行返回 bundle",
+          (len(_pi_wres), _pi_wres[0].ok_count if _pi_wres else -1), (1, 13))
+    _pi_dlg_edit = pa_dlg_mod.ArchiveDialog(_a2_store, "2026-09-30", ts_code="600519")
+    check("结构化导入·编辑态按钮禁用",
+          (_pi_dlg_edit._edit_mode, _pi_dlg_edit.btn_import.isEnabled(),
+           "新建档案" in _pi_dlg_edit.btn_import.toolTip()),
+          (True, False, True))
+    _pi_dlg_edit.reject()
+    _pi_dlg_close = pa_dlg_mod.ArchiveDialog(_a2_store, "2026-09-30")
+    _pi_dlg_close._import_running = True
+    _pi_dlg_close._import_worker = None
+    _pi_dlg_close.reject()
+    _pi_close_flag = _pi_dlg_close._close_after_import
+    _pi_dlg_close._on_import_failed({"code": "E04", "message": "已取消导入"})
+    check("结构化导入·导入中关闭先取消、取消完成后关闭",
+          (_pi_close_flag, _pi_dlg_close._close_after_import, _pi_dlg_close.result() == 0),
+          (True, False, True))
+    _pi_dlg.deleteLater()
+    _pi_dlg_edit.deleteLater()
+    _pi_dlg_close.deleteLater()
+
+    # ---- 删除档案：跨档共享原文件保留、最后引用删除 ----
+    _a2_wipe()
+    _pi_shared = _a2_file("shared_del.pdf", b"%PDF-1.4 shared")
+    _pi_other = _a2_file("other_del.pdf", b"%PDF-1.4 other")
+    _a2_store.save_archive("600519", "2026-09-30", conclusion="ok",
+                           files=[pa_mod.make_file_entry(_pi_shared)])
+    _a2_store.save_archive("000858", "2026-09-30", conclusion="ok",
+                           files=[pa_mod.make_file_entry(_pi_shared),
+                                  pa_mod.make_file_entry(_pi_other)])
+    _pi_del_shared = _a2_store.delete_archive("600519", "2026-09-30")
+    check("删除档案·跨档共享原文件保留（shared=1 removed=0）",
+          (_pi_del_shared.originals_shared, _pi_del_shared.originals_removed,
+           _pi_del_shared.disk_removed, os.path.exists(_pi_shared)),
+          (1, 0, 0, True))
+    _pi_del_last = _a2_store.delete_archive("000858", "2026-09-30")
+    check("删除档案·最后引用删除原文件（2 份）",
+          (_pi_del_last.originals_shared, _pi_del_last.originals_removed,
+           _pi_del_last.disk_removed, os.path.exists(_pi_shared), os.path.exists(_pi_other)),
+          (0, 2, 2, False, False))
+    _pi_del_miss = _a2_store.delete_archive("600519", "2026-09-30")
+    check("删除档案·不存在的档案返回零结果",
+          (_pi_del_miss.total, _pi_del_miss.disk_removed), (0, 0))
+
+    # ---- 批量建档：弹窗解析 / 核心批量 / worker / 页面回执 ----
+    _a2_wipe()
+    _pi_pb = pbd_mod.BatchArchiveDialog(_a2_store, "2026-09-30")
+    _pi_pb.load_text("代码,名称\n600519,贵州茅台\n000858\n300750\n999999\n600519\n")
+    check("批量建档·弹窗解析与预览（表头/无后缀/重复/无效行）",
+          (_pi_pb.codes, _pi_pb.parse_result.duplicates, len(_pi_pb.parse_result.errors),
+           _pi_pb.parse_result.header_skipped, _pi_pb.table.rowCount(),
+           _pi_pb.btn_start.isEnabled(), _pi_pb.auto_import),
+          (["600519", "000858", "300750"], 1, 1, True, 4, True, True))
+    _pi_csv_path = os.path.join(_a2_dir, "batch_gbk.csv")
+    Path(_pi_csv_path).write_bytes("股票代码,备注\n300750，测试\n".encode("gbk"))
+    _pi_pb2 = pbd_mod.BatchArchiveDialog(_a2_store, "2026-06-30")
+    _pi_ok_file = _pi_pb2.load_file(_pi_csv_path)
+    check("批量建档·弹窗读 GBK 文件与全角逗号清单",
+          (_pi_ok_file, _pi_pb2.codes, _pi_pb2.parse_result.header_skipped),
+          (True, ["300750"], True))
+    _pi_pb2._on_start()
+    check("批量建档·弹窗确认返回代码清单与开关",
+          (_pi_pb2.result_codes, _pi_pb2.result_auto_import, _pi_pb2.result() == 1),
+          (["300750"], True, True))
+    _pi_pb.deleteLater()
+    _pi_pb2.deleteLater()
+
+    _a2_wipe()
+    _pi_br = pi_mod.batch_create_archives(
+        _a2_store, "2026-09-30", ["600519", "000858", "300750"],
+        poster=_pi_fake, today=_pi_today)
+    check("批量建档·默认自动导入并逐只落库",
+          (_pi_br.created, _pi_br.skipped, _pi_br.failed, _pi_br.empty,
+           [(e.ts_code, e.status, e.links) for e in _pi_br.entries],
+           len(_a2_store.archives("2026-09-30"))),
+          (3, 0, 0, 0,
+           [("600519", "created", 3), ("000858", "created", 3), ("300750", "created", 3)], 3))
+    _pi_det_b = _a2_store.archive("600519", "2026-09-30")
+    check("批量建档·落库内容与 bundle 一致",
+          (_pi_det_b.memo == _pi_b.memo, _pi_det_b.thesis == _pi_b.thesis,
+           [(l.link_type, l.url) for l in _pi_det_b.links]),
+          (True, True,
+           [("announcement", "https://example.com/ann/1.pdf"),
+            ("announcement", "https://example.com/ann/2.pdf"),
+            ("research", "https://example.com/rr/1.pdf")]))
+    _pi_br2 = pi_mod.batch_create_archives(
+        _a2_store, "2026-09-30", ["600519", "000858"], poster=_pi_fake, today=_pi_today)
+    check("批量建档·已有档案跳过不覆盖",
+          (_pi_br2.created, _pi_br2.skipped, [e.status for e in _pi_br2.entries],
+           [e.message for e in _pi_br2.entries]),
+          (0, 2, ["skipped", "skipped"], ["该期已有档案", "该期已有档案"]))
+    _pi_br3 = pi_mod.batch_create_archives(
+        _a2_store, "2026-06-30", ["000001"], auto_import=False, poster=lambda a, p: [])
+    _pi_det_ni = _a2_store.archive("000001", "2026-06-30")
+    check("批量建档·关闭自动导入只建档案（标签待读、零请求）",
+          (_pi_br3.created, _pi_det_ni.tags, _pi_det_ni.memo, len(_pi_det_ni.links)),
+          (1, ["待读"], "", 0))
+    _pi_br4 = pi_mod.batch_create_archives(
+        _a2_store, "2025-12-31", ["000001"], poster=lambda a, p: [], today=_pi_today)
+    check("批量建档·导入为空不建空档案",
+          (_pi_br4.created, _pi_br4.empty, _pi_br4.entries[0].status,
+           _a2_store.archive("000001", "2025-12-31")),
+          (0, 1, "empty", None))
+    _pi_br5 = pi_mod.batch_create_archives(
+        _a2_store, "2026-03-31", ["600519", "000858"], poster=_pi_fake,
+        should_cancel=lambda: True, today=_pi_today)
+    check("批量建档·取消返回 cancelled 且未建档",
+          (_pi_br5.cancelled, _pi_br5.created, [e.status for e in _pi_br5.entries],
+           _a2_store.archive("600519", "2026-03-31")),
+          (True, 0, ["cancelled", "cancelled"], None))
+    _a2_wipe()
+    _pi_bwres: list = []
+    _pi_bw = piw_mod.PeriodBatchWorker(_a2_store, "2026-09-30", ["600519"], auto_import=False)
+    _pi_bw.done.connect(lambda r: _pi_bwres.append(r))
+    _pi_bw.run()
+    check("批量建档·worker 同步执行返回 BatchResult",
+          (len(_pi_bwres), _pi_bwres[0].created if _pi_bwres else -1), (1, 1))
+
+    _a2_wipe()
+    _pi_page = periods_page_mod.PeriodsPage(store=_a2_store)
+    _pi_page.select_period("2026-09-30")
+    check("批量建档·页面按钮可用与提示",
+          (_pi_page.btn_batch.isEnabled(), _pi_page.btn_batch.text(),
+           "自动导入" in _pi_page.btn_batch.toolTip()),
+          (True, "批量建档…", True))
+    check("批量建档·空清单不启动并提示",
+          (_pi_page._start_batch([]), _pi_page.lb_hint.text()),
+          (False, "清单为空，未启动批量建档"))
+    _pi_page._batch_running = True
+    _pi_page._apply_batch_ui()
+    _pi_running_text = (_pi_page.btn_batch.text(), _pi_page.btn_batch.isEnabled())
+    _pi_refuse = _pi_page._start_batch(["600519"])
+    _pi_page._on_batch_clicked()
+    _pi_cancel_state = (_pi_page._batch_cancel_requested, _pi_page.btn_batch.text(),
+                        _pi_page.btn_batch.isEnabled())
+    _pi_page._batch_running = False
+    _pi_page._batch_cancel_requested = False
+    _pi_page._apply_batch_ui()
+    check("批量建档·运行中按钮三态/拒绝并发/点击请求取消",
+          (_pi_running_text, _pi_refuse, _pi_cancel_state),
+          (("取消批量建档", True), False, (True, "取消中…", False)))
+    _pi_pgres = pi_mod.batch_create_archives(
+        _a2_store, "2026-09-30", ["600519"], poster=_pi_fake, today=_pi_today)
+    _pi_ask(True, _pi_page._on_batch_done, _pi_pgres)
+    check("批量建档·页面完成回执/刷新档案表/记录最近结果",
+          (_pi_page.lb_hint.text(), _pi_page.lb_hint.toolTip(), len(_pi_page._archives),
+           _pi_page._last_batch_result is _pi_pgres, _pi_page._batch_running,
+           _pi_page.btn_batch.text()),
+          ("批量建档 2026-09-30：已建档 1", _pi_pgres.detail_text(), 1, True, False,
+           "批量建档…"))
+    _pi_page._batch_running = True
+    _pi_page._on_batch_failed({"code": "E03", "message": "网络断了"})
+    check("批量建档·页面失败提示",
+          (_pi_page._batch_running, _pi_page.lb_hint.objectName(), _pi_page.lb_hint.text()),
+          (False, "errorHint", "批量建档失败 · 网络断了"))
+
+    _pi_del_pg_file = _a2_file("pg_del_linked.pdf", b"%PDF-1.4 pgdel")
+    _a2_store.save_archive("000858", "2026-09-30", conclusion="ok",
+                           files=[pa_mod.make_file_entry(_pi_del_pg_file)])
+    _pi_page.reload(keep_end="2026-09-30", hint=False)
+    _pi_page.select_period("2026-09-30")
+    _pi_sel = _pi_page.select_archive("000858")
+    _pi_pg_del_ok, _pi_pg_del_calls = _pi_ask(True, _pi_page.delete_archive)
+    check("删除档案·页面确认文案含原文件将删除",
+          (_pi_pg_del_ok, _pi_pg_del_calls[0][1]),
+          (True,
+           "删除 000858 五粮液 在 2026-09-30 的档案：文件 1 · 链接 0 · 备注 无？\n"
+           "将同时删除登记的磁盘文件：原文件 1 个；被其它档案共用引用的文件保留。此操作不可撤销"))
+    check("删除档案·页面回执（原文件 1 已删）",
+          (_pi_page.lb_hint.text(), os.path.exists(_pi_del_pg_file),
+           _a2_store.archive("000858", "2026-09-30")),
+          ("已删除 000858 · 2026-09-30 的档案（磁盘文件已删 1 份：原文件 1；共 2 条记录）",
+           False, None))
+    _pi_page.shutdown()
+    _pi_page.deleteLater()
 
     for ext in ("", "-wal", "-shm"):
         if os.path.exists(tmp_old + ext):
