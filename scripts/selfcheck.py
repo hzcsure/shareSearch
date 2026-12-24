@@ -2601,6 +2601,23 @@ def main() -> int:
             self.calls += 5
             return MarketDay(trade_date=day, rows=[], calls=5, cost_s=0.1)
 
+    class _IncBasicClient:
+        """假主数据客户端：含 12-23 上市的新股 301639（复现名称空白场景）。"""
+
+        def __init__(self) -> None:
+            self.calls = 3
+
+        def fetch_all(self):
+            return basic_mod.StockBasicSnapshot(
+                rows=[
+                    basic_mod.StockBasicRow(code="600519", name="贵州茅台", exchange="SH",
+                                            list_date="2001-08-27", list_status="L"),
+                    basic_mod.StockBasicRow(code="301639", name="优邦科技", exchange="SZ",
+                                            list_date="2026-12-23", list_status="L"),
+                ],
+                counts={"L": 2, "D": 0, "P": 0}, calls=3, cost_s=0.2,
+            )
+
     tmp_inc = _tmp("selfcheck_incr.db")
     for ext in ("", "-wal", "-shm"):
         if os.path.exists(tmp_inc + ext):
@@ -2610,6 +2627,7 @@ def main() -> int:
     _prev_inc_inst = store_mod._INSTANCE
     store_mod._INSTANCE = sinc          # worker 里 get_store() 必须拿到这个临时库
     daily_page_mod.DailyClient = _EmptyIncrClient
+    daily_page_mod.StockBasicClient = _IncBasicClient
     try:
         iworker = daily_page_mod.BatchIngestWorker(days=["2026-12-11"],
                                                    mode="incremental")
@@ -2618,11 +2636,38 @@ def main() -> int:
         iworker.run()
     finally:
         daily_page_mod.DailyClient = real_dclient
+        daily_page_mod.StockBasicClient = real_bclient
         store_mod._INSTANCE = _prev_inc_inst
     iinfo = ibox[0]
     check("增量入库·0 行记「未就绪」且不算失败",
           (iinfo["mode"], iinfo["not_ready"], iinfo["failed"], iinfo["filled"]),
           ("incremental", ["2026-12-11"], [], []))
+    # 2026-12-24 修复：增量入库此前沿用 days 通道跳过主数据，dim_stock 停在最后
+    # 一次批量入库那天，12-23 上市的新股在股票筛选页名称空白。现在增量也同步
+    # （当天首次 3 请求）；定向补缺仍跳过。
+    check("增量入库·首次同步股票主数据（3 请求计入 calls）",
+          (iinfo["basic"].get("total"), iinfo["calls"]), (2, 8))
+    check("增量入库·新上市股票名称写进 dim_stock",
+          sinc.read_stock_basic(["301639"])["301639"]["name"], "优邦科技")
+    check("增量入库·主数据同步时间写进 meta",
+          sinc.stock_basic_at()[:10], today_iso())
+    # 同一天第二次点：主数据跳过（0 请求），只打日线本身 5 请求。
+    daily_page_mod.DailyClient = _EmptyIncrClient
+    daily_page_mod.StockBasicClient = _IncBasicClient
+    try:
+        iworker2 = daily_page_mod.BatchIngestWorker(days=["2026-12-11"],
+                                                    mode="incremental")
+        ibox2: list[dict] = []
+        iworker2.done.connect(ibox2.append)
+        iworker2.run()
+    finally:
+        daily_page_mod.DailyClient = real_dclient
+        daily_page_mod.StockBasicClient = real_bclient
+        store_mod._INSTANCE = _prev_inc_inst
+    check("增量入库·当天第二次不再同步主数据（0 请求）",
+          (ibox2[0]["basic"].get("skipped"), ibox2[0]["basic"].get("reason"),
+           ibox2[0]["calls"]),
+          (True, "今天已同步", 5))
     check("增量入库·未就绪不写台账（下次再点仍会重试）",
           "2026-12-11" in sinc.daily_ingest_map(), False)
     # 文案路径也要过一遍：三种 mode 的提示必须能共存，且「未就绪」不能出现在
@@ -2813,6 +2858,9 @@ def main() -> int:
     check("补缺从新到旧", rc.days, ["2026-11-18", "2026-11-16"])
     # 只打 2×5：既不同步主数据（3 请求）也不查交易日历（1 请求）
     check("补缺只打 5 请求/天", rinfo["calls"], 10)
+    check("补缺仍不同步主数据",
+          (rinfo["basic"].get("skipped"), rinfo["basic"].get("reason")),
+          (True, "定向补缺不同步主数据"))
     check("台账完整的天也被强制重取", rinfo["filled"], ["2026-11-18", "2026-11-16"])
     check("补缺后与应有行数一致", rinfo["mismatch"], [])
     # 稀疏清单的关键：11-16 被补后，**11-17** 的前一日因子变了，必须重推
@@ -3903,7 +3951,8 @@ def main() -> int:
     check("十大股东页·切视角沿用期次",
           (t10p._cur_end, t10p._prev_end), ("2026-09-30", "2026-06-30"))
     check("十大股东页·样本视图警示",
-          ("样本视图" in t10p.lb_warn.text(), "5582" in t10p.lb_warn.text(),
+          ("样本视图" in t10p.lb_warn.text(),
+           str(t10p._universe) in t10p.lb_warn.text(),
            t10p.lb_warn.isHidden()), (True, True, False))
     check("十大股东页·跨股默认仅 ≥2 只命中 1 位",
           (len(t10p._rows_all), len(t10p._rows_filtered), t10p._rows_filtered[0].holder_name),

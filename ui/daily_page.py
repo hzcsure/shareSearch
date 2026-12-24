@@ -522,6 +522,11 @@ class BatchIngestWorker(QObject):
     日线里只有"当天有成交的票"，退市股退市之后就再也没有行了；没有上市/退市日期，
     回测永远只用得到"活到今天"的样本 —— 那就是幸存者偏差。3 个请求换一条
     正确的股票池，是全项目性价比最高的一次请求。
+
+    **批量入库与增量入库都同步**（定向补缺跳过）：【增量入库】是每天都会点的
+    日常入口，若它也跳过主数据，`dim_stock` 会一直停在最后一次批量入库那天 ——
+    期间上市的新股在「股票筛选」页名称空白（2026-12-24 实测 301639 / 920097）。
+    `_sync_basic` 自带"一天只发一次"，所以当天第二次点仍是 0 请求。
     """
 
     done = Signal(dict)
@@ -532,9 +537,9 @@ class BatchIngestWorker(QObject):
                  force: bool = False, mode: str = "") -> None:
         """`count` = 目标交易日个数（常规入库）；`days` = 定向补缺的显式清单。
 
-        两者互斥：给了 `days` 就不再算 `ingest_target_days()`（省 1 个日历请求），
-        也不再同步股票主数据（省 3 个）—— 补 1 天却打 4 个无关请求没有道理，
-        而且主数据只影响"股票池口径"，不影响单日行内容。
+        两者互斥：给了 `days` 就不再算 `ingest_target_days()`（省 1 个日历请求）。
+        主数据同步则按 mode 区分：`incremental` 会同步（它是日常入口，不能让
+        `dim_stock` 过期），`repair` 仍跳过（体检补 1 天却打 4 个无关请求没道理）。
 
         `force=True` 时**不再问台账**：清单里每天都重取。
         为什么必须这样（2026-12-06 实测）：体检用**事实表证据**判"需补"，台账说
@@ -544,8 +549,9 @@ class BatchIngestWorker(QObject):
 
         `mode` 显式标注本次是哪种入库，留空时按"有清单 = 补缺、无清单 = 批量"推断：
         * `""`（默认）→ 推断，等价于历史上的 `"repair"`/`"batch"`；
-        * `"incremental"` → 【增量入库】。它同样走 `days` 通道（因此不查日历、
-          不同步主数据），但**对 0 行的判据不同**：见 `run()` 里的 `not_ready`。
+        * `"incremental"` → 【增量入库】。它同样走 `days` 通道（因此不查日历），
+          但**会同步主数据**（当天最多 3 请求，`dim_stock` 靠它保持新鲜）；
+          **对 0 行的判据也不同**：见 `run()` 里的 `not_ready`。
         为什么要这个开关而不是再加一个布尔：`done` 信号里要靠 mode 决定提示文案
         （批量报"新补几天"、补缺报"补成几天仍不符"、增量报"哪天还没就绪"），
         三种语义写在一个分支里必然互相污染。
@@ -594,8 +600,15 @@ class BatchIngestWorker(QObject):
                 # 定向补缺：清单由【数据体检】给出，日期可能零散、也可能跨月，
                 # 所以不做任何"区间推导"—— 直接把清单当成目标集合。
                 want = sorted(set(self._days))
-                basic_info, basic_calls = {"skipped": True,
-                                           "reason": "定向补缺不同步主数据"}, 0
+                if self._mode == "incremental":
+                    # 日常入口必须同步主数据：否则 `dim_stock` 永远停在最后一次
+                    # 批量入库那天，期间上市的新股在「股票筛选」页名称空白
+                    # （2026-12-24 实测 301639 / 920097）。`_sync_basic` 自带
+                    # "一天只发一次"，当天后续点击仍是 0 请求。
+                    basic_info, basic_calls = self._sync_basic(st)
+                else:
+                    basic_info, basic_calls = {"skipped": True,
+                                               "reason": "定向补缺不同步主数据"}, 0
             else:
                 want = ingest_target_days(client, self._count)
                 basic_info, basic_calls = self._sync_basic(st)
@@ -1311,7 +1324,7 @@ class DailyPage(TablePage):
         self.btn_incr = QPushButton("增量入库")
         self.btn_incr.setToolTip(
             "把库里最新交易日之后、到今天为止还没入库的开市日，按日精准补入（5 请求/日）\n"
-            "目标清单由本地交易日历 + 入库台账自动算出（0 请求）；已入库自动跳过，可反复点\n"
+            "目标清单本地算（0 请求）；每日首次同步股票主数据（3 请求，当天仅一次）\n"
             "今天盘中时接口尚无当日数据，该日记为「未就绪·跳过」，不算失败\n"
             "与【批量入库】的区别：批量按你选的区间补，增量只补库尾到今天的缺口\n"
             "末尾沿用安全阀裁剪：保留窗口 = max(250, 本次目标, 入库前已有天数)"
@@ -1976,8 +1989,9 @@ class DailyPage(TablePage):
             btn.setEnabled(False)
         self._hint(f"增量入库 · 待补 {len(gap)} 天（{gap[0]} ~ {gap[-1]}）· 逐日取数…")
         self._say(f"增量入库开始 · {len(gap)} 天 · {gap[0]} ~ {gap[-1]}")
-        # 走 `days` 通道：目标清单已经算好，不再查日历（省 1 请求），也不同步主数据
-        # （省 3 请求）—— 只补 1~2 天时，主数据那 3 个请求比日线本身还多。
+        # 走 `days` 通道：目标清单已经算好，不再查日历（省 1 请求）。
+        # 主数据同步保留（当天首次 3 请求）：增量是每天点的入口，跳过它会让
+        # `dim_stock` 过期 —— 新股在股票筛选页名称空白（2026-12-24 实测）。
         worker = BatchIngestWorker(days=gap, mode="incremental")
         worker.progress.connect(self._on_progress)
         self._run_worker(worker, self._on_batch_done, self._on_batch_failed)
