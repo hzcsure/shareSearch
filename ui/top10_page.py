@@ -333,6 +333,33 @@ def fmt_signed_pct(value: float | None) -> str:
 
 
 # ---------------------------------------------------------------- 单股 KPI 摘要（纯函数）
+#: 前十机构占比口径：以下持有人类型视为「非机构」（自然人 / 产业法人 / 国资 / 院校 / 工会）；
+#: 其余类型（基金 / 社保 / 保险 / 券商 / 信托 / 银行 / 资管产品 / 投资公司等）计入机构。
+NON_INSTITUTION_TYPES: frozenset[str] = frozenset({
+    "自然人", "一般企业", "国资局", "院校—研究院", "院校—高校", "职工工会",
+})
+
+
+def is_institution(holder_type: str | None) -> bool:
+    """持有人类型是否算「机构 / 产品类」（空或未知 → False；排除口径见 NON_INSTITUTION_TYPES）。"""
+    t = str(holder_type or "").strip()
+    return bool(t) and t not in NON_INSTITUTION_TYPES
+
+
+def per_holder_shares(
+    total_mv_wan: float | None, close: float | None, holder_num: float | None
+) -> float | None:
+    """户均持股（股/户）= 总市值(万元)×10000 ÷ 收盘价 ÷ 期末股东户数。
+
+    三个输入缺任意一个 / 收盘价或户数 ≤0 → ``None``（不估算、不取邻近交易日）。
+    """
+    if total_mv_wan is None or close is None or holder_num is None:
+        return None
+    if close <= 0 or holder_num <= 0:
+        return None
+    return total_mv_wan * 10000.0 / close / holder_num
+
+
 @dataclass(frozen=True)
 class StockKpi:
     """单股视角 KPI 摘要（按当前股当前期全榜计算，不受筛选影响）。
@@ -342,6 +369,8 @@ class StockKpi:
     * 较上期：``prev_total`` 对比期合计（仅非空值参与）；两期都有才算
       ``change_total`` / ``change_pct``（上期 ≤0 不算比例）。
     * 集中度：按本期持股数降序取前 3 / 前 5 名，合计其持股比例。
+    * 机构：``inst_ratio`` 本期在榜（``hold_ratio`` 非空，退出行不计）机构 / 产品类持有人
+      的持股比例合计（占总股本，按股东名去重）；``inst_count`` 机构家数。口径见 ``is_institution``。
     * 计数：按行计数（与提示行 / 状态筛选口径一致，同名重复逐行计）。
     """
 
@@ -354,6 +383,8 @@ class StockKpi:
     change_pct: float | None = None
     top3_ratio: float | None = None
     top5_ratio: float | None = None
+    inst_ratio: float | None = None
+    inst_count: int = 0
     new_count: int = 0
     add_count: int = 0
     cut_count: int = 0
@@ -391,6 +422,10 @@ def stock_kpi(rows: list[Any]) -> StockKpi:
     def conc(n: int) -> float | None:
         return _sum_opt([r.hold_ratio for r in ranked[:n] if r.hold_ratio is not None])
 
+    inst = [
+        r for r in names
+        if is_institution(getattr(r, "holder_type", "")) and r.hold_ratio is not None
+    ]
     states = [getattr(r, "change_state", "") for r in rows]
     return StockKpi(
         names=len(names),
@@ -404,6 +439,8 @@ def stock_kpi(rows: list[Any]) -> StockKpi:
         change_pct=change_pct,
         top3_ratio=conc(3),
         top5_ratio=conc(5),
+        inst_ratio=_sum_opt([r.hold_ratio for r in inst]),
+        inst_count=len(inst),
         new_count=states.count(STATE_NEW),
         add_count=states.count(STATE_ADD),
         cut_count=states.count(STATE_CUT),
@@ -428,6 +465,10 @@ def stock_kpi_text(k: StockKpi) -> str:
         pct = "" if k.change_pct is None else f"（{fmt_signed_pct(k.change_pct)}）"
         bits.append(f"较上期 {fmt_signed(k.change_total)}{pct}")
     bits.append(f"集中度 前3 {fmt_pct(k.top3_ratio)}% / 前5 {fmt_pct(k.top5_ratio)}%")
+    bits.append(
+        f"前十机构 {fmt_pct(k.inst_ratio)}%（{k.inst_count} 家）" if k.inst_count
+        else "前十机构 0 家"
+    )
     counts = [
         f"新进 {k.new_count}", f"增持 {k.add_count}", f"减持 {k.cut_count}",
         f"不变 {k.flat_count}", f"退出 {k.exit_count}",
@@ -2648,9 +2689,30 @@ class Top10Page(TablePage):
         self.lb_profile.setToolTip(text)
         k = stock_kpi(self._rows_all)
         ktxt = stock_kpi_text(k) if self._rows_all else ""
+        ctx = self._store.stock_context(self._ts_code, self._cur_end) if self._cur_end else {}
+        ph = per_holder_shares(ctx.get("total_mv"), ctx.get("close"), ctx.get("holder_num"))
+        ctx_tip = ""
+        if ph is not None:
+            if ktxt:
+                ktxt = f"{ktxt} · 户均持股 {fmt_int(ph)} 股/户"
+            ctx_tip = (
+                f"\n户均持股 = 期末总市值 ÷ 期末收盘价 ÷ 期末股东户数"
+                f"（{self._cur_end}：总市值 {fmt_int(ctx.get('total_mv'))} 万元"
+                f" ÷ 收盘 {ctx.get('close'):g} 元 ÷ 股东户数 {fmt_int(ctx.get('holder_num'))} 户）"
+            )
+        elif ktxt:
+            why = []
+            if not ctx.get("holder_num"):
+                why.append("本地缺该期股东户数")
+            if ctx.get("total_mv") is None or ctx.get("close") is None:
+                why.append("本地缺该日总市值 / 收盘价")
+            if why:
+                ctx_tip = "\n户均持股：—（" + "、".join(why) + "）"
         self.lb_kpi.setText(ktxt)
         self.lb_kpi.setToolTip(
-            (ktxt + "\n（按当前股票当前期全榜计算，不受关键词 / 类型 / 状态筛选影响）")
+            (ktxt + "\n（按当前股票当前期全榜计算，不受关键词 / 类型 / 状态筛选影响）"
+             + "\n前十机构占比口径：前十名中剔除自然人 / 一般企业 / 国资局 / 院校 / 职工工会 后"
+             + "的持股比例合计（占总股本，按股东名去重，退出行不计）" + ctx_tip)
             if ktxt else "本期榜单为空 · 无 KPI"
         )
 

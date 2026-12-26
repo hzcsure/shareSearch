@@ -2545,6 +2545,52 @@ class Top10Store:
             log.warning("读取沪深股票池失败：%s", exc)
             return 0
 
+    def stock_context(self, ts_code: str, end_date: str) -> dict[str, Any]:
+        """单股某期的跨表上下文（0 请求，只读本地）：股东户数 + 期末总市值 / 收盘价。
+
+        * ``cur_holder_num``（同库）：``status='ok'`` 才采信 ``holder_num``；
+        * ``fact_ts_daily``：``trade_date`` 必须**正好等于** ``end_date``（不取邻近交易日，
+          避免跨期错配）；``code`` 用 6 位无后缀。
+
+        缺表 / 缺行 / 非法代码 → 对应字段为 ``None``，不抛异常。
+        返回 ``{"holder_num","holder_status","total_mv","close","trade_date"}``。
+        """
+        empty: dict[str, Any] = {
+            "holder_num": None, "holder_status": "", "total_mv": None,
+            "close": None, "trade_date": "",
+        }
+        try:
+            ts = normalize_ts_code(ts_code)
+            end = rp.to_iso(end_date)
+        except (Top10Error, ValueError):
+            return empty
+        code6 = ts.split(".")[0]
+        self.ensure_schema()
+        try:
+            with self._read() as conn:
+                hn = conn.execute(
+                    "SELECT holder_num, status FROM cur_holder_num "
+                    "WHERE ts_code=? AND end_date=?", (ts, end),
+                ).fetchone()
+                q = conn.execute(
+                    "SELECT trade_date, close, total_mv FROM fact_ts_daily "
+                    "WHERE code=? AND trade_date=?", (code6, end),
+                ).fetchone()
+        except sqlite3.Error as exc:
+            log.warning("读取单股上下文失败 %s %s：%s", ts, end, exc)
+            return empty
+        out = dict(empty)
+        if hn is not None:
+            status = str(hn["status"] or "")
+            out["holder_status"] = status
+            if status == "ok" and hn["holder_num"] is not None:
+                out["holder_num"] = int(hn["holder_num"])
+        if q is not None:
+            out["trade_date"] = str(q["trade_date"] or "")
+            out["close"] = None if q["close"] is None else float(q["close"])
+            out["total_mv"] = None if q["total_mv"] is None else float(q["total_mv"])
+        return out
+
     def latest_pair(self, dataset: str) -> tuple[str, str]:
         """默认期次对：最近两个季末期次（只有 1 期 → ``(cur, "")``；无数据 → 空）。"""
         periods = [

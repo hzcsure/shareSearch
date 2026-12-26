@@ -3664,6 +3664,7 @@ def main() -> int:
     _kpi_exp = (
         "本期合计 64,000,000 股 · 占比合计 10.00% · 流通合计 5.00% · "
         "较上期 -35,945,000（-35.96%） · 集中度 前3 3.00% / 前5 5.00% · "
+        "前十机构 9.00%（9 家） · "
         "新进 1 / 增持 1 / 减持 8 / 不变 0 / 退出 1"
     )
     check("单股 KPI 摘要条·合计/较上期/集中度/状态计数", t10p.lb_kpi.text(), _kpi_exp)
@@ -3733,6 +3734,73 @@ def main() -> int:
           (_kpi_dup.names, _kpi_dup.cur_total, _kpi_dup.ratio_total,
            _kpi_dup.add_count, _kpi_dup.flat_count, _kpi_dup.change_pct),
           (2, 150.0, 1.5, 2, 1, 10.0 / 140.0 * 100.0))
+    check("前十机构口径·类型判定（自然人/法人/国资/院校/工会→否；基金/保险/社保/产品→是）",
+          [top10_page_mod.is_institution(_x) for _x in
+           ("自然人", "一般企业", "国资局", "院校—研究院", "院校—高校", "职工工会", "", None,
+            "机构", "开放式投资基金", "社保基金、社保机构", "保险投资组合", "其他金融产品",
+            "金融机构—证券公司", "投资公司")],
+          [False, False, False, False, False, False, False, False,
+           True, True, True, True, True, True, True])
+    check("户均持股·总市值×10000÷收盘÷户数（茅台样例 4,490.82→4,491 股/户）",
+          (round(top10_page_mod.per_holder_shares(157337770.3392, 1258.62, 278364), 2),
+           top10_page_mod.per_holder_shares(None, 1258.62, 278364),
+           top10_page_mod.per_holder_shares(100.0, 0, 10),
+           top10_page_mod.per_holder_shares(100.0, 10.0, 0),
+           top10_page_mod.per_holder_shares(100.0, 10.0, -5)),
+          (4490.82, None, None, None, None))
+    _kpi_inst = top10_page_mod.stock_kpi([
+        top10_mod.StockCompareRow(holder_name="基金A", holder_type="开放式投资基金",
+                                  cur_amount=500.0, hold_ratio=5.0, change_state="不变"),
+        top10_mod.StockCompareRow(holder_name="自然人甲", holder_type="自然人",
+                                  cur_amount=300.0, hold_ratio=3.0, change_state="不变"),
+        top10_mod.StockCompareRow(holder_name="国企", holder_type="一般企业",
+                                  cur_amount=200.0, hold_ratio=2.0, change_state="不变"),
+        top10_mod.StockCompareRow(holder_name="社保", holder_type="社保基金、社保机构",
+                                  cur_amount=100.0, hold_ratio=1.0, change_state="新进"),
+    ])
+    _kpi_inst_txt = top10_page_mod.stock_kpi_text(_kpi_inst)
+    check("单股 KPI·前十机构占比（剔除自然人/一般企业，2 家 6.00%）",
+          (_kpi_inst.inst_count, _kpi_inst.inst_ratio, _kpi_inst.ratio_total,
+           "前十机构 6.00%（2 家）" in _kpi_inst_txt),
+          (2, 6.0, 11.0, True))
+    _kpi_all_np = top10_page_mod.stock_kpi([
+        top10_mod.StockCompareRow(holder_name="自然人甲", holder_type="自然人",
+                                  cur_amount=300.0, hold_ratio=3.0, change_state="不变"),
+    ])
+    check("单股 KPI·全自然人 → 前十机构 0 家 / —%",
+          (_kpi_all_np.inst_count, _kpi_all_np.inst_ratio,
+           "前十机构 0 家" in top10_page_mod.stock_kpi_text(_kpi_all_np)),
+          (0, None, True))
+
+    # stock_context：跨表上下文（股东户数 + 期末总市值/收盘；trade_date 必须等于 end_date）
+    _ctxdb = _tmp("selfcheck_top10_ctx.db")
+    for _ext in ("", "-wal", "-shm"):
+        if os.path.exists(_ctxdb + _ext):
+            os.remove(_ctxdb + _ext)
+    with contextlib.closing(sqlite3.connect(_ctxdb)) as _c:
+        _c.execute("CREATE TABLE cur_holder_num (ts_code TEXT, end_date TEXT, "
+                   "holder_num INTEGER, status TEXT)")
+        _c.execute("CREATE TABLE fact_ts_daily (trade_date TEXT, code TEXT, "
+                   "close REAL, total_mv REAL)")
+        _c.execute("INSERT INTO cur_holder_num VALUES ('600519.SH','2026-09-30',278364,'ok')")
+        _c.execute("INSERT INTO cur_holder_num VALUES ('600000.SH','2026-09-30',123,'null')")
+        _c.execute("INSERT INTO fact_ts_daily VALUES ('2026-09-30','600519',1258.62,157337770.3392)")
+        _c.execute("INSERT INTO fact_ts_daily VALUES ('2026-09-29','600000',10.0,100.0)")
+        _c.commit()
+    _ctxstore = top10_mod.Top10Store(_ctxdb)
+    _ctx519 = _ctxstore.stock_context("600519", "2026-09-30")
+    _ctx600 = _ctxstore.stock_context("600000.SH", "2026-09-30")
+    check("stock_context·600519 户数/status/收盘/总市值/交易日（同 end_date）",
+          (_ctx519["holder_num"], _ctx519["holder_status"], _ctx519["close"],
+           round(_ctx519["total_mv"]), _ctx519["trade_date"]),
+          (278364, "ok", 1258.62, 157337770, "2026-09-30"))
+    check("stock_context·status=null 不采信户数 / 不取邻近交易日市值",
+          (_ctx600["holder_num"], _ctx600["holder_status"], _ctx600["total_mv"],
+           _ctx600["close"], _ctx600["trade_date"]),
+          (None, "null", None, None, ""))
+    check("stock_context·非法代码返回空上下文不抛异常",
+          (_ctxstore.stock_context("bad", "2026-09-30")["holder_num"],
+           _ctxstore.stock_context("bad", "2026-09-30")["total_mv"]), (None, None))
 
     # 排序切换
     t10p.cb_sort.setCurrentIndex(t10p.cb_sort.findData("prev_amount"))
