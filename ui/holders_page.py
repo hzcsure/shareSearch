@@ -30,6 +30,7 @@ from PySide6.QtWidgets import (
     QHBoxLayout,
     QLabel,
     QLineEdit,
+    QMenu,
     QMessageBox,
     QPushButton,
     QSizePolicy,
@@ -41,6 +42,7 @@ from core import report_period as rp
 from core.applog import get_logger
 from core.holder_num import HolderChangeRow, HolderNumStore, PeriodInfo
 from core.swmap import get_map
+from ui.stock_quote import add_quote_action, open_stock_quote
 from ui.table_page import PageSplitter, TablePage, clip, friendly_error
 
 log = get_logger("holders")
@@ -677,9 +679,32 @@ class HoldersPage(TablePage):
         self.table.setTextElideMode(Qt.ElideRight)
         for i, (_key, _label_, width) in enumerate(COLUMNS):
             self.table.setColumnWidth(i, width)
+        self.table.setContextMenuPolicy(Qt.CustomContextMenu)
+        self.table.customContextMenuRequested.connect(self._on_context_menu)
         self.page_combo = self.cb_page
         layout.addWidget(self.table, 1)
         return box
+
+    def _on_context_menu(self, pos) -> None:
+        """右键行 →「查看行情（百度股市通）」；空表 / 越界 / 非法代码安全返回。"""
+        index = self.table.indexAt(pos)
+        if not index.isValid():
+            return
+        row = self.model.row_at(index.row())
+        if row is None:
+            return
+        menu = QMenu(self.table)
+        act_quote = add_quote_action(menu, row.code, row.name)
+        if act_quote is None:
+            return
+        chosen = menu.exec(self.table.viewport().mapToGlobal(pos))
+        if chosen is not act_quote:
+            return
+        ok, msg = open_stock_quote(row.code, row.name)
+        if ok:
+            self._say(msg)
+        else:
+            self._hint(msg)
 
     # ---------------- 期次下拉 / 本地读取 ----------------
     def _combo_options(self, fetched: list[PeriodInfo]) -> list[PeriodInfo]:

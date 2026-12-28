@@ -73,6 +73,7 @@ from core.screen_query import (
 )
 from core.strategy_filter import AdapterField, TargetAdapter
 from ui.screen_worker import ScreenWorker
+from ui.stock_quote import add_quote_action, open_stock_quote
 from ui.strategy_mixin import StrategyPageMixin
 from ui.table_page import TablePage, clip
 
@@ -805,7 +806,7 @@ class ScreenPage(StrategyPageMixin, TablePage):
 
         self.model = ScreenModel()
         self.table = self._make_table(self.model)
-        self.table.setToolTip("双击跳到【历史日线】查看该股 · 右键复制代码/整行 · 点表头排序")
+        self.table.setToolTip("双击跳到【历史日线】查看该股 · 右键查看行情/复制代码/整行 · 点表头排序")
         self.table.setContextMenuPolicy(Qt.CustomContextMenu)
         for index, key in enumerate(self._visible_keys):
             self.table.setColumnWidth(index, COL_WIDTH.get(key, 90))
@@ -1647,10 +1648,21 @@ class ScreenPage(StrategyPageMixin, TablePage):
         if hit is None:
             return
         menu = QMenu(self.table)
+        act_quote = add_quote_action(menu, hit.code, hit.name)
+        if act_quote is not None:
+            menu.addSeparator()
         act_code = menu.addAction("复制代码")
         act_row = menu.addAction("复制整行（Tab 分隔）")
         chosen = menu.exec(self.table.viewport().mapToGlobal(pos))
-        if chosen is act_code:
+        if chosen is None:
+            return
+        if chosen is act_quote:
+            ok, msg = open_stock_quote(hit.code, hit.name)
+            if ok:
+                self._say(msg)
+            else:
+                self._hint(msg)
+        elif chosen is act_code:
             QApplication.clipboard().setText(hit.code)
             self._say(f"已复制代码 {hit.code}")
         elif chosen is act_row:

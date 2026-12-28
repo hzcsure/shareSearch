@@ -36,6 +36,7 @@ from PySide6.QtWidgets import (
     QHBoxLayout,
     QLabel,
     QLineEdit,
+    QMenu,
     QMessageBox,
     QPushButton,
     QSizePolicy,
@@ -49,6 +50,7 @@ from core.applog import get_logger
 from core.store import get_store
 from core.strategy_filter import AdapterField, TargetAdapter
 from core.swmap import SwMap, get_map, reload_map
+from ui.stock_quote import add_quote_action, open_stock_quote
 from ui.strategy_mixin import StrategyPageMixin
 from ui.table_page import (
     HINT_LIMIT,
@@ -261,6 +263,11 @@ class RatingModel(QAbstractTableModel):
         self._rows = rows
         self._offset = offset
         self.endResetModel()
+
+    def row_at(self, index: int) -> RankRow | None:
+        if 0 <= index < len(self._rows):
+            return self._rows[index]
+        return None
 
     def rowCount(self, parent: QModelIndex = QModelIndex()) -> int:  # noqa: N802
         return 0 if parent.isValid() else len(self._rows)
@@ -859,9 +866,32 @@ class RatingPage(StrategyPageMixin, TablePage):
         }
         for i, (key, _label_) in enumerate(COLUMNS):
             self.table.setColumnWidth(i, widths.get(key, 76))
+        self.table.setContextMenuPolicy(Qt.CustomContextMenu)
+        self.table.customContextMenuRequested.connect(self._on_context_menu)
         self.page_combo = self.cb_size      # 基类按它算每页条数
         layout.addWidget(self.table, 1)
         return box
+
+    def _on_context_menu(self, pos) -> None:
+        """右键行 →「查看行情（百度股市通）」；空表 / 越界 / 非法代码安全返回。"""
+        index = self.table.indexAt(pos)
+        if not index.isValid():
+            return
+        row = self.model.row_at(index.row())
+        if row is None:
+            return
+        menu = QMenu(self.table)
+        act_quote = add_quote_action(menu, row.code, row.name)
+        if act_quote is None:
+            return
+        chosen = menu.exec(self.table.viewport().mapToGlobal(pos))
+        if chosen is not act_quote:
+            return
+        ok, msg = open_stock_quote(row.code, row.name)
+        if ok:
+            self._say(msg)
+        else:
+            self._hint(msg)
 
     # ---------------- 行业选项（本地，零请求） ----------------
     def _load_scope_options(self) -> None:

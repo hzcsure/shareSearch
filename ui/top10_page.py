@@ -36,6 +36,7 @@ from PySide6.QtWidgets import (
     QHBoxLayout,
     QLabel,
     QLineEdit,
+    QMenu,
     QMessageBox,
     QPushButton,
     QSizePolicy,
@@ -73,6 +74,7 @@ from core.top10_holder import (
     compare_boards,
     normalize_ts_code,
 )
+from ui.stock_quote import add_quote_action, normalize_stock_code, open_stock_quote
 from ui.table_page import PageSplitter, TablePage, clip, friendly_error
 
 log = get_logger("top10")
@@ -1499,6 +1501,8 @@ class Top10Page(TablePage):
             self.table.setColumnWidth(i, width)
         self.table.activated.connect(self._on_table_activated)
         self.table.doubleClicked.connect(self._on_table_double_clicked)
+        self.table.setContextMenuPolicy(Qt.CustomContextMenu)
+        self.table.customContextMenuRequested.connect(self._on_context_menu)
         self.table.selectionModel().currentRowChanged.connect(
             lambda *_a: self._update_merge_btn()
         )
@@ -3106,6 +3110,54 @@ class Top10Page(TablePage):
             self._say(f"已合并同名 · {name}")
         else:
             self._hint("合并失败 · 当前公告中同名行不足 2 行")
+
+    # ---------------- 右键行情 ----------------
+    def _quote_target(self, index: QModelIndex) -> tuple[str, str]:
+        """右键行 → (6 位代码, 名称)；取不到（跨股视角 / 非法行 / 空行）返回 ("", "")。
+
+        单股视角整个表都是当前这只票：取 ``self._ts_code`` 规范成 6 位码，
+        名称用本地映射 ``_stock_identity(code6)[0]``（缺失为空串）；
+        多股视角一行 = 股票 × 股东，取 ``PeriodBoardRow.stock_code / stock_name``；
+        跨股视角一行是股东（无股票代码）→ 不弹行情菜单。
+        """
+        if self._view == "cross":
+            return "", ""
+        if index is None or not index.isValid():
+            return "", ""
+        if self._view == "stock":
+            code = normalize_stock_code(self._ts_code)
+            if not code:
+                return "", ""
+            return code, self._stock_identity(code)[0]
+        if self._view == "multi":
+            row = self.model.row_at(index.row())
+            if not isinstance(row, PeriodBoardRow):
+                return "", ""
+            return normalize_stock_code(row.stock_code), row.stock_name
+        return "", ""
+
+    def _on_context_menu(self, pos) -> None:
+        """右键行 →「查看行情（百度股市通）」。
+
+        只挂 customContextMenuRequested，不动 activated / doubleClicked /
+        _activate_row 链路（双击切换 / 明细弹窗照旧）。
+        """
+        index = self.table.indexAt(pos)
+        code, name = self._quote_target(index)
+        if not code:
+            return
+        menu = QMenu(self.table)
+        act_quote = add_quote_action(menu, code, name)
+        if act_quote is None:
+            return
+        chosen = menu.exec(self.table.viewport().mapToGlobal(pos))
+        if chosen is not act_quote:
+            return
+        ok, msg = open_stock_quote(code, name)
+        if ok:
+            self._say(msg)
+        else:
+            self._hint(msg)
 
     # ---------------- 激活 / 跳转 / 明细 ----------------
     def _on_table_activated(self, index: QModelIndex) -> None:

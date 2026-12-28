@@ -32,6 +32,7 @@ from PySide6.QtWidgets import (  # noqa: E402
     QCompleter,
     QFileDialog,
     QLabel,
+    QMenu,
     QMessageBox,
     QSizePolicy,
 )
@@ -41,6 +42,7 @@ import core.basic as basic_mod  # noqa: E402
 import core.daily as daily_mod  # noqa: E402
 import core.quote_store as quote_store_mod  # noqa: E402
 import ui.daily_page as daily_page_mod  # noqa: E402
+import ui.stock_quote as stock_quote_mod  # noqa: E402
 import ui.swlive_page as swlive_page_mod  # noqa: E402
 import ui.swquote_page as swquote_page_mod  # noqa: E402
 from core import applog  # noqa: E402
@@ -16433,6 +16435,134 @@ def main() -> int:
     _pe_con.commit()
     _pe_con.close()
     _a2_wipe()
+
+    # ==== 11.14) 右键「查看行情（百度股市通）」：共享模块 + 五页接入（docs/49）====
+    _sq = stock_quote_mod
+    check("行情·菜单文案", _sq.MENU_TEXT, "查看行情（百度股市通）")
+    check("行情·代码规范化（6 位 / .SH / 小写后缀 / 前缀 / 首尾空白 / .BJ）",
+          tuple(_sq.normalize_stock_code(x) for x in (
+              "600276", "600276.SH", "600276.sh", "sh600519", "SH600519",
+              "  000001.sz ", "920097.BJ")),
+          ("600276", "600276", "600276", "600519", "600519", "000001", "920097"))
+    check("行情·非法代码规范为空串（空 / 字母 / 位数不对 / 混字母 / None / 未知后缀）",
+          tuple(_sq.normalize_stock_code(x) for x in (
+              "", "   ", "abc", "12345", "6002760", "60027a", None, "600276.XX")),
+          ("", "", "", "", "", "", "", ""))
+    check("行情·URL 带 name 双重编码（与用户样例逐字一致）",
+          _sq.stock_quote_url("600276", "恒瑞医药"),
+          "https://finance.baidu.com/stock/ab-600276"
+          "?name=%25E6%2581%2592%25E7%2591%259E%25E5%258C%25BB%25E8%258D%25AF")
+    check("行情·URL 不带 name / 带后缀代码 / 北交所 / name 空白",
+          (_sq.stock_quote_url("600276"), _sq.stock_quote_url("600276.SH"),
+           _sq.stock_quote_url("920097"), _sq.stock_quote_url("600276", "   ")),
+          ("https://finance.baidu.com/stock/ab-600276",
+           "https://finance.baidu.com/stock/ab-600276",
+           "https://finance.baidu.com/stock/ab-920097",
+           "https://finance.baidu.com/stock/ab-600276"))
+    check("行情·非法代码 URL 为空串", _sq.stock_quote_url("abc", "恒瑞医药"), "")
+
+    # open_stock_quote：替换模块级 QDesktopServices（绝不真的拉浏览器 / 发请求）
+    _sq_calls: list[str] = []
+    _sq_ret = [True]
+
+    class _SqFakeDesktop:
+        @staticmethod
+        def openUrl(url):  # noqa: N802 —— 仿 QDesktopServices 签名
+            _sq_calls.append(url.toString())
+            return _sq_ret[0]
+
+    _sq_desktop_orig = _sq.QDesktopServices
+    _sq.QDesktopServices = _SqFakeDesktop
+    try:
+        _sq_ret[0] = True
+        _sq_open_name = _sq.open_stock_quote("600276", "恒瑞医药")
+        _sq_open_plain = _sq.open_stock_quote("000001.SZ")
+        _sq_calls_before_bad = len(_sq_calls)
+        _sq_open_bad = _sq.open_stock_quote("abc", "恒瑞医药")
+        _sq_bad_added = len(_sq_calls) - _sq_calls_before_bad
+        _sq_calls_ok = list(_sq_calls)
+        _sq_ret[0] = False
+        _sq_open_fail = _sq.open_stock_quote("920097.BJ", "泓毅股份")
+        _sq_calls_all = list(_sq_calls)
+    finally:
+        _sq.QDesktopServices = _sq_desktop_orig
+    check("行情·打开成功文案（带 name / 不带 name）",
+          (_sq_open_name, _sq_open_plain),
+          ((True, "已打开行情页：600276 恒瑞医药"),
+           (True, "已打开行情页：000001")))
+    check("行情·实际打开 URL 一律不带 name（.SZ 后缀规范化）",
+          _sq_calls_ok,
+          ["https://finance.baidu.com/stock/ab-600276",
+           "https://finance.baidu.com/stock/ab-000001"])
+    check("行情·非法代码不碰浏览器且返回失败",
+          (_sq_open_bad[0], _sq_open_bad[1].startswith("无效的股票代码："), _sq_bad_added),
+          (False, True, 0))
+    check("行情·openUrl 返回 False → 失败文案",
+          (_sq_open_fail, _sq_calls_all[-1]),
+          ((False, "无法调用默认浏览器打开行情页"),
+           "https://finance.baidu.com/stock/ab-920097"))
+
+    _sq_menu = QMenu()
+    _sq_act = _sq.add_quote_action(_sq_menu, "600276.SH", "恒瑞医药")
+    check("行情·菜单项文案 / 仅 1 项 / statusTip 带目标 URL",
+          (_sq_act is not None, [a.text() for a in _sq_menu.actions()],
+           "ab-600276" in _sq_act.statusTip() if _sq_act is not None else False),
+          (True, [_sq.MENU_TEXT], True))
+    _sq_menu_bad = QMenu()
+    check("行情·非法代码不加菜单项并返回 None",
+          (_sq.add_quote_action(_sq_menu_bad, "abc"), len(_sq_menu_bad.actions())),
+          (None, 0))
+
+    # 行访问器：TsModel / RatingModel 补 row_at（与 HolderModel / Top10Model 同款）
+    from ui.rating_page import RatingModel as _SqRatingModel  # noqa: E402
+    _sq_tsm = ts_page_mod.TsModel()
+    _sq_tsm.set_rows([TsRow(code="600519", name="贵州茅台")])
+    _sq_rmm = _SqRatingModel()
+    _sq_rmm.set_rows([RankRow("600519", "贵州茅台", "SH", 8.0, 7, 5, 7, 6, 9, "559",
+                              "食品饮料", "340000")])
+    check("行情·每日指标 / 评分模型补 row_at（越界返回 None）",
+          ((_sq_tsm.row_at(0).code, _sq_tsm.row_at(0).name, _sq_tsm.row_at(1)),
+           (_sq_rmm.row_at(0).code, _sq_rmm.row_at(0).name, _sq_rmm.row_at(-1))),
+          (("600519", "贵州茅台", None), ("600519", "贵州茅台", None)))
+
+    # 十大股东页：_quote_target 三视角（不调 QMenu.exec 模态阻塞）
+    _sq_t10 = top10_page_mod.Top10Page(store=top10_mod.Top10Store(_tmp("selfcheck_sq_t10.db")))
+    _sq_t10.model.set_rows([object()])
+    _sq_t10._view = "stock"
+    _sq_t10._ts_code = "600519.SH"
+    _sq_t10_stock = _sq_t10._quote_target(_sq_t10.model.index(0, 0))
+    _sq_t10.model.set_rows([top10_page_mod.PeriodBoardRow(
+        ts_code="600276.SH", stock_code="600276", stock_name="恒瑞医药")])
+    _sq_t10._view = "multi"
+    _sq_t10_multi = _sq_t10._quote_target(_sq_t10.model.index(0, 0))
+    _sq_t10._view = "cross"
+    _sq_t10_cross = _sq_t10._quote_target(_sq_t10.model.index(0, 0))
+    _sq_t10_bad = _sq_t10._quote_target(_sq_t10.model.index(99, 0))
+    check("行情·十大股东页右键目标（单股 / 多股 / 跨股不弹 / 越界行）",
+          (_sq_t10_stock, _sq_t10_multi, _sq_t10_cross, _sq_t10_bad),
+          (("600519", "贵州茅台"), ("600276", "恒瑞医药"), ("", ""), ("", "")))
+    check("行情·十大股东页右键策略（不改双击/激活链路）",
+          (_sq_t10.table.contextMenuPolicy(),
+           hasattr(_sq_t10, "_on_table_activated"),
+           hasattr(_sq_t10, "_on_table_double_clicked")),
+          (Qt.CustomContextMenu, True, True))
+    _sq_t10.deleteLater()
+
+    # 股票筛选页：右键策略 / tooltip / 空表右键安全返回（不弹模态菜单）
+    import ui.screen_page as _sq_sp  # noqa: E402
+    _sq_probe_orig = _sq_sp.ScreenPage._probe_data_end
+    _sq_sp.ScreenPage._probe_data_end = lambda self: None
+    try:
+        _sq_spage = _sq_sp.ScreenPage()
+    finally:
+        _sq_sp.ScreenPage._probe_data_end = _sq_probe_orig
+    _sq_spage._on_context_menu(QPoint(-5, -5))
+    check("行情·筛选页右键策略 + tooltip 含「右键查看行情」+ 空表右键安全返回",
+          (_sq_spage.table.contextMenuPolicy(),
+           "右键查看行情" in _sq_spage.table.toolTip(), True),
+          (Qt.CustomContextMenu, True, True))
+    _sq_spage.deleteLater()
+    app.processEvents()
 
 
     for ext in ("", "-wal", "-shm"):
